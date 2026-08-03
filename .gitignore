@@ -1,0 +1,7 @@
+/target/
+/dist/
+pearl-signal/node_modules/
+pearl-signal/.wrangler/
+pearl-signal/dist/
+*.log
+.DS_Store

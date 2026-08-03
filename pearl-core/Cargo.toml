@@ -1,0 +1,29 @@
+[package]
+name = "pearl-core"
+description = "P2P connectivity library for Minecraft launchers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+data-encoding.workspace = true
+directories.workspace = true
+futures-util.workspace = true
+if-addrs.workspace = true
+quinn.workspace = true
+rand.workspace = true
+rcgen.workspace = true
+reqwest.workspace = true
+ring.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+socket2.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+time.workspace = true
+tracing.workspace = true
+x509-parser.workspace = true

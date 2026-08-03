@@ -1,0 +1,305 @@
+use std::future::Future;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use clap::{Args, Parser, Subcommand};
+use pearl_core::invite::JoinTarget;
+use pearl_core::probe::{self, ProbeOptions};
+use pearl_core::punch::PathKind;
+use pearl_core::session::{self, HostOptions, JoinOptions, SessionEvent, SessionOptions};
+use tracing_subscriber::EnvFilter;
+
+/// Diagnostics go to stderr so the status lines on stdout stay pipeable.
+const DEFAULT_LOG_FILTER: &str = "pearl_cli=info,pearl_core=info";
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "pearl",
+    version,
+    about = "Pearl P2P connectivity sidecar",
+    after_help = "Diagnostics are written to stderr. Set RUST_LOG=pearl_core=debug for per-candidate \
+                  hole-punch detail, or RUST_LOG=debug to include the QUIC stack."
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Inspect local interfaces and classify the current NAT mapping.
+    Probe {
+        /// Preferred UDP port. Pearl falls back to an ephemeral port when occupied.
+        #[arg(long, default_value_t = 41_641)]
+        port: u16,
+
+        /// Per-server STUN timeout in milliseconds.
+        #[arg(long, default_value_t = 1_500)]
+        timeout_ms: u64,
+
+        /// STUN server in host:port form. Repeat the flag to compare mappings.
+        #[arg(long = "stun", action = clap::ArgAction::Append)]
+        stun_servers: Vec<String>,
+
+        /// Emit the full machine-readable report.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Create a room and forward guest traffic to a local Minecraft server.
+    Host {
+        /// Port printed by Minecraft after opening the world to LAN.
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+        mc_port: u16,
+
+        /// Permit guests who only have the six-digit code. This mode trusts signaling identities.
+        #[arg(long)]
+        allow_code_only: bool,
+
+        #[command(flatten)]
+        session: SessionArgs,
+    },
+
+    /// Join a room and expose the host through a local TCP port.
+    Join {
+        /// Secure pearl:// invitation link, or a six-digit code for compatibility mode.
+        #[arg(value_name = "INVITE_OR_CODE")]
+        target: JoinTarget,
+
+        /// Local Minecraft proxy port. Zero selects an available port.
+        #[arg(long, default_value_t = 0)]
+        local_port: u16,
+
+        #[command(flatten)]
+        session: SessionArgs,
+    },
+}
+
+#[derive(Debug, Args)]
+struct SessionArgs {
+    /// Signaling service base URL.
+    #[arg(long, default_value = "http://127.0.0.1:8787")]
+    signal: String,
+
+    /// Ed25519 identity file. The platform configuration directory is used by default.
+    #[arg(long)]
+    identity: Option<PathBuf>,
+
+    /// Name shown to room members.
+    #[arg(long)]
+    name: Option<String>,
+
+    /// Preferred UDP port. Pearl falls back to an ephemeral port when occupied.
+    #[arg(long, default_value_t = 41_641)]
+    udp_port: u16,
+
+    /// Per-server STUN timeout in milliseconds.
+    #[arg(long, default_value_t = 1_500)]
+    stun_timeout_ms: u64,
+
+    /// STUN server in host:port form. Repeat the flag to replace the default pool.
+    #[arg(long = "stun", action = clap::ArgAction::Append)]
+    stun_servers: Vec<String>,
+}
+
+impl SessionArgs {
+    fn into_options(self, default_name: &str) -> Result<SessionOptions> {
+        let display_name = self
+            .name
+            .unwrap_or_else(|| default_name.to_owned())
+            .trim()
+            .to_owned();
+        if !(1..=48).contains(&display_name.encode_utf16().count()) {
+            bail!("display name must contain 1 to 48 characters");
+        }
+
+        Ok(SessionOptions {
+            signal_base: self.signal,
+            identity_path: self.identity,
+            display_name,
+            probe: probe_options(self.udp_port, self.stun_timeout_ms, self.stun_servers),
+        })
+    }
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    init_logging();
+    match run(Cli::parse()).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("pearl failed: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn init_logging() {
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_FILTER));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .with_target(false)
+        .init();
+}
+
+async fn run(cli: Cli) -> Result<()> {
+    match cli.command {
+        Command::Probe {
+            port,
+            timeout_ms,
+            stun_servers,
+            json,
+        } => {
+            let report = probe::run(probe_options(port, timeout_ms, stun_servers))
+                .await
+                .context("probe network")?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).context("serialize probe report")?
+                );
+            } else {
+                print_report(&report);
+            }
+            Ok(())
+        }
+        Command::Host {
+            mc_port,
+            allow_code_only,
+            session,
+        } => {
+            let options = HostOptions {
+                session: session.into_options("Host")?,
+                minecraft_port: mc_port,
+                allow_code_only,
+            };
+            run_until_interrupt(session::run_host(options, print_session_event)).await
+        }
+        Command::Join {
+            target,
+            local_port,
+            session,
+        } => {
+            let options = JoinOptions {
+                session: session.into_options("Guest")?,
+                target,
+                local_port,
+            };
+            run_until_interrupt(session::run_join(options, print_session_event)).await
+        }
+    }
+}
+
+fn probe_options(port: u16, timeout_ms: u64, stun_servers: Vec<String>) -> ProbeOptions {
+    let mut options = ProbeOptions {
+        port,
+        timeout: Duration::from_millis(timeout_ms),
+        ..ProbeOptions::default()
+    };
+    if !stun_servers.is_empty() {
+        options.stun_servers = stun_servers;
+        options.success_target = None;
+    }
+    options
+}
+
+async fn run_until_interrupt<F>(future: F) -> Result<()>
+where
+    F: Future<Output = Result<()>>,
+{
+    tokio::pin!(future);
+    tokio::select! {
+        result = &mut future => result,
+        interrupted = tokio::signal::ctrl_c() => {
+            interrupted.context("listen for Ctrl-C")?;
+            println!("Pearl session stopped");
+            Ok(())
+        }
+    }
+}
+
+fn print_session_event(event: SessionEvent) {
+    match event {
+        SessionEvent::IdentityReady { node_id } => println!("Node ID          {node_id}"),
+        SessionEvent::NetworkReady { listen_addr, nat } => println!(
+            "Network          UDP {} · NAT {:?} · IPv6 {}",
+            listen_addr.port(),
+            nat.class,
+            yes_no(nat.ip6),
+        ),
+        SessionEvent::RoomCreated {
+            code,
+            invite,
+            code_only_enabled,
+        } => {
+            println!("Room code        {code}");
+            println!("Secure invite    {invite}");
+            println!(
+                "Code-only join    {}",
+                if code_only_enabled {
+                    "enabled · trusts signaling identities"
+                } else {
+                    "secure invitation required"
+                }
+            );
+        }
+        SessionEvent::WaitingForPeer => println!("Connection       waiting for peer endpoint"),
+        SessionEvent::Punching { peer, session } => {
+            println!("Hole punching    {peer} · {session}")
+        }
+        SessionEvent::Connected {
+            peer,
+            path,
+            rtt,
+            authentication,
+        } => println!(
+            "Connected        {peer} · {} · {:.1} ms · {authentication}",
+            path_name(path),
+            rtt.as_secs_f64() * 1_000.0,
+        ),
+        SessionEvent::GuestProxyReady { local_addr } => {
+            println!("Minecraft        connect to {local_addr}")
+        }
+    }
+}
+
+fn path_name(path: PathKind) -> &'static str {
+    match path {
+        PathKind::Lan => "LAN",
+        PathKind::DirectIpv6 => "direct IPv6",
+        PathKind::Punched => "UDP punched",
+    }
+}
+
+fn print_report(report: &probe::ProbeReport) {
+    println!("UDP socket       {}", report.listen_addr);
+    println!("NAT class        {:?}", report.nat.class);
+    println!("Global IPv6      {}", yes_no(report.nat.ip6));
+    println!("UDP blocked      {}", yes_no(report.nat.udp_blocked));
+    println!();
+    println!("Candidates");
+    for candidate in &report.candidates {
+        println!(
+            "  {:<5} {}",
+            format!("{:?}", candidate.kind),
+            candidate.addr
+        );
+    }
+    println!();
+    println!("STUN observations");
+    for observation in &report.observations {
+        match (observation.mapped_addr, &observation.error) {
+            (Some(address), _) => println!("  {:<32} {address}", observation.server),
+            (_, Some(error)) => println!("  {:<32} {error}", observation.server),
+            _ => println!("  {:<32} no result", observation.server),
+        }
+    }
+}
+
+fn yes_no(value: bool) -> &'static str {
+    if value { "yes" } else { "no" }
+}

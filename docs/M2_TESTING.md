@@ -1,0 +1,87 @@
+# M2a Two-Machine Test
+
+This checklist validates the v0.3 secure direct path before M2b path switching work begins.
+
+## Prepare
+
+Use the same Pearl build and signaling URL on both machines. Place the machines on different networks for the primary run, such as home broadband and a phone hotspot.
+
+Record these fields from `pearl probe --json` on both machines:
+
+- `nat.class`
+- `nat.ip6`
+- `nat.udp_blocked`
+- successful STUN servers and mapped addresses
+
+Allow the Pearl binary through each operating system firewall for private and public UDP networks.
+
+Run both sides with diagnostics enabled and keep the stderr output with the result record:
+
+```bash
+RUST_LOG=pearl_core=debug pearl host ... 2> pearl-host.log
+RUST_LOG=pearl_core=debug pearl join ... 2> pearl-guest.log
+```
+
+## Host
+
+Open the Minecraft Java world to LAN and copy the port printed by the game log:
+
+```bash
+pearl host \
+  --mc-port 52731 \
+  --signal https://signal.example.com \
+  --name Steve
+```
+
+Send the complete `Secure invite` line value to the guest through a trusted chat channel. Keep the host process running.
+
+## Guest
+
+Pass the invitation as one quoted argument:
+
+```bash
+pearl join 'pearl://483920#<fragment>' \
+  --signal https://signal.example.com \
+  --name Alex \
+  --local-port 25566
+```
+
+Pearl should print these stages in order:
+
+1. `Network`
+2. `Hole punching`
+3. `Connected ... secure invite`
+4. `Minecraft connect to 127.0.0.1:25566`
+
+Join `127.0.0.1:25566` from Minecraft Direct Connection and play for at least ten minutes.
+
+## Acceptance
+
+- The secure invitation connects successfully.
+- The host and guest each show a selected path and a plausible RTT.
+- Minecraft login, chunk loading, movement, chat, and inventory actions work in both directions.
+- The connection stays active across at least three 20-second keepalive intervals.
+- A one-character change near the middle of the invitation fragment causes fingerprint or room-secret authentication failure.
+- The rejected guest does not end the host session: the host logs the rejection and the correct invitation still connects afterwards.
+- The six-digit code is rejected by a host started in secure mode.
+- Stopping the Minecraft server while the tunnel is up produces a `tunnel stream failed` warning naming the unreachable port rather than silence.
+- `--allow-code-only` enables the explicitly marked signaling-trust compatibility flow.
+
+## Result Record
+
+Capture the following for each network pair:
+
+```text
+Date:
+Pearl version:
+Host network / NAT / IPv6:
+Guest network / NAT / IPv6:
+Selected path:
+RTT:
+Time to connect:
+Session duration:
+Result:
+Error and diagnostics:
+```
+
+Run at least these pairs when available: home broadband to phone hotspot, two different home ISPs, campus network to home broadband, and two phone hotspots.

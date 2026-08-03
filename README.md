@@ -1,0 +1,176 @@
+# Pearl
+
+Pearl provides P2P connectivity for Minecraft launchers. The current implementation covers the M1 signaling/probing foundation and the v0.3 M2a secure direct-tunnel flow from [docs/DESIGN.md](docs/DESIGN.md).
+
+## Implemented
+
+- `pearl-core`: the library — RFC 5389 STUN client, interface candidate collection, UDP reachability probe, EIM/EDM NAT classification, path layer, QUIC transport, and TCP tunnel.
+- `pearl-cli`: the `pearl` binary that drives `pearl-core` from the command line. Launcher integrations link the library instead.
+- `pearl-signal`: Cloudflare Worker and Durable Object room service using WebSocket Hibernation, persisted room metadata, compact socket attachments, and alarm-driven expiry.
+- Room lifecycle: six-digit codes, hashed host tokens, host reconnect grace, empty-room expiry, member snapshots, and peer events.
+- Connection coordination: endpoint exchange, synchronized `punch_go`, client-owned `path_report`, and forwarding capability announcements. The service acts as a message board and performs no path arbitration.
+- Direct path: NodeID-bound UDP probe frames, LAN/IPv6/IPv4 punching priority, RTT measurement, 20-second QUIC keepalive, and a fixed 1200-byte UDP payload ceiling.
+- Magic socket: QUIC rides on both address families at once, so a peer is answered on whichever family it selected rather than only the one this side ranked highest.
+- End-to-end authentication: persistent Ed25519 identities, secure `pearl://` invitations carrying a 128-bit room secret and host fingerprint, TLS fingerprint verification, and an HMAC proof inside the encrypted channel.
+- TCP tunnel: one local TCP connection per QUIC bidirectional stream, with clean connection shutdown handling.
+- CLI workflow: `pearl host --mc-port <PORT>` and `pearl join '<INVITE>'` complete a host/guest session.
+- Abuse controls: Cloudflare rate-limit binding, room size limit, message validation, and host-auth backoff.
+
+M2a is ready for two-machine testing and currently serves one guest connection. M2b adds connection rebuild, per-path virtual-address migration, and authenticated `via` forwarding. M3 adds LAN discovery, the launcher JSON-RPC surface, and reconnect orchestration. M4 adds birthday-paradox punching and field-tuned diagnostics.
+
+## Probe The Network
+
+Requirements: Rust 1.87 or newer.
+
+```bash
+cargo run -p pearl-cli -- probe
+cargo run -p pearl-cli -- probe --json
+```
+
+Pearl queries the default STUN pool until it receives two valid mappings. Repeated `--stun` flags replace the pool and query every supplied server:
+
+```bash
+cargo run -p pearl-cli -- probe --json \
+  --stun stun.miwifi.com:3478 \
+  --stun stun.cloudflare.com:3478
+```
+
+The preferred UDP port is `41641`. Pearl selects an ephemeral port when that port is occupied.
+
+## Run The Signal Service
+
+Requirements: Node.js 24 and pnpm 10. The lockfile is `pnpm-lock.yaml`; `npm` and `yarn` are not supported.
+
+```bash
+cd pearl-signal
+pnpm install
+pnpm test
+pnpm run typecheck
+pnpm run dev
+```
+
+The local Worker listens at `http://localhost:8787`. With the server running, execute the full host/guest WebSocket flow:
+
+```bash
+pnpm run smoke
+```
+
+Create a room with an Ed25519 NodeID encoded as 52 lowercase base32 characters:
+
+```bash
+curl -X POST http://localhost:8787/rooms \
+  -H 'content-type: application/json' \
+  -d '{"node_id":"pearl1aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}'
+```
+
+The response contains `code` and `host_token`. Connect to `/rooms/{code}/ws`, then send `hello` as the first WebSocket message.
+
+### Cloudflare security rules
+
+The signaling hostname serves a machine-to-machine API. Cloudflare Challenge Pages return HTML and interrupt the JSON and WebSocket protocols. Configure the dedicated signaling hostname as follows:
+
+1. Create a Configuration Rule matching `(http.host eq "signal.example.com" and starts_with(http.user_agent, "pearl/"))` and set **Under Attack Mode** to **Off**.
+2. Create a WAF Custom Rule with the same expression, choose **Skip**, and select remaining custom rules, managed rules, rate limiting rules, Super Bot Fight Mode rules, Browser Integrity Check, and Security Level.
+3. Keep the Worker's `ROOM_RATE_LIMITER` binding enabled. Cloudflare network and application-layer DDoS protections remain active.
+
+Free-plan Bot Fight Mode applies zone-wide. Turn it off for a zone containing machine API clients, or use Super Bot Fight Mode with the hostname skip rule. Confirm the result with:
+
+```bash
+curl -i -A pearl/0.1.3 https://signal.example.com/health
+```
+
+The expected response is HTTP 200 with `{"status":"ok","service":"pearl-signal",...}`.
+
+## Run A Direct Tunnel
+
+Start the local signal service first. After Minecraft prints its LAN port, run the host:
+
+```bash
+cargo run -p pearl-cli -- host \
+  --mc-port 52731 \
+  --signal http://127.0.0.1:8787 \
+  --name Steve
+```
+
+Pearl prints a six-digit room code and a secure invitation:
+
+```bash
+Secure invite    pearl://483920#<base32-secret-and-fingerprint>
+```
+
+Send the full invitation to the guest. Quote it when invoking the shell so the fragment remains part of the argument:
+
+```bash
+cargo run -p pearl-cli -- join 'pearl://483920#<base32-secret-and-fingerprint>' \
+  --signal http://127.0.0.1:8787 \
+  --name Alex
+```
+
+The guest command prints a loopback address such as `127.0.0.1:25566`. Enter that address in Minecraft's Direct Connection screen. Use `--local-port 25566` to request a stable guest port. Both commands accept repeated `--stun host:port` flags, `--udp-port`, `--stun-timeout-ms`, and `--identity <PATH>` for development and network testing.
+
+### Diagnostics
+
+Status lines go to stdout; diagnostics go to stderr through `tracing`, filtered by `RUST_LOG`:
+
+```bash
+RUST_LOG=pearl_core=debug cargo run -p pearl-cli -- join '<INVITE>'
+```
+
+`pearl_core=info` (the default) reports the selected path, birthday-punch rounds, guest authentication, and any tunnel stream that fails — including a Minecraft port that refuses connections, which otherwise looks exactly like a healthy tunnel. `pearl_core=debug` adds one line per candidate that answers a probe. `RUST_LOG=debug` also includes quinn's own logs.
+
+Six-digit code compatibility mode trusts the identities delivered by the signaling service. Enable it explicitly on the host, then join with the code:
+
+```bash
+cargo run -p pearl-cli -- host --mc-port 52731 --allow-code-only
+cargo run -p pearl-cli -- join 483920
+```
+
+Use [docs/M2_TESTING.md](docs/M2_TESTING.md) for the two-machine acceptance procedure and result template.
+
+## Release Binaries
+
+The `Release binaries` GitHub Actions workflow builds these archives:
+
+- Linux x86_64 and ARM64, statically linked with MUSL.
+- Windows x86_64 and ARM64, built with the native MSVC toolchain.
+- macOS Universal, containing Intel and Apple Silicon slices with ad-hoc signing.
+
+Run the workflow manually to download artifacts from GitHub Actions. Pushing a `v*` tag also creates a GitHub Release with all archives and `SHA256SUMS`:
+
+```bash
+git tag v0.1.3
+git push origin v0.1.3
+```
+
+For a local Unix build, the packaging script compiles the selected Rust target and creates an archive plus its checksum under `dist/`:
+
+```bash
+bash scripts/package-release.sh
+cd dist
+sha256sum --check pearl-0.1.3-linux-x86_64.tar.gz.sha256
+```
+
+Build the three local test targets in one command with `cross`:
+
+```bash
+cargo install cross --locked
+PEARL_CARGO=cross bash scripts/package-all.sh
+cd dist
+sha256sum --check SHA256SUMS
+```
+
+`PEARL_TARGETS` accepts a space-separated `rust-target:archive-label` list when a smaller target set is useful.
+
+## Verify
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace
+cd pearl-signal
+pnpm test
+pnpm run typecheck
+pnpm exec wrangler deploy --dry-run
+```
+
+See [docs/STUN_SERVERS.md](docs/STUN_SERVERS.md) for the default pool, provenance, and health policy.
