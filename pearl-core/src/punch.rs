@@ -424,22 +424,23 @@ pub async fn punch_with_nat(
     peer_nat: &NatProfile,
     config: PunchConfig,
 ) -> Result<PunchOutcome, PunchError> {
-    // One side handing out a different public address per destination is
-    // enough to make every public IPv4 address in the room meaningless: the
-    // mapping made towards the other player is at an address nobody was told,
-    // and the one that was published belongs to a different subscriber. The
-    // addresses that do not go through that NAT — a shared local network, a
-    // global IPv6 address, a port the router forwards on purpose — are
-    // untouched and still worth every probe.
+    // A side that hands out a different public address per destination cannot
+    // say which one our packets will arrive from — but it can say which ones
+    // exist, and the probe announces every address it saw. Each is one a peer
+    // can try, so they all stay in: connectivity checks settle in a couple of
+    // round trips what no measurement here could have decided.
+    //
+    // Guessing ports is the part that genuinely stops working. It spends
+    // thousands of probes on one address, and being on the wrong one costs all
+    // of them with nothing learned.
     let addressable = local_nat.ip_stable && peer_nat.ip_stable;
     if !addressable {
         tracing::info!(
             %peer,
             local_ip_stable = local_nat.ip_stable,
             peer_ip_stable = peer_nat.ip_stable,
-            "a carrier NAT here uses a different public address per destination; \
-             dropping the public IPv4 candidates rather than probing an address \
-             that cannot answer",
+            "a NAT here uses a different public address per destination; probing \
+             every address that was announced, but not guessing ports behind one",
         );
     }
 
@@ -447,7 +448,6 @@ pub async fn punch_with_nat(
     let mut candidates: Vec<_> = candidates
         .iter()
         .filter(|candidate| dual_stack || candidate.addr.is_ipv4())
-        .filter(|candidate| addressable || candidate.kind != CandidateKind::Stun)
         .cloned()
         .collect();
     if candidates.is_empty() {
@@ -1593,12 +1593,14 @@ mod tests {
     /// one another's turn as a busy network.
     static BIRTHDAY_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-    /// A carrier NAT that picks a public address per destination leaves the
-    /// peer nothing to aim at. Probing the address it published is not a long
-    /// shot, it is a different subscriber — so those candidates go, and so
-    /// does the guessing that only means anything behind a known address.
+    /// A network that picks a public address per destination cannot say which
+    /// one a peer's packets will arrive from, but it can say which ones exist,
+    /// and the probe announces every address it saw. So they all stay in — a
+    /// connectivity check settles in two round trips what no measurement here
+    /// could decide. Guessing ports is the part that stops working: thousands
+    /// of probes at one address, every one wasted if it is the wrong one.
     #[tokio::test]
-    async fn an_unstable_public_address_takes_the_public_candidates_out() {
+    async fn an_unstable_public_address_stops_the_guessing_not_the_probing() {
         let _serial = BIRTHDAY_TESTS.lock().await;
         let config = PunchConfig {
             start_delay: Duration::ZERO,
@@ -1615,29 +1617,25 @@ mod tests {
             ..profile(NatClass::Eim)
         };
 
-        // Nothing else left to try, so it gives up at once instead of
-        // spending the whole window on an address that cannot answer.
         let error = punch_against(&config, &[CandidateKind::Stun], &unstable).await;
-        assert!(matches!(error, PunchError::NoCandidates), "{error}");
-
-        // The very same candidate is worth the full window once the address
-        // holds still, so it is the measurement doing this and not the setup.
-        let error = punch_against(&config, &[CandidateKind::Stun], &profile(NatClass::Eim)).await;
-        assert!(matches!(error, PunchError::Timeout(_)), "{error}");
-
-        // A local address never passes through that NAT, so it stays.
-        let error = punch_against(
-            &config,
-            &[CandidateKind::Lan, CandidateKind::Stun],
-            &unstable,
-        )
-        .await;
         let PunchError::Timeout(diagnostics) = error else {
-            panic!("a local candidate should still have been probed: {error}");
+            panic!("the announced address still deserved its probes: {error}");
         };
+        assert!(diagnostics.sent_ipv4 > 0, "nothing was probed at all");
         assert_eq!(
             diagnostics.birthday_guesses, 0,
-            "guessed ports behind an address nobody knows",
+            "guessed ports behind an address that may not be the one in use",
+        );
+
+        // The very same setup guesses once the address holds still, so it is
+        // the measurement doing this rather than anything about the candidate.
+        let error = punch_against(&config, &[CandidateKind::Stun], &profile(NatClass::Eim)).await;
+        let PunchError::Timeout(diagnostics) = error else {
+            panic!("{error}");
+        };
+        assert!(
+            diagnostics.birthday_guesses > 0,
+            "never reached the guessing at all",
         );
     }
 

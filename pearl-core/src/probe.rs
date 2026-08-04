@@ -346,9 +346,18 @@ async fn observe<S: stun::StunSocket>(
                     mapped_addr: Some(mapped_addr),
                     error: None,
                 });
+                // Two servers agreeing describes the mapping, and stopping
+                // there is most of why a room code appears quickly. Two that
+                // disagree describe something else: the network has more than
+                // one public address and picks between them by destination.
+                // Then the rest of the pool is worth asking, because every
+                // further address found is one more a peer can try — far
+                // better than announcing whichever one happened to come back
+                // first and hoping it is the one our packets will use.
                 if options
                     .success_target
                     .is_some_and(|target| mapped_addresses.len() >= target)
+                    && mapping_ip_is_stable(&mapped_addresses)
                 {
                     break;
                 }
