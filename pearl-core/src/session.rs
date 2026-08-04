@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use tokio::task::JoinSet;
-use tokio::time::{Instant, sleep_until, timeout};
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 use crate::auth::{AuthenticationError, RejectionReason};
 use crate::gamelog::{self, MinecraftTarget};
@@ -47,6 +47,16 @@ const SWITCH_MEASUREMENT: Duration = Duration::from_secs(2);
 const PATH_UPDATE_QUEUE: usize = 32;
 /// A peer learns of a handful of forwarded paths at most.
 const PATH_DISCOVERY_QUEUE: usize = 8;
+/// How long the direct attempt gets before a carrier is looked for as well.
+///
+/// Forwarding is an ordinary candidate path rather than a rescue, so it does
+/// not wait for the punch to run out — a punch that is going to fail can take
+/// the better part of half a minute to say so, and starting from nothing at
+/// that point is what a player experiences as the connection hanging. It does
+/// wait this long, because a direct path that works settles within about a
+/// second of the first reply, and asking a third player to carry costs their
+/// bandwidth and a pairing that most joins never need.
+const RELAY_HEAD_START: Duration = Duration::from_millis(2_500);
 /// How long to wait for the signaling service to pair this node with another
 /// player it wants to be carried by.
 const RELAY_PAIR_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1031,44 +1041,38 @@ where
         relay_paths.clone(),
     ));
 
-    let punched = if options.session.relay_only {
-        tracing::warn!("skipping direct paths: this session was told to insist on being carried");
-        Err(anyhow!("direct paths were skipped"))
-    } else {
-        punch_peer(
-            &socket,
-            identity.node_id(),
-            report.nat.clone(),
-            command,
-            &mut probes,
-        )
-        .await
-    };
-    let mut signal = Some(signal);
-    let punched = match punched {
-        Ok(punched) => {
-            emit(SessionEvent::PathReady {
-                peer,
-                path: punched.path,
-                rtt: punched.rtt,
-            });
-            report_path(&mut signal, peer, Some(&punched), None, None).await;
-            punched
-        }
-        Err(direct) => {
-            // The player gets the reason; the room's diagnostics get the whole
-            // chain, mechanism and all.
-            let reason = format!("{direct}");
-            let chain = format!("{direct:#}");
-            emit(SessionEvent::PathFailed {
-                peer,
-                detail: reason,
-            });
-            report_path(&mut signal, peer, None, None, Some(&chain)).await;
-            // Nothing direct works. Someone else in the room may be able to
-            // reach both ends, which is slower but is the difference between
-            // playing and not.
-            let (carried, carrier) = search_for_relay(
+    // Both ways to reach the host are started here, and the borrows they hold
+    // end with this block so the signaling session is usable again after it.
+    let settled = {
+        let direct = async {
+            if options.session.relay_only {
+                tracing::warn!(
+                    "skipping direct paths: this session was told to insist on being carried"
+                );
+                return Err(anyhow!("direct paths were skipped"));
+            }
+            punch_peer(
+                &socket,
+                identity.node_id(),
+                report.nat.clone(),
+                command,
+                &mut probes,
+            )
+            .await
+        };
+        let carried = async {
+            // A direct path that is going to work has almost always answered
+            // by now: the punch settles within a second or so of the first
+            // reply. Asking another player to carry before then would spend
+            // their bandwidth and a pairing on every join that never needed
+            // one. Past that point the punch is into its slow phase and then
+            // its guessing phase, where it may still be minutes from giving
+            // up, and waiting all of it out before even looking for a carrier
+            // is what made a failure take twenty seconds instead of three.
+            if !options.session.relay_only {
+                sleep(RELAY_HEAD_START).await;
+            }
+            search_for_relay(
                 RelaySearch {
                     socket: &socket,
                     endpoint: &endpoint,
@@ -1080,16 +1084,74 @@ where
                     discovered: &relay_paths,
                     updates: &path_updates,
                 },
-                signal.as_mut().expect("signaling is still attached"),
+                &mut signal,
                 &peers,
                 &mut links,
                 &mut legs,
             )
             .await
-            .context(direct)?;
-            emit(SessionEvent::RelayedPath { peer, carrier });
-            report_path(&mut signal, peer, Some(&carried), Some(carrier), None).await;
-            carried
+        };
+        tokio::pin!(direct, carried);
+
+        // A carrier finishing first does not end the wait. Being carried costs
+        // a third player's bandwidth and adds their round trip, so it is only
+        // ever the answer once the direct attempt has actually given up.
+        let mut found: Option<Result<(PunchOutcome, NodeId)>> = None;
+        let direct = loop {
+            tokio::select! {
+                result = &mut direct => break result,
+                result = &mut carried, if found.is_none() => found = Some(result),
+            }
+        };
+
+        match direct {
+            Ok(punched) => Settled::Direct(punched),
+            Err(error) => {
+                let carried = match found {
+                    Some(result) => result,
+                    // The punch gave up inside the head start, so the search
+                    // has not begun. Let it run.
+                    None => (&mut carried).await,
+                };
+                Settled::NothingDirect {
+                    direct: error,
+                    carried,
+                }
+            }
+        }
+    };
+
+    let mut signal = Some(signal);
+    let punched = match settled {
+        Settled::Direct(punched) => {
+            emit(SessionEvent::PathReady {
+                peer,
+                path: punched.path,
+                rtt: punched.rtt,
+            });
+            report_path(&mut signal, peer, Some(&punched), None, None).await;
+            punched
+        }
+        Settled::NothingDirect { direct, carried } => {
+            // The player gets the reason; the room's diagnostics get the whole
+            // chain, mechanism and all.
+            let reason = format!("{direct}");
+            let chain = format!("{direct:#}");
+            emit(SessionEvent::PathFailed {
+                peer,
+                detail: reason,
+            });
+            match carried {
+                Ok((carried, carrier)) => {
+                    emit(SessionEvent::RelayedPath { peer, carrier });
+                    report_path(&mut signal, peer, Some(&carried), Some(carrier), None).await;
+                    carried
+                }
+                Err(relay) => {
+                    report_path(&mut signal, peer, None, None, Some(&chain)).await;
+                    return Err(relay.context(direct));
+                }
+            }
         }
     };
     let path_task = tokio::spawn(path::maintain(path::PathTask {
@@ -1237,6 +1299,15 @@ struct RelaySearch<'a> {
     /// The relay leg is a path in its own right and is kept alive like any
     /// other, so its news goes to the same place.
     updates: &'a tokio::sync::mpsc::Sender<(NodeId, PathUpdate)>,
+}
+
+/// How the guest ended up with a path to the host.
+enum Settled {
+    Direct(PunchOutcome),
+    NothingDirect {
+        direct: anyhow::Error,
+        carried: Result<(PunchOutcome, NodeId)>,
+    },
 }
 
 /// Finds a player in the room willing and able to carry packets to the host.

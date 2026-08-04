@@ -5,3 +5,6 @@ pearl-signal/.wrangler/
 pearl-signal/dist/
 *.log
 .DS_Store
+# Identity files. A test run leaves its Ed25519 private keys wherever it was
+# started from, and a committed one is a published private key.
+*.der
