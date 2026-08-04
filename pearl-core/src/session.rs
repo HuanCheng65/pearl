@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 
@@ -15,7 +15,7 @@ use crate::invite::{Invite, JoinTarget};
 use crate::magicsock::MagicSocket;
 use crate::probe::{NatProfile, ProbeOptions, ProbeReport};
 use crate::punch::{PathKind, PunchConfig, PunchOutcome, SessionId};
-use crate::signal::{Peer, ServerMessage, SignalClient, create_room};
+use crate::signal::{Peer, ServerMessage, SignalRole, SignalSession, create_room, signal_error};
 use crate::{probe, punch, transport, tunnel};
 
 const QUIC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -86,6 +86,13 @@ pub enum SessionEvent {
         peer: NodeId,
         detail: Option<String>,
     },
+    /// Signaling is back; the room can take new guests again.
+    SignalOnline,
+    /// The room can no longer be reached through signaling. Established
+    /// tunnels keep working; no new guest can be told where to punch.
+    SignalOffline {
+        detail: String,
+    },
     GuestProxyReady {
         local_addr: SocketAddr,
     },
@@ -111,29 +118,25 @@ where
         .await
         .context("create signaling room")?;
     let invite = Invite::generate(credentials.code.clone(), identity.node_id())?;
-    let mut signal = SignalClient::connect(&options.session.signal_base, &credentials.code)
-        .await
-        .context("connect host signaling session")?;
-    signal
-        .hello_host(
-            identity.node_id(),
-            &credentials.host_token,
-            &options.session.display_name,
-        )
-        .await
-        .context("authenticate host signaling session")?;
-    let (room, self_id, _) = wait_for_welcome(&mut signal).await?;
+    let (mut signal, welcome) = SignalSession::connect(
+        &options.session.signal_base,
+        &credentials.code,
+        SignalRole::Host {
+            token: credentials.host_token.clone(),
+        },
+        identity.node_id(),
+        &options.session.display_name,
+    )
+    .await
+    .context("open host signaling session")?;
+    let (room, self_id, _) = welcome_parts(welcome)?;
     if room != credentials.code || self_id != identity.node_id() {
         bail!("signaling welcome identified a different room or local node");
     }
     signal
-        .endpoint(&report)
+        .publish(&report.candidates, &report.nat)
         .await
         .context("publish host endpoint")?;
-    signal
-        .forward_capable(&report.nat)
-        .await
-        .context("publish host forwarding capability")?;
 
     emit(SessionEvent::RoomCreated {
         code: credentials.code,
@@ -176,12 +179,17 @@ struct HostSession<'a> {
 /// and its own tunnel, and none of them can end the session for the others. A
 /// guest that fails to punch, presents the wrong secret, or drops out is
 /// reported and forgotten while the rest keep playing.
-async fn serve_guests<F>(session: HostSession<'_>, signal: SignalClient, emit: &mut F) -> Result<()>
+async fn serve_guests<F>(
+    session: HostSession<'_>,
+    signal: SignalSession,
+    emit: &mut F,
+) -> Result<()>
 where
     F: FnMut(SessionEvent),
 {
-    // Losing signaling stops new guests from arriving but must not disturb the
-    // ones already connected: an established path does not depend on it.
+    // Signaling reconnects on its own. It only becomes `None` when the room is
+    // gone for good, which stops new guests from arriving but must not disturb
+    // the ones already connected: an established path never depended on it.
     let mut signal = Some(signal);
     let signaled = Arc::new(Mutex::new(HashSet::new()));
     let mut punches = JoinSet::new();
@@ -219,12 +227,21 @@ where
                             .unwrap_or_else(PoisonError::into_inner)
                             .remove(&node_id);
                     }
-                    Ok(ServerMessage::Error { code, msg, diag }) => {
-                        return Err(signal_error(&code, &msg, diag.as_ref()));
+                    // A reconnect starts the room's membership afresh, so the
+                    // snapshot replaces what came before rather than adding to it.
+                    Ok(ServerMessage::Welcome { peers, .. }) => {
+                        *signaled.lock().unwrap_or_else(PoisonError::into_inner) =
+                            peers.iter().map(|peer| peer.node_id).collect();
+                        emit(SessionEvent::SignalOnline);
                     }
                     Ok(_) => {}
                     Err(error) => {
-                        tracing::warn!("signaling stopped; connected guests are unaffected: {error:#}");
+                        let detail = format!("{error:#}");
+                        tracing::warn!(
+                            "the room is no longer reachable through signaling; \
+                             connected guests are unaffected: {detail}",
+                        );
+                        emit(SessionEvent::SignalOffline { detail });
                         signal = None;
                     }
                 }
@@ -294,18 +311,15 @@ where
             _ = sleep_until(heartbeat) => {
                 heartbeat = Instant::now() + SIGNAL_IDLE_HEARTBEAT;
                 if let Some(client) = signal.as_mut() {
-                    if let Err(error) = client.ping().await {
-                        tracing::warn!("signaling heartbeat failed: {error:#}");
-                        signal = None;
-                    }
+                    let _ = client.ping().await;
                 }
             }
         }
     }
 }
 
-/// Waits for the next signaling message, or forever once signaling is gone.
-async fn next_signal_message(signal: &mut Option<SignalClient>) -> Result<ServerMessage> {
+/// Waits for the next signaling message, or forever once the room is gone.
+async fn next_signal_message(signal: &mut Option<SignalSession>) -> Result<ServerMessage> {
     match signal {
         Some(client) => client.next().await,
         None => std::future::pending().await,
@@ -313,7 +327,7 @@ async fn next_signal_message(signal: &mut Option<SignalClient>) -> Result<Server
 }
 
 async fn report_path(
-    signal: &mut Option<SignalClient>,
+    signal: &mut Option<SignalSession>,
     peer: NodeId,
     outcome: Option<&PunchOutcome>,
     detail: Option<&str>,
@@ -321,7 +335,7 @@ async fn report_path(
     let Some(client) = signal.as_mut() else {
         return;
     };
-    let result = client
+    let _ = client
         .path_report(
             peer,
             outcome.map(|outcome| outcome.path.report_name()),
@@ -330,10 +344,6 @@ async fn report_path(
             detail,
         )
         .await;
-    if let Err(error) = result {
-        tracing::warn!("could not report the active path: {error:#}");
-        *signal = None;
-    }
 }
 
 struct PunchReport {
@@ -435,14 +445,16 @@ where
 {
     let (identity, report, socket) = prepare(&options.session, &mut emit).await?;
     let code = options.target.code().to_owned();
-    let mut signal = SignalClient::connect(&options.session.signal_base, &code)
-        .await
-        .context("connect guest signaling session")?;
-    signal
-        .hello_guest(identity.node_id(), &options.session.display_name)
-        .await
-        .context("authenticate guest signaling session")?;
-    let (room, self_id, peers) = wait_for_welcome(&mut signal).await?;
+    let (mut signal, welcome) = SignalSession::connect(
+        &options.session.signal_base,
+        &code,
+        SignalRole::Guest,
+        identity.node_id(),
+        &options.session.display_name,
+    )
+    .await
+    .context("open guest signaling session")?;
+    let (room, self_id, peers) = welcome_parts(welcome)?;
     if room != code || self_id != identity.node_id() {
         bail!("signaling welcome identified a different room or local node");
     }
@@ -463,13 +475,9 @@ where
         .context("configure guest QUIC endpoint")?;
 
     signal
-        .endpoint(&report)
+        .publish(&report.candidates, &report.nat)
         .await
         .context("publish guest endpoint")?;
-    signal
-        .forward_capable(&report.nat)
-        .await
-        .context("publish guest forwarding capability")?;
     emit(SessionEvent::WaitingForPeer);
 
     let command = wait_for_punch(&mut signal, Some(host.node_id)).await?;
@@ -561,19 +569,14 @@ where
     Ok((identity, bound.report, socket))
 }
 
-async fn wait_for_welcome(signal: &mut SignalClient) -> Result<(String, NodeId, Vec<Peer>)> {
-    loop {
-        match signal.next().await? {
-            ServerMessage::Welcome {
-                room,
-                self_id,
-                peers,
-            } => return Ok((room, self_id, peers)),
-            ServerMessage::Error { code, msg, diag } => {
-                return Err(signal_error(&code, &msg, diag.as_ref()));
-            }
-            _ => {}
-        }
+fn welcome_parts(welcome: ServerMessage) -> Result<(String, NodeId, Vec<Peer>)> {
+    match welcome {
+        ServerMessage::Welcome {
+            room,
+            self_id,
+            peers,
+        } => Ok((room, self_id, peers)),
+        other => bail!("signaling answered the join with {other:?} instead of a welcome"),
     }
 }
 
@@ -587,7 +590,7 @@ fn room_host(peers: &[Peer]) -> Result<&Peer> {
 }
 
 async fn wait_for_punch(
-    signal: &mut SignalClient,
+    signal: &mut SignalSession,
     expected_peer: Option<NodeId>,
 ) -> Result<PunchCommand> {
     loop {
@@ -657,14 +660,7 @@ async fn punch_peer(
     })
 }
 
-fn signal_error(code: &str, message: &str, diag: Option<&serde_json::Value>) -> anyhow::Error {
-    match diag {
-        Some(diag) => anyhow!("signaling error {code}: {message}; diagnostics: {diag}"),
-        None => anyhow!("signaling error {code}: {message}"),
-    }
-}
-
-async fn run_established<F>(signal: Option<SignalClient>, tunnel: F) -> Result<()>
+async fn run_established<F>(signal: Option<SignalSession>, tunnel: F) -> Result<()>
 where
     F: Future<Output = Result<()>>,
 {
@@ -681,7 +677,7 @@ where
     }
 }
 
-async fn maintain_signal(mut signal: SignalClient) {
+async fn maintain_signal(mut signal: SignalSession) {
     loop {
         let deadline = Instant::now() + SIGNAL_IDLE_HEARTBEAT;
         match timeout_at(deadline, signal.next()).await {

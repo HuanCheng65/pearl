@@ -68,6 +68,7 @@ Join `127.0.0.1:25566` from Minecraft Direct Connection and play for at least te
 - A second guest joining while the first is playing gets its own `Path ready` and `Connected` lines on the host, and both guests can play at the same time.
 - Closing one guest prints `Disconnected` on the host and leaves the other guest's game untouched.
 - A guest turned away for a bad invitation reports the reason it was given, not a bare connection error.
+- Interrupting the network between the host and the signaling service leaves connected guests playing, and the host prints `Signaling connected` once it is back. A guest that joins afterwards still connects, which is what proves the host re-published its candidates.
 - Stopping the Minecraft server while the tunnel is up produces a `tunnel stream failed` warning naming the unreachable port rather than silence.
 - `--allow-code-only` enables the explicitly marked signaling-trust compatibility flow.
 

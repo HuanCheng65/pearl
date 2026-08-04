@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use futures_util::stream::{SplitSink, SplitStream};
@@ -177,10 +178,18 @@ impl SignalClient {
     }
 
     pub async fn endpoint(&mut self, report: &ProbeReport) -> Result<()> {
+        self.publish_endpoint(&report.candidates, &report.nat).await
+    }
+
+    pub async fn publish_endpoint(
+        &mut self,
+        candidates: &[Candidate],
+        nat: &NatProfile,
+    ) -> Result<()> {
         self.send(&EndpointMessage {
             message_type: "endpoint",
-            candidates: &report.candidates,
-            nat: &report.nat,
+            candidates,
+            nat,
         })
         .await
     }
@@ -255,6 +264,236 @@ impl SignalClient {
             .send(Message::text(message))
             .await
             .context("send signaling message")
+    }
+}
+
+/// How the local node identifies itself when it (re)enters the room.
+#[derive(Debug, Clone)]
+pub enum SignalRole {
+    Host { token: String },
+    Guest,
+}
+
+/// A room membership that survives losing its WebSocket.
+///
+/// Signaling drops for ordinary reasons — a laptop sleeping, a phone hotspot
+/// switching towers, a Worker being recycled — and none of them should cost a
+/// room. Established P2P paths never depended on signaling, but until the
+/// socket comes back no new guest can be told where to punch, and neither side
+/// hears about an address change.
+///
+/// Reconnecting is not just redialling: the service keeps a member's
+/// candidates on the socket itself, so a fresh socket starts blank. The last
+/// published endpoint is therefore replayed on every reconnect, and the fresh
+/// `welcome` is handed to the caller so it can resynchronise its own view of
+/// who is in the room.
+pub struct SignalSession {
+    base: String,
+    code: String,
+    role: SignalRole,
+    node_id: NodeId,
+    display_name: String,
+    published: Option<Endpoint>,
+    client: Option<SignalClient>,
+    backoff: Duration,
+}
+
+/// Reconnect delays. The ceiling is well inside the service's ten-minute empty
+/// room TTL, so a room that still exists is always reached in time.
+const RECONNECT_MIN_BACKOFF: Duration = Duration::from_millis(500);
+const RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+enum Reconnect {
+    /// Worth trying again: the network, the service, or the room's state.
+    Transient(anyhow::Error),
+    /// Trying again cannot help: this node will never be let back in.
+    Fatal(anyhow::Error),
+}
+
+/// Errors that mean this node is not coming back to this room.
+fn is_fatal_signal_error(code: &str) -> bool {
+    matches!(
+        code,
+        "bad_code" | "bad_token" | "bad_role" | "bad_node_id" | "session_replaced"
+    )
+}
+
+impl SignalSession {
+    /// Joins the room. The first attempt is not retried: a wrong code or an
+    /// unreachable service should be reported now, not hidden behind backoff.
+    pub async fn connect(
+        base: &str,
+        code: &str,
+        role: SignalRole,
+        node_id: NodeId,
+        display_name: &str,
+    ) -> Result<(Self, ServerMessage)> {
+        let mut session = Self {
+            base: base.to_owned(),
+            code: code.to_owned(),
+            role,
+            node_id,
+            display_name: display_name.to_owned(),
+            published: None,
+            client: None,
+            backoff: RECONNECT_MIN_BACKOFF,
+        };
+        let welcome = session
+            .attach()
+            .await
+            .map_err(|error| match error {
+                Reconnect::Transient(error) | Reconnect::Fatal(error) => error,
+            })
+            .context("join the signaling room")?;
+        Ok((session, welcome))
+    }
+
+    /// Returns the next message, reconnecting for as long as it takes.
+    ///
+    /// The `welcome` of a successful reconnect is returned like any other
+    /// message, so callers rebuild room state through the same path they use
+    /// on first join.
+    pub async fn next(&mut self) -> Result<ServerMessage> {
+        loop {
+            if self.client.is_none() {
+                tokio::time::sleep(self.backoff).await;
+                match self.attach().await {
+                    Ok(welcome) => {
+                        tracing::info!(room = %self.code, "signaling reconnected");
+                        self.backoff = RECONNECT_MIN_BACKOFF;
+                        return Ok(welcome);
+                    }
+                    Err(Reconnect::Fatal(error)) => return Err(error),
+                    Err(Reconnect::Transient(error)) => {
+                        tracing::warn!(
+                            retry_in = ?self.backoff,
+                            "signaling reconnect failed: {error:#}",
+                        );
+                        self.backoff = (self.backoff * 2).min(RECONNECT_MAX_BACKOFF);
+                        continue;
+                    }
+                }
+            }
+
+            let client = self.client.as_mut().expect("a client is attached");
+            match client.next().await {
+                Ok(ServerMessage::Error { code, msg, diag }) if is_fatal_signal_error(&code) => {
+                    return Err(signal_error(&code, &msg, diag.as_ref()));
+                }
+                Ok(message) => return Ok(message),
+                Err(error) => {
+                    tracing::warn!("signaling connection lost: {error:#}");
+                    self.detach();
+                }
+            }
+        }
+    }
+
+    /// Publishes candidates and remembers them for the next reconnect.
+    pub async fn publish(&mut self, candidates: &[Candidate], nat: &NatProfile) -> Result<()> {
+        self.published = Some(Endpoint {
+            candidates: candidates.to_vec(),
+            nat: nat.clone(),
+        });
+        let Some(client) = self.client.as_mut() else {
+            return Ok(());
+        };
+        let result = client
+            .publish_endpoint(candidates, nat)
+            .await
+            .and(client.forward_capable(nat).await);
+        self.recover(result)
+    }
+
+    pub async fn path_report(
+        &mut self,
+        peer: NodeId,
+        best: Option<&str>,
+        via: Option<NodeId>,
+        rtt_ms: Option<u64>,
+        detail: Option<&str>,
+    ) -> Result<()> {
+        let Some(client) = self.client.as_mut() else {
+            return Ok(());
+        };
+        let result = client.path_report(peer, best, via, rtt_ms, detail).await;
+        self.recover(result)
+    }
+
+    pub async fn ping(&mut self) -> Result<()> {
+        let Some(client) = self.client.as_mut() else {
+            return Ok(());
+        };
+        let result = client.ping().await;
+        self.recover(result)
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.client.is_some()
+    }
+
+    /// A send failure means the socket is gone; the next `next` call rebuilds
+    /// it, so the caller sees a warning rather than a failed session.
+    fn recover(&mut self, result: Result<()>) -> Result<()> {
+        if let Err(error) = result {
+            tracing::warn!("signaling send failed; reconnecting: {error:#}");
+            self.detach();
+        }
+        Ok(())
+    }
+
+    fn detach(&mut self) {
+        self.client = None;
+    }
+
+    async fn attach(&mut self) -> Result<ServerMessage, Reconnect> {
+        let mut client = SignalClient::connect(&self.base, &self.code)
+            .await
+            .map_err(Reconnect::Transient)?;
+        match &self.role {
+            SignalRole::Host { token } => {
+                client
+                    .hello_host(self.node_id, token, &self.display_name)
+                    .await
+            }
+            SignalRole::Guest => client.hello_guest(self.node_id, &self.display_name).await,
+        }
+        .map_err(Reconnect::Transient)?;
+
+        let welcome = loop {
+            match client.next().await.map_err(Reconnect::Transient)? {
+                message @ ServerMessage::Welcome { .. } => break message,
+                ServerMessage::Error { code, msg, diag } => {
+                    let error = signal_error(&code, &msg, diag.as_ref());
+                    return Err(if is_fatal_signal_error(&code) {
+                        Reconnect::Fatal(error)
+                    } else {
+                        Reconnect::Transient(error)
+                    });
+                }
+                _ => {}
+            }
+        };
+
+        if let Some(endpoint) = self.published.clone() {
+            client
+                .publish_endpoint(&endpoint.candidates, &endpoint.nat)
+                .await
+                .map_err(Reconnect::Transient)?;
+            client
+                .forward_capable(&endpoint.nat)
+                .await
+                .map_err(Reconnect::Transient)?;
+        }
+        self.client = Some(client);
+        Ok(welcome)
+    }
+}
+
+pub fn signal_error(code: &str, message: &str, diag: Option<&Value>) -> anyhow::Error {
+    match diag {
+        Some(diag) => anyhow::anyhow!("signaling error {code}: {message}; diagnostics: {diag}"),
+        None => anyhow::anyhow!("signaling error {code}: {message}"),
     }
 }
 
@@ -379,6 +618,32 @@ mod tests {
             decoded,
             ServerMessage::PunchGo { start_at: 42, .. }
         ));
+    }
+
+    /// Retrying a room that will never take this node back is a livelock, and
+    /// giving up on one that is merely busy loses a session that would have
+    /// recovered on its own.
+    #[test]
+    fn separates_hopeless_signaling_errors_from_temporary_ones() {
+        for code in ["bad_code", "bad_token", "bad_role", "session_replaced"] {
+            assert!(is_fatal_signal_error(code), "{code} cannot be retried");
+        }
+        for code in [
+            "host_unavailable",
+            "room_full",
+            "rate_limited",
+            "duplicate_node",
+        ] {
+            assert!(!is_fatal_signal_error(code), "{code} is worth retrying");
+        }
+    }
+
+    #[test]
+    fn reconnect_backoff_stays_inside_the_empty_room_lifetime() {
+        // Ten minutes is the service's empty-room TTL; a ceiling anywhere near
+        // it would let a room expire while the only member sat waiting.
+        assert!(RECONNECT_MAX_BACKOFF < Duration::from_secs(60));
+        assert!(RECONNECT_MIN_BACKOFF < RECONNECT_MAX_BACKOFF);
     }
 
     #[test]

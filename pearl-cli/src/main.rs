@@ -267,6 +267,11 @@ fn print_session_event(event: SessionEvent) {
             Some(detail) => println!("Disconnected     {peer} · {detail}"),
             None => println!("Disconnected     {peer}"),
         },
+        SessionEvent::SignalOnline => println!("Signaling        connected"),
+        SessionEvent::SignalOffline { detail } => {
+            println!("Signaling        offline · {detail}");
+            println!("                 connected players are unaffected; new players cannot join")
+        }
         SessionEvent::GuestProxyReady { local_addr } => {
             println!("Minecraft        connect to {local_addr}")
         }
