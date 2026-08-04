@@ -262,6 +262,10 @@ pub struct Live {
     names: HashMap<NodeId, String>,
     /// In arrival order, which is the order they are shown in.
     players: Vec<(NodeId, Player)>,
+    /// What is on screen. Redrawing is clear-the-rows-then-write-them, so
+    /// doing it when nothing changed is pure flicker — and at eight frames a
+    /// second, that is most of them.
+    painted: String,
 }
 
 impl Live {
@@ -292,6 +296,7 @@ impl Live {
             signal: None,
             names: HashMap::new(),
             players: Vec::new(),
+            painted: String::new(),
         }
     }
 
@@ -490,8 +495,24 @@ impl Live {
     }
 
     fn draw(&mut self) {
-        self.frame = self.frame.wrapping_add(1);
-        self.bar.set_message(self.render());
+        // The spinner only turns while something is actually waiting. With
+        // nothing in flight the panel changes once a second, when an elapsed
+        // time ticks over, and the other seven frames are skipped entirely.
+        if self.spinning() {
+            self.frame = self.frame.wrapping_add(1);
+        }
+        let next = self.render();
+        if next == self.painted {
+            return;
+        }
+        self.painted = next.clone();
+        self.bar.set_message(next);
+    }
+
+    fn spinning(&self) -> bool {
+        self.players
+            .iter()
+            .any(|(_, player)| player.phase == Phase::Connecting)
     }
 
     fn render(&self) -> String {
