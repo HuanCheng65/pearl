@@ -498,11 +498,11 @@ fn collect_candidates(
                     addr: SocketAddr::new(*ip, port),
                 }
             }
-            IpAddr::V4(_) => Candidate {
+            IpAddr::V4(address) if is_own_lan_address(*address, mapped_addresses) => Candidate {
                 kind: CandidateKind::Lan,
                 addr: SocketAddr::new(*ip, port),
             },
-            IpAddr::V6(_) => continue,
+            IpAddr::V4(_) | IpAddr::V6(_) => continue,
         };
         match candidate.kind {
             CandidateKind::Lan => lan_candidates.insert(candidate),
@@ -590,6 +590,30 @@ fn is_global_ipv6(ip: &IpAddr) -> bool {
     matches!(ip, IpAddr::V6(address) if is_global_ipv6_address(*address))
 }
 
+/// Whether an interface address is worth telling a peer about as a local one.
+///
+/// A local candidate only pays off when the peer turns out to be on the same
+/// network, so what belongs in that list is the private addresses. A globally
+/// routable one means this machine is on the internet with nothing in front of
+/// it, which is real and worth keeping — but only when the internet agrees
+/// that is where it is.
+///
+/// Names alone cannot sort this out. Virtual adapters hand out globally
+/// routable addresses they have no claim to, and a Windows machine offered a
+/// peer one out of a range assigned to a foreign military, installed by a game
+/// accelerator, under a name no prefix list would have caught. Two of the three
+/// addresses it published led nowhere, and since the window is shared out
+/// across candidates, the address that could answer got a third of the probes.
+fn is_own_lan_address(address: std::net::Ipv4Addr, mapped_addresses: &[SocketAddr]) -> bool {
+    let carrier_grade = address.octets()[0] == 100 && (64..128).contains(&address.octets()[1]);
+    address.is_private()
+        || address.is_link_local()
+        || carrier_grade
+        || mapped_addresses
+            .iter()
+            .any(|mapped| mapped.ip() == IpAddr::V4(address))
+}
+
 fn is_global_ipv6_address(ip: Ipv6Addr) -> bool {
     let first = ip.octets()[0];
     let second = ip.octets()[1];
@@ -629,6 +653,25 @@ fn is_virtual_interface(name: &str) -> bool {
     ]
     .iter()
     .any(|prefix| name.starts_with(prefix))
+        // Windows names an adapter after the product that installed it, in
+        // whatever language the machine runs in, so a prefix match reaches
+        // almost none of them. These fragments are the product names
+        // themselves and survive the surrounding text.
+        || [
+            "hyper-v",
+            "openvpn",
+            "tailscale",
+            "tap-windows",
+            "vethernet",
+            "virtualbox",
+            "vmware",
+            "wintun",
+            "wireguard",
+            "wsl",
+            "zerotier",
+        ]
+        .iter()
+        .any(|fragment| name.contains(fragment))
 }
 
 #[cfg(test)]
@@ -900,9 +943,36 @@ mod tests {
         // gave a peer four addresses of which three led nowhere.
         assert!(is_virtual_interface("utun0"));
         assert!(is_virtual_interface("utun3"));
+        // Windows names an adapter after whatever installed it, so the
+        // fragment has to survive the surrounding words.
+        assert!(is_virtual_interface("VMware Network Adapter VMnet8"));
+        assert!(is_virtual_interface("vEthernet (Default Switch)"));
+        assert!(is_virtual_interface("VirtualBox Host-Only Network"));
+        assert!(is_virtual_interface("TAP-Windows Adapter V9"));
         assert!(!is_virtual_interface("eth0"));
         assert!(!is_virtual_interface("wlan0"));
         assert!(!is_virtual_interface("en0"));
+        assert!(!is_virtual_interface("Ethernet 2"));
+        assert!(!is_virtual_interface("Wi-Fi"));
+    }
+
+    #[test]
+    fn keeps_only_addresses_a_peer_on_this_network_could_use() {
+        let public = SocketAddr::from(([203, 0, 113, 8], 25_585));
+        for private in [[192, 168, 1, 5], [10, 0, 0, 2], [172, 16, 3, 4]] {
+            assert!(is_own_lan_address(private.into(), &[public]));
+        }
+        // Carrier-grade space is somebody's real network, however awkward.
+        assert!(is_own_lan_address([100, 89, 153, 113].into(), &[public]));
+
+        // A machine with nothing in front of it: the internet agrees, so this
+        // is where it really is.
+        assert!(is_own_lan_address([203, 0, 113, 8].into(), &[public]));
+
+        // What virtual adapters hand out. Globally routable, claimed by
+        // nothing, and a probe timeout for every peer that is told about it.
+        assert!(!is_own_lan_address([28, 0, 0, 1].into(), &[public]));
+        assert!(!is_own_lan_address([198, 18, 0, 1].into(), &[public]));
     }
 
     #[test]
