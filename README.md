@@ -209,22 +209,62 @@ RUST_LOG=pearl_core=debug cargo run -p pearl-cli -- join '<INVITE>'
 
 Use [docs/M2_TESTING.md](docs/M2_TESTING.md) for the two-machine acceptance procedure and result template.
 
-## Release Binaries
+## Release
 
-The `Release binaries` GitHub Actions workflow builds these archives:
-
-- Linux x86_64 and ARM64, statically linked with MUSL.
-- Windows x86_64 and ARM64, built with the native MSVC toolchain.
-- macOS Universal, containing Intel and Apple Silicon slices with ad-hoc signing.
-
-Run the workflow manually to download artifacts from GitHub Actions. Pushing a `v*` tag also creates a GitHub Release with all archives and `SHA256SUMS`:
+The version lives in one place: `version` under `[workspace.package]` in the
+root `Cargo.toml`. The signaling Worker is told its version when it is
+deployed, so there is nothing to keep in step:
 
 ```bash
-git tag v0.1.3
-git push origin v0.1.3
+scripts/deploy-signal.sh
 ```
 
-For a local Unix build, the packaging script compiles the selected Rust target and creates an archive plus its checksum under `dist/`:
+A Worker answering `/health` with `"version": "dev"` was started locally rather
+than deployed, which is worth being able to tell apart. Deploying stays manual:
+it is a running service, and releasing binaries is not by itself a decision to
+replace it.
+
+To release, set the version, commit, and push the tag:
+
+```bash
+# edit version = "..." under [workspace.package] in Cargo.toml
+cargo update --workspace
+git commit -a -m "chore: release 0.2.0"
+git tag v0.2.0
+git push origin main --tags
+```
+
+The tag runs the full test suite first, then builds and attaches:
+
+| Archive | Platform |
+| --- | --- |
+| `pearl-<version>-linux-x86_64.tar.gz` | Linux x86-64, statically linked against musl |
+| `pearl-<version>-linux-aarch64.tar.gz` | Linux ARM64, statically linked against musl |
+| `pearl-<version>-windows-x86_64.zip` | Windows x86-64, native MSVC toolchain |
+| `pearl-<version>-windows-aarch64.zip` | Windows ARM64, native MSVC toolchain |
+| `pearl-<version>-macos-universal.tar.gz` | macOS, both architectures in one binary, ad-hoc signed |
+
+`SHA256SUMS` covers every archive. A tag whose name does not match the version
+in the tree fails the build rather than publishing archives that contradict
+their own release.
+
+**Release binaries** can also be run by hand. With a tag, it rebuilds that tag
+and attaches the results, which is what to use when one platform failed and
+only that needs retrying. Without one, it builds the current branch and
+publishes nothing — the way to get binaries for testing, or to check a platform
+still compiles, without spending a version number.
+
+Choosing the version and writing the changelog are still manual. release-plz
+was tried and does not work here: it identifies which commits belong to which
+crate by running `cargo package`, and `cargo package` cannot run on a workspace
+whose binary depends on a library that was never published. The failure only
+appears once a release exists to compare against, so the first release would
+have succeeded and every one after it failed.
+
+### Building locally
+
+The packaging script compiles one target and writes an archive and its checksum
+under `dist/`:
 
 ```bash
 bash scripts/package-release.sh
@@ -232,7 +272,7 @@ cd dist
 sha256sum --check pearl-0.1.3-linux-x86_64.tar.gz.sha256
 ```
 
-Build the three local test targets in one command with `cross`:
+`cross` builds the three local test targets in one command:
 
 ```bash
 cargo install cross --locked
@@ -241,66 +281,8 @@ cd dist
 sha256sum --check SHA256SUMS
 ```
 
-`PEARL_TARGETS` accepts a space-separated `rust-target:archive-label` list when a smaller target set is useful.
-
-## Release
-
-The version number is not chosen by hand. Commits on `main` follow
-[Conventional Commits](https://www.conventionalcommits.org/), and
-[release-plz](https://release-plz.dev/) reads them to work out which part of
-the version they move, writes `CHANGELOG.md`, and opens a pull request titled
-`chore: release <version>`. That pull request is rewritten on every push until
-it is merged, so what is pending is always current.
-
-**Merging that pull request is the release.** It tags the commit, opens the
-GitHub release with the changelog as its notes, and then builds and attaches:
-
-| Archive | Platform |
-| --- | --- |
-| `pearl-<version>-linux-x86_64.tar.gz` | Linux x86-64, statically linked against musl |
-| `pearl-<version>-linux-aarch64.tar.gz` | Linux ARM64, statically linked against musl |
-| `pearl-<version>-windows-x86_64.zip` | Windows x86-64 |
-| `pearl-<version>-windows-aarch64.zip` | Windows ARM64 |
-| `pearl-<version>-macos-universal.tar.gz` | macOS, both architectures in one binary |
-
-`SHA256SUMS` covers every archive. Nothing is built until the same checks a
-pull request faces have passed.
-
-### One-time setup
-
-A tag pushed with a workflow's own `GITHUB_TOKEN` cannot start another
-workflow, so release-plz needs a token that is not it — otherwise the tag
-appears and the binaries never build. Create a GitHub App for the repository
-with **Contents: read and write** and **Pull requests: read and write**,
-install it on the repository, and store two secrets:
-
-| Secret | Value |
-| --- | --- |
-| `RELEASE_APP_ID` | The App's ID |
-| `RELEASE_APP_PRIVATE_KEY` | The private key generated in the App's settings |
-
-A fine-grained personal access token with the same two permissions works as
-well; swap the `actions/create-github-app-token` step for the secret holding
-it. The App is preferred only because its tokens are short-lived and belong to
-the repository rather than to a person.
-
-The version lives only in the workspace `Cargo.toml`. The signaling Worker is
-told its version when it is deployed:
-
-```bash
-scripts/deploy-signal.sh
-```
-
-A Worker that answers `/health` with `"version": "dev"` was started locally
-rather than deployed, which is worth being able to tell apart. Deploying stays
-manual: it is a running service, and releasing the binaries is not by itself a
-decision to replace it.
-
-**Release binaries** can also be run by hand. With a tag, it rebuilds that tag
-and attaches the results — which is what to use when one platform failed and
-only that needs retrying. Without one, it builds the current branch and
-publishes nothing, which is how to check that a platform still compiles without
-spending a version number on it.
+`PEARL_TARGETS` accepts a space-separated `rust-target:archive-label` list when
+a smaller target set is useful.
 
 ## Verify
 
