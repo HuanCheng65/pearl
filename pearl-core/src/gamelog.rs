@@ -14,6 +14,7 @@
 use std::io::SeekFrom;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -37,31 +38,37 @@ const PORT_MARKERS: &[&str] = &[
 /// the room before the world is open — so this is a value that arrives rather
 /// than one that is passed in. Streams wait for it instead of failing.
 #[derive(Debug, Clone)]
-pub struct MinecraftTarget(watch::Receiver<Option<SocketAddr>>);
+pub struct MinecraftTarget {
+    receiver: watch::Receiver<Option<SocketAddr>>,
+    /// Held so a fixed target's channel never reports itself closed. A watched
+    /// log keeps its sender in the watcher task instead.
+    _sender: Option<Arc<watch::Sender<Option<SocketAddr>>>>,
+}
 
 impl MinecraftTarget {
     pub fn fixed(address: SocketAddr) -> Self {
         let (sender, receiver) = watch::channel(Some(address));
-        // Keeping the sender alive means `resolve` never sees a closed channel.
-        std::mem::forget(sender);
-        Self(receiver)
+        Self {
+            receiver,
+            _sender: Some(Arc::new(sender)),
+        }
     }
 
     pub fn current(&self) -> Option<SocketAddr> {
-        *self.0.borrow()
+        *self.receiver.borrow()
     }
 
     /// Waits until the game has announced a port.
     pub async fn resolve(&mut self) -> Result<SocketAddr> {
-        if let Some(address) = *self.0.borrow_and_update() {
+        if let Some(address) = *self.receiver.borrow_and_update() {
             return Ok(address);
         }
         loop {
-            self.0
+            self.receiver
                 .changed()
                 .await
                 .context("the Minecraft log watcher stopped before announcing a port")?;
-            if let Some(address) = *self.0.borrow_and_update() {
+            if let Some(address) = *self.receiver.borrow_and_update() {
                 return Ok(address);
             }
         }
@@ -79,7 +86,13 @@ pub fn watch_log(path: PathBuf) -> (MinecraftTarget, tokio::task::JoinHandle<()>
             tracing::warn!(path = %path.display(), "stopped watching the Minecraft log: {error:#}");
         }
     });
-    (MinecraftTarget(receiver), handle)
+    (
+        MinecraftTarget {
+            receiver,
+            _sender: None,
+        },
+        handle,
+    )
 }
 
 async fn follow(path: &Path, sender: &watch::Sender<Option<SocketAddr>>) -> Result<()> {
@@ -238,7 +251,7 @@ mod tests {
                 if address.port() != 52_731 {
                     return address;
                 }
-                target.0.changed().await.unwrap();
+                target.receiver.changed().await.unwrap();
             }
         })
         .await

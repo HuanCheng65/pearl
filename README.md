@@ -16,7 +16,18 @@ Pearl provides P2P connectivity for Minecraft launchers. The current implementat
 - CLI workflow: `pearl host --mc-port <PORT>` and `pearl join '<INVITE>'` complete a host/guest session.
 - Abuse controls: Cloudflare rate-limit binding, room size limit, message validation, and host-auth backoff.
 
-M2a is ready for two-machine testing and serves several guests at once, each with its own path and tunnel. Joining takes twelve digits, authenticated with a password key exchange bound to the QUIC connection. The host can read its LAN port out of the game's log, and guests see the room in Minecraft's own multiplayer list. M2b adds connection rebuild, per-path virtual-address migration, and authenticated `via` forwarding. M3 adds the launcher JSON-RPC surface and short-password authentication. M4 adds birthday-paradox punching and field-tuned diagnostics.
+A host serves several guests at once, each with its own path and tunnel.
+Joining takes twelve digits, authenticated with a password key exchange bound
+to the QUIC connection. Signaling reconnects on its own and re-announces
+candidates when the machine changes network. The host can read its LAN port out
+of the game's log, guests see the room in Minecraft's own multiplayer list, and
+a launcher can drive the whole thing over JSON-RPC.
+
+Still to come: M2b keeps probing after a connection is up so a better path can
+take over and a failed one can be replaced — today a path is chosen once and
+kept for the session. M2b also brings authenticated `via` forwarding for peers
+that cannot reach each other directly. M4 covers field tuning of the
+birthday-paradox punching already implemented, and failure diagnostics.
 
 ## Probe The Network
 
