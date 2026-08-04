@@ -74,6 +74,11 @@ Join `127.0.0.1:25566` from Minecraft Direct Connection and play for at least te
 - The room appears in Minecraft's multiplayer screen on the guest's machine, named after the host, without using Direct Connection.
 - Interrupting the network between the host and the signaling service leaves connected guests playing, and the host prints `Signaling connected` once it is back. A guest that joins afterwards still connects, which is what proves the host re-published its candidates.
 - Stopping the Minecraft server while the tunnel is up produces a `tunnel stream failed` warning naming the unreachable port rather than silence.
+- With the guest on Wi-Fi and a wired route to the host also available, unplugging or disabling one of them prints `Path switched` and **the player stays in the world** — no kick, no rejoin, no chat disconnect message. This is the point of the whole path layer; a player being thrown out is a failure even if it reconnects.
+- After that switch, the guest prints a `Switch cost` line. Record the numbers: they are the measurement that decides whether carrying congestion state across a switch is acceptable or whether the connection has to be rebuilt instead. Single-digit lost packets is fine; tens or hundreds is not.
+- Killing the active path outright (blocking the peer's address at the firewall) prints `Path lost` and then either a `Path switched` to something else or, after ten seconds, a clean failure — not a hang.
+- With three players where two cannot reach each other, the third carries: the stuck player prints `Relayed path`, the carrying player logs `carrying packets between two peers`, and the game works. Force this with `--relay-only` on the stuck player when the networks are too cooperative to reproduce it naturally.
+- The carrying player's own game is unaffected while forwarding, and closing the carried player's session leaves the carrier playing.
 
 ## Result Record
 
@@ -88,6 +93,8 @@ Selected path:
 RTT:
 Time to connect:
 Session duration:
+Path switches observed / switch cost:
+Carried by another player:
 Result:
 Error and diagnostics:
 ```
