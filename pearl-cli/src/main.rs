@@ -485,6 +485,14 @@ fn print_report(report: &probe::ProbeReport) {
     println!("NAT class        {:?}", report.nat.class);
     println!("Global IPv6      {}", yes_no(report.nat.ip6));
     println!("UDP blocked      {}", yes_no(report.nat.udp_blocked));
+    println!("Same address     {}", yes_no(report.nat.ip_stable));
+    if !report.nat.ip_stable {
+        print_wrapped(
+            "the servers below saw this machine at different public addresses, so a \
+             carrier NAT is picking one per destination. No IPv4 address published here \
+             is reachable by another player; a direct path needs IPv6 or a local network.",
+        );
+    }
     println!();
     println!("Candidates");
     for candidate in &report.candidates {

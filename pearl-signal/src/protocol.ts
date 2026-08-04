@@ -33,6 +33,10 @@ export interface Endpoint {
     class: NatClass;
     ip6: boolean;
     udp_blocked: boolean;
+    /// Whether every destination sees that machine at the same public address.
+    /// A carrier NAT that picks one per destination leaves nothing for a peer
+    /// to aim at, so the other side skips IPv4 punching entirely.
+    ip_stable: boolean;
   };
 }
 
@@ -194,6 +198,13 @@ function parseEndpoint(value: Record<string, unknown>): ParseResult {
   if (typeof value.nat.ip6 !== "boolean" || typeof value.nat.udp_blocked !== "boolean") {
     return invalid("bad_nat", "nat flags must be booleans");
   }
+  // Absent from clients built before the measurement existed. Missing means
+  // "not measured", and treating that as unstable would send working pairs
+  // through a carrier for nothing.
+  const ipStable = value.nat.ip_stable ?? true;
+  if (typeof ipStable !== "boolean") {
+    return invalid("bad_nat", "nat flags must be booleans");
+  }
 
   return {
     ok: true,
@@ -204,6 +215,7 @@ function parseEndpoint(value: Record<string, unknown>): ParseResult {
         class: natClass,
         ip6: value.nat.ip6,
         udp_blocked: value.nat.udp_blocked,
+        ip_stable: ipStable,
       },
     },
   };

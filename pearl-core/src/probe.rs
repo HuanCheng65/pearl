@@ -97,6 +97,24 @@ pub struct NatProfile {
     pub class: NatClass,
     pub ip6: bool,
     pub udp_blocked: bool,
+    /// Whether every destination sees this machine at the same public address.
+    ///
+    /// A carrier NAT that spreads one subscriber across an address pool picks
+    /// the outside address per destination. The mapping it makes towards a
+    /// peer is then at an address STUN never showed us and the peer was never
+    /// told, so probes aimed at the address we did publish arrive at a
+    /// different subscriber entirely. No number of them fixes that: this is
+    /// the line between a punch that is unlikely and one that cannot work.
+    ///
+    /// Two observations from different servers are needed to tell, so this
+    /// stays true when fewer came back. Acting on a measurement that was never
+    /// made would send working pairs to a carrier for nothing.
+    #[serde(default = "stable_until_measured")]
+    pub ip_stable: bool,
+}
+
+fn stable_until_measured() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -385,6 +403,7 @@ async fn observe<S: stun::StunSocket>(
             class: nat_class,
             ip6: has_global_ipv6,
             udp_blocked,
+            ip_stable: mapping_ip_is_stable(&mapped_addresses),
         },
         observations,
         port_taken: None,
@@ -490,6 +509,19 @@ fn adopt_mapped_candidate(candidates: &mut Vec<Candidate>, external: SocketAddr)
     });
 }
 
+/// Whether every server that answered saw the same public address.
+///
+/// Only the address is compared, never the port: ports differing per
+/// destination is ordinary symmetric behaviour that hole punching is built to
+/// handle, while the address differing takes the target away altogether.
+fn mapping_ip_is_stable(mapped_addresses: &[SocketAddr]) -> bool {
+    let mut addresses = mapped_addresses.iter().map(|address| address.ip());
+    let Some(first) = addresses.next() else {
+        return true;
+    };
+    addresses.all(|address| address == first)
+}
+
 fn classify_nat(
     interface_ips: &[IpAddr],
     local_port: u16,
@@ -583,6 +615,35 @@ mod tests {
             ),
             NatClass::Edm
         );
+    }
+
+    #[test]
+    fn a_port_that_moves_between_servers_is_still_one_address() {
+        // The everyday symmetric NAT. Hole punching exists for exactly this,
+        // so it must not be mistaken for the case nothing can reach.
+        assert!(mapping_ip_is_stable(&[
+            SocketAddr::from(([203, 0, 113, 8], 52_801)),
+            SocketAddr::from(([203, 0, 113, 8], 52_917)),
+        ]));
+    }
+
+    #[test]
+    fn an_address_that_moves_between_servers_is_not_stable() {
+        assert!(!mapping_ip_is_stable(&[
+            SocketAddr::from(([203, 0, 113, 8], 52_801)),
+            SocketAddr::from(([203, 0, 113, 9], 52_801)),
+        ]));
+    }
+
+    #[test]
+    fn one_observation_or_none_is_not_enough_to_call_it_unstable() {
+        // Reporting an unmeasured value as false would send a pair that has a
+        // working path straight to a carrier.
+        assert!(mapping_ip_is_stable(&[]));
+        assert!(mapping_ip_is_stable(&[SocketAddr::from((
+            [203, 0, 113, 8],
+            52_801
+        ))]));
     }
 
     #[test]

@@ -1594,8 +1594,8 @@ async fn punch_peer(
         peer,
         &command.candidates,
         command.start_at,
-        local_nat.class,
-        peer_nat.class,
+        &local_nat,
+        &peer_nat,
         PunchConfig::default(),
     )
     .await
@@ -1638,6 +1638,24 @@ fn no_direct_path_reason(local: &NatProfile, peer: &NatProfile) -> String {
             "{blocked}, and no amount of hole punching gets around that. \
              Another player in the room can carry the traffic, or try a network \
              that does not filter UDP."
+        );
+    }
+
+    // Ahead of anything about ports, because it is the one branch where no
+    // retry, no third player and no amount of patience changes the answer for
+    // a direct IPv4 path.
+    let unaddressable = match (local.ip_stable, peer.ip_stable) {
+        (false, false) => Some("both networks are"),
+        (false, true) => Some("this network is"),
+        (true, false) => Some("the other player's network is"),
+        (true, true) => None,
+    };
+    if let Some(which) = unaddressable {
+        return format!(
+            "{which} behind a carrier NAT that uses a different public address for every \
+             destination, so there is no address either of you could publish that the other \
+             could reach. Another player in the room can carry the traffic. IPv6, if the \
+             network offers it, sidesteps this entirely and is worth turning on."
         );
     }
 
@@ -1868,6 +1886,7 @@ mod tests {
             class,
             ip6: false,
             udp_blocked,
+            ip_stable: true,
         }
     }
 

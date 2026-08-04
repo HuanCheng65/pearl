@@ -57,7 +57,9 @@ interface SocketAttachment {
 
 interface CompactEndpoint {
   c: Array<[Endpoint["candidates"][number]["kind"], string]>;
-  n: [Endpoint["nat"]["class"], 0 | 1, 0 | 1];
+  // The fourth slot is absent in attachments stored before the measurement
+  // existed, which reads back as "not measured".
+  n: [Endpoint["nat"]["class"], 0 | 1, 0 | 1] | [Endpoint["nat"]["class"], 0 | 1, 0 | 1, 0 | 1];
 }
 
 interface StoredSocketAttachment {
@@ -740,6 +742,7 @@ function encodeAttachment(attachment: SocketAttachment): StoredSocketAttachment 
         attachment.endpoint.nat.class,
         attachment.endpoint.nat.ip6 ? 1 : 0,
         attachment.endpoint.nat.udp_blocked ? 1 : 0,
+        attachment.endpoint.nat.ip_stable ? 1 : 0,
       ],
     };
   }
@@ -766,6 +769,7 @@ function decodeAttachment(stored: StoredSocketAttachment): SocketAttachment {
         class: stored.e.n[0],
         ip6: stored.e.n[1] === 1,
         udp_blocked: stored.e.n[2] === 1,
+        ip_stable: stored.e.n[3] !== 0,
       },
     };
   }

@@ -15,7 +15,7 @@ use tokio::time::{Instant, sleep_until};
 use crate::frame::{FRAME_LEN, FrameKind, ProbeFrame};
 use crate::identity::NodeId;
 use crate::magicsock::{InboundProbe, MagicSocket, ProbeStream};
-use crate::probe::{Candidate, CandidateKind, NatClass};
+use crate::probe::{Candidate, CandidateKind, NatClass, NatProfile};
 
 const RECV_BUFFER_LEN: usize = 1_200;
 const MAX_PEER_REFLEXIVE_CANDIDATES: usize = 16;
@@ -392,6 +392,12 @@ pub async fn punch(
     start_at_unix_ms: u64,
     config: PunchConfig,
 ) -> Result<PunchOutcome, PunchError> {
+    let unknown = NatProfile {
+        class: NatClass::Unknown,
+        ip6: false,
+        udp_blocked: false,
+        ip_stable: true,
+    };
     punch_with_nat(
         socket,
         probes,
@@ -399,8 +405,8 @@ pub async fn punch(
         peer,
         candidates,
         start_at_unix_ms,
-        NatClass::Unknown,
-        NatClass::Unknown,
+        &unknown,
+        &unknown,
         config,
     )
     .await
@@ -414,14 +420,34 @@ pub async fn punch_with_nat(
     peer: NodeId,
     candidates: &[Candidate],
     start_at_unix_ms: u64,
-    local_nat: NatClass,
-    peer_nat: NatClass,
+    local_nat: &NatProfile,
+    peer_nat: &NatProfile,
     config: PunchConfig,
 ) -> Result<PunchOutcome, PunchError> {
+    // One side handing out a different public address per destination is
+    // enough to make every public IPv4 address in the room meaningless: the
+    // mapping made towards the other player is at an address nobody was told,
+    // and the one that was published belongs to a different subscriber. The
+    // addresses that do not go through that NAT — a shared local network, a
+    // global IPv6 address, a port the router forwards on purpose — are
+    // untouched and still worth every probe.
+    let addressable = local_nat.ip_stable && peer_nat.ip_stable;
+    if !addressable {
+        tracing::info!(
+            %peer,
+            local_ip_stable = local_nat.ip_stable,
+            peer_ip_stable = peer_nat.ip_stable,
+            "a carrier NAT here uses a different public address per destination; \
+             dropping the public IPv4 candidates rather than probing an address \
+             that cannot answer",
+        );
+    }
+
     let dual_stack = socket.supports_ipv6();
     let mut candidates: Vec<_> = candidates
         .iter()
         .filter(|candidate| dual_stack || candidate.addr.is_ipv4())
+        .filter(|candidate| addressable || candidate.kind != CandidateKind::Stun)
         .cloned()
         .collect();
     if candidates.is_empty() {
@@ -438,7 +464,12 @@ pub async fn punch_with_nat(
         );
     }
 
-    let birthday_role = birthday_role(local_nat, peer_nat);
+    // Guessing ports only makes sense once the address they sit behind is
+    // known, so an unstable address rules out the whole phase rather than
+    // just its targets.
+    let birthday_role = addressable
+        .then(|| birthday_role(local_nat.class, peer_nat.class))
+        .flatten();
     let mut diagnostics = PunchDiagnostics {
         server_clock_delta_ms: server_clock_delta_ms(start_at_unix_ms),
         local_start_delay_ms: config.start_delay.as_millis().min(u128::from(u64::MAX)) as u64,
@@ -1527,9 +1558,7 @@ mod tests {
     /// spent probing a peer that has already stopped listening.
     #[tokio::test]
     async fn a_second_birthday_phase_gives_way_rather_than_queueing() {
-        // Held across the first punch. No other test reaches this phase —
-        // `punch` passes an unknown mapping class on both sides, which has no
-        // birthday role — so holding the process-wide turn starves nothing.
+        let _serial = BIRTHDAY_TESTS.lock().await;
         let held = BIRTHDAY_TURN.acquire().await.unwrap();
 
         let config = PunchConfig {
@@ -1559,6 +1588,112 @@ mod tests {
         assert!(matches!(error, PunchError::Timeout(_)), "{error}");
     }
 
+    /// The birthday turn is one permit for the whole process, so tests that
+    /// reach that phase have to queue behind each other rather than reading
+    /// one another's turn as a busy network.
+    static BIRTHDAY_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// A carrier NAT that picks a public address per destination leaves the
+    /// peer nothing to aim at. Probing the address it published is not a long
+    /// shot, it is a different subscriber — so those candidates go, and so
+    /// does the guessing that only means anything behind a known address.
+    #[tokio::test]
+    async fn an_unstable_public_address_takes_the_public_candidates_out() {
+        let _serial = BIRTHDAY_TESTS.lock().await;
+        let config = PunchConfig {
+            start_delay: Duration::ZERO,
+            duration: Duration::from_millis(150),
+            birthday_duration: Duration::from_millis(150),
+            birthday_initial_delay: Duration::from_millis(20),
+            birthday_round_interval: Duration::from_millis(50),
+            birthday_guess_count: 4,
+            birthday_guess_rounds: 1,
+            ..PunchConfig::default()
+        };
+        let unstable = NatProfile {
+            ip_stable: false,
+            ..profile(NatClass::Eim)
+        };
+
+        // Nothing else left to try, so it gives up at once instead of
+        // spending the whole window on an address that cannot answer.
+        let error = punch_against(&config, &[CandidateKind::Stun], &unstable).await;
+        assert!(matches!(error, PunchError::NoCandidates), "{error}");
+
+        // The very same candidate is worth the full window once the address
+        // holds still, so it is the measurement doing this and not the setup.
+        let error = punch_against(&config, &[CandidateKind::Stun], &profile(NatClass::Eim)).await;
+        assert!(matches!(error, PunchError::Timeout(_)), "{error}");
+
+        // A local address never passes through that NAT, so it stays.
+        let error = punch_against(
+            &config,
+            &[CandidateKind::Lan, CandidateKind::Stun],
+            &unstable,
+        )
+        .await;
+        let PunchError::Timeout(diagnostics) = error else {
+            panic!("a local candidate should still have been probed: {error}");
+        };
+        assert_eq!(
+            diagnostics.birthday_guesses, 0,
+            "guessed ports behind an address nobody knows",
+        );
+    }
+
+    /// Punches as the guessing side at addresses that never answer, one bound
+    /// socket per candidate so no probe draws an ICMP rejection.
+    async fn punch_against(
+        config: &PunchConfig,
+        kinds: &[CandidateKind],
+        local_nat: &NatProfile,
+    ) -> PunchError {
+        let local = Identity::generate().unwrap();
+        let peer = Identity::generate().unwrap();
+        let socket = MagicSocket::new(SocketSet::bind(0).await.unwrap()).unwrap();
+        let _endpoint = crate::transport::host_endpoint(socket.clone(), &local).unwrap();
+        let mut probes = socket.subscribe(peer.node_id());
+
+        let mut deaf = Vec::new();
+        let mut candidates = Vec::new();
+        for kind in kinds {
+            let listener = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            candidates.push(Candidate {
+                kind: *kind,
+                addr: SocketAddr::from((
+                    Ipv4Addr::LOCALHOST,
+                    listener.local_addr().unwrap().port(),
+                )),
+            });
+            deaf.push(listener);
+        }
+
+        punch_with_nat(
+            socket.clone(),
+            &mut probes,
+            local.node_id(),
+            peer.node_id(),
+            &candidates,
+            0,
+            local_nat,
+            &profile(NatClass::Edm),
+            config.clone(),
+        )
+        .await
+        .expect_err("nothing answers, so no path can be found")
+    }
+
+    fn profile(class: NatClass) -> NatProfile {
+        NatProfile {
+            class,
+            ip6: false,
+            udp_blocked: false,
+            ip_stable: true,
+        }
+    }
+
     /// Punches as the guessing side against an address that never answers.
     async fn punch_into_the_void(config: &PunchConfig) -> PunchError {
         let local = Identity::generate().unwrap();
@@ -1581,8 +1716,8 @@ mod tests {
                 addr: deaf_addr,
             }],
             0,
-            NatClass::Eim,
-            NatClass::Edm,
+            &profile(NatClass::Eim),
+            &profile(NatClass::Edm),
             config.clone(),
         )
         .await
