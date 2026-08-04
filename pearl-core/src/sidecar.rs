@@ -29,7 +29,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, broadcast};
 
 use crate::identity::NodeId;
-use crate::invite::JoinTarget;
+use crate::invite::Invite;
 use crate::punch::PathKind;
 use crate::session::{
     self, HostOptions, JoinOptions, MinecraftSource, SessionEvent, SessionOptions,
@@ -124,14 +124,12 @@ struct HostParams {
     mc_log: Option<PathBuf>,
     #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
-    allow_code_only: bool,
 }
 
 #[derive(Debug, Deserialize)]
 struct JoinParams {
-    /// A six-digit code or a full `pearl://` invitation.
-    target: String,
+    /// The twelve digits, in any of the shapes a person might send them.
+    invite: String,
     #[serde(default)]
     local_port: u16,
     #[serde(default)]
@@ -329,28 +327,21 @@ impl Sidecar {
                 if let Some(name) = params.name {
                     session.display_name = name;
                 }
-                let options = HostOptions {
-                    session,
-                    minecraft,
-                    allow_code_only: params.allow_code_only,
-                };
+                let options = HostOptions { session, minecraft };
                 self.start("host", |emit| session::run_host(options, emit))
                     .await
             }
             "join" => {
                 let params: JoinParams =
                     serde_json::from_value(params).context("read join parameters")?;
-                let target: JoinTarget = params
-                    .target
-                    .parse()
-                    .context("read the room code or invitation")?;
+                let invite: Invite = params.invite.parse().context("read the invitation")?;
                 let mut session = self.defaults.clone();
                 if let Some(name) = params.name {
                     session.display_name = name;
                 }
                 let options = JoinOptions {
                     session,
-                    target,
+                    invite,
                     local_port: params.local_port,
                 };
                 self.start("join", |emit| session::run_join(options, emit))
@@ -480,15 +471,11 @@ fn session_event_json(event: &SessionEvent) -> Value {
             "listen_addr": listen_addr.to_string(),
             "nat": nat,
         }),
-        SessionEvent::RoomCreated {
-            code,
-            invite,
-            code_only_enabled,
-        } => json!({
+        SessionEvent::RoomCreated { code, invite } => json!({
             "event": "room_created",
             "code": code,
             "invite": invite.to_string(),
-            "code_only_enabled": code_only_enabled,
+            "spoken": invite.spoken(),
         }),
         SessionEvent::WaitingForPeer => json!({ "event": "waiting" }),
         SessionEvent::Punching { peer, session } => peer_state(
@@ -508,19 +495,15 @@ fn session_event_json(event: &SessionEvent) -> Value {
         SessionEvent::PathFailed { peer, detail } => {
             peer_state(peer, "failed", json!({ "detail": detail }))
         }
-        SessionEvent::Connected {
-            peer,
-            authentication,
-        } => peer_state(
-            peer,
-            "connected",
-            json!({
-                "authentication": authentication.to_string(),
-            }),
-        ),
+        SessionEvent::Connected { peer } => peer_state(peer, "connected", json!({})),
         SessionEvent::Disconnected { peer, detail } => {
             peer_state(peer, "disconnected", json!({ "detail": detail }))
         }
+        SessionEvent::RoomLocked { wrong_passwords } => json!({
+            "event": "error",
+            "code": "room_locked",
+            "wrong_passwords": wrong_passwords,
+        }),
         SessionEvent::SignalOnline => json!({ "event": "signal", "connected": true }),
         SessionEvent::SignalOffline { detail } => json!({
             "event": "signal", "connected": false, "detail": detail,

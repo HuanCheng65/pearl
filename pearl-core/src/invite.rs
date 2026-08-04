@@ -1,115 +1,108 @@
+//! The invitation, as the two six-digit numbers a player reads out loud.
+//!
+//! DESIGN §3.2: an invitation is a room code and a room password. The code is
+//! sent to the signaling service to address a room; the password never leaves
+//! the two machines and is what the peers actually authenticate each other
+//! with. Both are six digits, so the whole thing is twelve digits a person can
+//! say over voice chat or type on a phone.
+//!
+//! Links exist only to save typing. `pearl://483920/517304` carries exactly
+//! the same two numbers, and is exactly as secure — there is no such thing as
+//! a "more secure" invitation here.
+
 use std::fmt;
 use std::str::FromStr;
 
-use anyhow::{Context, Result, bail};
-use data_encoding::BASE32_NOPAD;
-use ring::digest::{SHA256, digest};
-
-use crate::identity::NodeId;
+use anyhow::{Result, bail};
 
 const INVITE_SCHEME: &str = "pearl://";
-const ROOM_SECRET_LEN: usize = 16;
-const HOST_FINGERPRINT_LEN: usize = 32;
-const INVITE_PAYLOAD_LEN: usize = ROOM_SECRET_LEN + HOST_FINGERPRINT_LEN;
+const DIGITS: usize = 6;
+const PASSWORD_SPACE: u32 = 1_000_000;
 
+/// The shared secret behind an invitation.
+///
+/// Six digits is only enough because guessing is online and bounded: the host
+/// stops accepting connections after a handful of failures, so an attacker
+/// gets a handful of tries out of a million rather than an offline search.
+/// That is why this must never be sent to the signaling service, and why every
+/// room generates a fresh one.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct RoomSecret([u8; ROOM_SECRET_LEN]);
+pub struct RoomPassword(u32);
 
-impl RoomSecret {
+impl RoomPassword {
     pub fn random() -> Self {
-        Self(rand::random())
+        Self(rand::random::<u32>() % PASSWORD_SPACE)
     }
 
-    pub fn from_bytes(bytes: [u8; ROOM_SECRET_LEN]) -> Self {
-        Self(bytes)
+    /// Fails outside the six-digit range, so a password can never be built
+    /// from a value that would print as something the peer cannot type.
+    pub fn from_u32(value: u32) -> Result<Self> {
+        if value >= PASSWORD_SPACE {
+            bail!("room password must be a six-digit number");
+        }
+        Ok(Self(value))
     }
 
-    pub fn as_bytes(&self) -> &[u8; ROOM_SECRET_LEN] {
-        &self.0
+    /// The exact bytes both sides feed to the key exchange.
+    pub fn as_bytes(&self) -> [u8; DIGITS] {
+        let mut digits = [0_u8; DIGITS];
+        digits.copy_from_slice(self.to_string().as_bytes());
+        digits
     }
 }
 
-impl fmt::Debug for RoomSecret {
+impl fmt::Display for RoomPassword {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("RoomSecret(<redacted>)")
+        write!(f, "{:06}", self.0)
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct HostFingerprint([u8; HOST_FINGERPRINT_LEN]);
-
-impl HostFingerprint {
-    pub fn from_node_id(node_id: NodeId) -> Self {
-        let value = digest(&SHA256, node_id.as_bytes());
-        Self(
-            value
-                .as_ref()
-                .try_into()
-                .expect("SHA-256 produces 32 bytes"),
-        )
-    }
-
-    pub fn from_bytes(bytes: [u8; HOST_FINGERPRINT_LEN]) -> Self {
-        Self(bytes)
-    }
-
-    pub fn as_bytes(&self) -> &[u8; HOST_FINGERPRINT_LEN] {
-        &self.0
-    }
-}
-
-impl fmt::Debug for HostFingerprint {
+/// Never printed: a log line or a panic message carrying this would hand over
+/// the room.
+impl fmt::Debug for RoomPassword {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self, f)
+        f.write_str("RoomPassword(<redacted>)")
     }
 }
 
-impl fmt::Display for HostFingerprint {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&BASE32_NOPAD.encode(&self.0).to_ascii_lowercase())
+impl FromStr for RoomPassword {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        if value.len() != DIGITS || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            bail!("room password must contain six digits");
+        }
+        Self::from_u32(value.parse()?)
     }
 }
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Invite {
     code: String,
-    room_secret: RoomSecret,
-    host_fingerprint: HostFingerprint,
+    password: RoomPassword,
 }
 
 impl Invite {
-    pub fn generate(code: String, host: NodeId) -> Result<Self> {
-        validate_room_code(&code)?;
-        Ok(Self {
-            code,
-            room_secret: RoomSecret::random(),
-            host_fingerprint: HostFingerprint::from_node_id(host),
-        })
+    pub fn generate(code: String) -> Result<Self> {
+        Self::from_parts(code, RoomPassword::random())
     }
 
-    pub fn from_parts(
-        code: String,
-        room_secret: RoomSecret,
-        host_fingerprint: HostFingerprint,
-    ) -> Result<Self> {
+    pub fn from_parts(code: String, password: RoomPassword) -> Result<Self> {
         validate_room_code(&code)?;
-        Ok(Self {
-            code,
-            room_secret,
-            host_fingerprint,
-        })
+        Ok(Self { code, password })
     }
 
     pub fn code(&self) -> &str {
         &self.code
     }
 
-    pub fn room_secret(&self) -> RoomSecret {
-        self.room_secret
+    pub fn password(&self) -> RoomPassword {
+        self.password
     }
 
-    pub fn host_fingerprint(&self) -> HostFingerprint {
-        self.host_fingerprint
+    /// The form a player reads out: two groups of six digits.
+    pub fn spoken(&self) -> String {
+        format!("{} {}", self.code, self.password)
     }
 }
 
@@ -117,100 +110,41 @@ impl fmt::Debug for Invite {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Invite")
             .field("code", &self.code)
-            .field("host_fingerprint", &self.host_fingerprint)
             .finish_non_exhaustive()
     }
 }
 
 impl fmt::Display for Invite {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut payload = [0_u8; INVITE_PAYLOAD_LEN];
-        payload[..ROOM_SECRET_LEN].copy_from_slice(self.room_secret.as_bytes());
-        payload[ROOM_SECRET_LEN..].copy_from_slice(self.host_fingerprint.as_bytes());
-        let encoded = BASE32_NOPAD.encode(&payload).to_ascii_lowercase();
-        write!(f, "{INVITE_SCHEME}{}#{encoded}", self.code)
+        write!(f, "{INVITE_SCHEME}{}/{}", self.code, self.password)
     }
 }
 
 impl FromStr for Invite {
     type Err = anyhow::Error;
 
+    /// Accepts every shape the same twelve digits can arrive in: a link, the
+    /// two groups as spoken, or one run of digits. Someone reading numbers to
+    /// a friend should not have to care which.
     fn from_str(value: &str) -> Result<Self> {
-        let invite = value
-            .strip_prefix(INVITE_SCHEME)
-            .context("secure invite must start with pearl://")?;
-        let (code, encoded) = invite
-            .split_once('#')
-            .context("secure invite must contain a fragment")?;
-        validate_room_code(code)?;
-        if encoded.contains('#') {
-            bail!("secure invite contains multiple fragments");
+        let value = value.trim();
+        let body = value.strip_prefix(INVITE_SCHEME).unwrap_or(value);
+        let digits: String = body
+            .chars()
+            .filter(|character| !matches!(character, ' ' | '-' | '/' | '\t'))
+            .collect();
+        if digits.len() != DIGITS * 2 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            bail!(
+                "an invitation is twelve digits, as a link like pearl://483920/517304 or as \"483920 517304\""
+            );
         }
-        let payload = BASE32_NOPAD
-            .decode(encoded.to_ascii_uppercase().as_bytes())
-            .context("secure invite fragment contains invalid base32")?;
-        let payload: [u8; INVITE_PAYLOAD_LEN] = payload
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("secure invite fragment must encode 48 bytes"))?;
-        let room_secret = RoomSecret::from_bytes(
-            payload[..ROOM_SECRET_LEN]
-                .try_into()
-                .expect("room secret slice has fixed length"),
-        );
-        let host_fingerprint = HostFingerprint::from_bytes(
-            payload[ROOM_SECRET_LEN..]
-                .try_into()
-                .expect("fingerprint slice has fixed length"),
-        );
-        Self::from_parts(code.to_owned(), room_secret, host_fingerprint)
+        let (code, password) = digits.split_at(DIGITS);
+        Self::from_parts(code.to_owned(), password.parse()?)
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
-pub enum JoinTarget {
-    Secure(Invite),
-    Code(String),
-}
-
-impl JoinTarget {
-    pub fn code(&self) -> &str {
-        match self {
-            Self::Secure(invite) => invite.code(),
-            Self::Code(code) => code,
-        }
-    }
-
-    pub fn invite(&self) -> Option<&Invite> {
-        match self {
-            Self::Secure(invite) => Some(invite),
-            Self::Code(_) => None,
-        }
-    }
-}
-
-impl fmt::Debug for JoinTarget {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Secure(invite) => f.debug_tuple("Secure").field(invite).finish(),
-            Self::Code(code) => f.debug_tuple("Code").field(code).finish(),
-        }
-    }
-}
-
-impl FromStr for JoinTarget {
-    type Err = anyhow::Error;
-
-    fn from_str(value: &str) -> Result<Self> {
-        if value.starts_with(INVITE_SCHEME) {
-            return value.parse().map(Self::Secure);
-        }
-        validate_room_code(value)?;
-        Ok(Self::Code(value.to_owned()))
-    }
-}
-
-fn validate_room_code(code: &str) -> Result<()> {
-    if code.len() == 6 && code.bytes().all(|byte| byte.is_ascii_digit()) {
+pub fn validate_room_code(code: &str) -> Result<()> {
+    if code.len() == DIGITS && code.bytes().all(|byte| byte.is_ascii_digit()) {
         Ok(())
     } else {
         bail!("room code must contain six digits")
@@ -220,38 +154,84 @@ fn validate_room_code(code: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::identity::Identity;
 
     #[test]
-    fn secure_invite_round_trips() {
-        let identity = Identity::generate().unwrap();
+    fn an_invitation_round_trips_through_its_link() {
         let invite = Invite::from_parts(
             "483920".to_owned(),
-            RoomSecret::from_bytes([7; 16]),
-            HostFingerprint::from_node_id(identity.node_id()),
+            RoomPassword::from_u32(517_304).unwrap(),
         )
         .unwrap();
-        let encoded = invite.to_string();
-        assert!(encoded.starts_with("pearl://483920#"));
-        assert_eq!(encoded.parse::<Invite>().unwrap(), invite);
+        assert_eq!(invite.to_string(), "pearl://483920/517304");
+        assert_eq!(invite.spoken(), "483920 517304");
+        assert_eq!(invite.to_string().parse::<Invite>().unwrap(), invite);
+    }
+
+    /// A player reading twelve digits to a friend should not have to explain
+    /// where the spaces go.
+    #[test]
+    fn accepts_the_ways_a_person_would_actually_type_it() {
+        let expected = Invite::from_parts(
+            "483920".to_owned(),
+            RoomPassword::from_u32(517_304).unwrap(),
+        )
+        .unwrap();
+        for spelling in [
+            "pearl://483920/517304",
+            "483920 517304",
+            "483920-517304",
+            "483920517304",
+            "  483920 517304  ",
+        ] {
+            assert_eq!(
+                spelling.parse::<Invite>().unwrap(),
+                expected,
+                "{spelling} should be the same invitation",
+            );
+        }
     }
 
     #[test]
-    fn join_target_accepts_code_and_secure_invite() {
-        assert!(matches!(
-            "483920".parse::<JoinTarget>().unwrap(),
-            JoinTarget::Code(code) if code == "483920"
-        ));
-        let identity = Identity::generate().unwrap();
-        let invite = Invite::generate("483920".to_owned(), identity.node_id()).unwrap();
-        assert!(matches!(
-            invite.to_string().parse::<JoinTarget>().unwrap(),
-            JoinTarget::Secure(_)
-        ));
+    fn rejects_anything_that_is_not_twelve_digits() {
+        for spelling in [
+            "483920",
+            "48392051730",
+            "4839205173045",
+            "483920 51730a",
+            "",
+        ] {
+            assert!(
+                spelling.parse::<Invite>().is_err(),
+                "{spelling} is not an invitation",
+            );
+        }
+    }
+
+    /// Leading zeros are part of the password, so the digits a host reads out
+    /// have to be the digits a guest types.
+    #[test]
+    fn a_password_keeps_its_leading_zeros() {
+        let password = RoomPassword::from_u32(1_234).unwrap();
+        assert_eq!(password.to_string(), "001234");
+        assert_eq!(&password.as_bytes(), b"001234");
+        assert_eq!("001234".parse::<RoomPassword>().unwrap(), password);
     }
 
     #[test]
-    fn rejects_truncated_invite_payload() {
-        assert!("pearl://483920#aaaa".parse::<Invite>().is_err());
+    fn a_password_never_prints_itself_by_accident() {
+        let password = RoomPassword::from_u32(517_304).unwrap();
+        assert_eq!(format!("{password:?}"), "RoomPassword(<redacted>)");
+        let invite = Invite::from_parts("483920".to_owned(), password).unwrap();
+        assert!(!format!("{invite:?}").contains("517304"));
+    }
+
+    #[test]
+    fn random_passwords_stay_inside_the_six_digit_range() {
+        for _ in 0..1_000 {
+            let password = RoomPassword::random();
+            assert_eq!(password.to_string().len(), 6);
+            assert!(password.0 < PASSWORD_SPACE);
+        }
+        assert!(RoomPassword::from_u32(1_000_000).is_err());
     }
 }

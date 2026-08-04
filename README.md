@@ -16,7 +16,7 @@ Pearl provides P2P connectivity for Minecraft launchers. The current implementat
 - CLI workflow: `pearl host --mc-port <PORT>` and `pearl join '<INVITE>'` complete a host/guest session.
 - Abuse controls: Cloudflare rate-limit binding, room size limit, message validation, and host-auth backoff.
 
-M2a is ready for two-machine testing and serves several guests at once, each with its own path and tunnel. The host can read its LAN port out of the game's log, and guests see the room in Minecraft's own multiplayer list. M2b adds connection rebuild, per-path virtual-address migration, and authenticated `via` forwarding. M3 adds the launcher JSON-RPC surface and short-password authentication. M4 adds birthday-paradox punching and field-tuned diagnostics.
+M2a is ready for two-machine testing and serves several guests at once, each with its own path and tunnel. Joining takes twelve digits, authenticated with a password key exchange bound to the QUIC connection. The host can read its LAN port out of the game's log, and guests see the room in Minecraft's own multiplayer list. M2b adds connection rebuild, per-path virtual-address migration, and authenticated `via` forwarding. M3 adds the launcher JSON-RPC surface and short-password authentication. M4 adds birthday-paradox punching and field-tuned diagnostics.
 
 ## Probe The Network
 
@@ -103,16 +103,21 @@ cargo run -p pearl-cli -- host \
   --name Steve
 ```
 
-Pearl prints a six-digit room code and a secure invitation:
+Pearl prints twelve digits — a room code and a room password:
 
 ```bash
-Secure invite    pearl://483920#<base32-secret-and-fingerprint>
+Room code        483920
+Invitation       483920 517304
+Or send          pearl://483920/517304
 ```
 
-Send the full invitation to the guest. Quote it when invoking the shell so the fragment remains part of the argument:
+Read the twelve digits to the guest, or send the link. Both carry the same two
+numbers and are equally secure; the link only saves typing. The password never
+reaches the signaling service — it is what the two machines authenticate each
+other with:
 
 ```bash
-cargo run -p pearl-cli -- join 'pearl://483920#<base32-secret-and-fingerprint>' \
+cargo run -p pearl-cli -- join '483920 517304' \
   --signal http://127.0.0.1:8787 \
   --name Alex
 ```
@@ -155,14 +160,7 @@ Status lines go to stdout; diagnostics go to stderr through `tracing`, filtered 
 RUST_LOG=pearl_core=debug cargo run -p pearl-cli -- join '<INVITE>'
 ```
 
-`pearl_core=info` (the default) reports the selected path, birthday-punch rounds, guest authentication, and any tunnel stream that fails — including a Minecraft port that refuses connections, which otherwise looks exactly like a healthy tunnel. `pearl_core=debug` adds one line per candidate that answers a probe. `RUST_LOG=debug` also includes quinn's own logs.
-
-Six-digit code compatibility mode trusts the identities delivered by the signaling service. Enable it explicitly on the host, then join with the code:
-
-```bash
-cargo run -p pearl-cli -- host --mc-port 52731 --allow-code-only
-cargo run -p pearl-cli -- join 483920
-```
+`pearl_core=info` (the default) reports the selected path, birthday-punch rounds, guests admitted and turned away, and any tunnel stream that fails — including a Minecraft port that refuses connections, which otherwise looks exactly like a healthy tunnel. `pearl_core=debug` adds one line per candidate that answers a probe. `RUST_LOG=debug` also includes quinn's own logs.
 
 Use [docs/M2_TESTING.md](docs/M2_TESTING.md) for the two-machine acceptance procedure and result template.
 

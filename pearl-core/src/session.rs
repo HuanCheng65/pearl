@@ -6,14 +6,14 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until, timeout};
 
-use crate::auth::{AuthenticationMode, GuestAuthentication};
+use crate::auth::{AuthenticationError, RejectionReason};
 use crate::gamelog::{self, MinecraftTarget};
 use crate::identity::{Identity, NodeId};
-use crate::invite::{Invite, JoinTarget};
+use crate::invite::{Invite, RoomPassword};
 use crate::magicsock::MagicSocket;
 use crate::probe::{NatProfile, ProbeOptions, ProbeReport};
 use crate::punch::{PathKind, PunchConfig, PunchOutcome, SessionId};
@@ -24,6 +24,12 @@ const QUIC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const CHANNEL_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const SIGNAL_IDLE_HEARTBEAT: Duration = Duration::from_secs(30);
 const REJECTED_GUEST_CLOSE_CODE: u32 = 1;
+/// Wrong-password attempts a room tolerates before it stops admitting guests
+/// (DESIGN §3.2). Six digits are only safe because guessing is online and
+/// bounded; this is that bound. It is also a denial-of-service surface —
+/// anyone who reaches the address can spend the room's budget — so it stops
+/// new guests without touching the ones already playing.
+const MAX_WRONG_PASSWORDS: u32 = 8;
 /// How long a rejected guest gets to read why before its connection goes away.
 const REJECTION_GRACE: Duration = Duration::from_secs(1);
 /// How often the machine's addresses are compared against what the room was
@@ -44,7 +50,6 @@ pub struct HostOptions {
     /// Where the world is. A fixed port when the player read it off the game's
     /// chat line, or a log to watch when they would rather not.
     pub minecraft: MinecraftSource,
-    pub allow_code_only: bool,
 }
 
 /// How the host learns which port to forward to.
@@ -59,7 +64,7 @@ pub enum MinecraftSource {
 #[derive(Debug, Clone)]
 pub struct JoinOptions {
     pub session: SessionOptions,
-    pub target: JoinTarget,
+    pub invite: Invite,
     pub local_port: u16,
 }
 
@@ -75,7 +80,6 @@ pub enum SessionEvent {
     RoomCreated {
         code: String,
         invite: Invite,
-        code_only_enabled: bool,
     },
     WaitingForPeer,
     Punching {
@@ -96,11 +100,15 @@ pub enum SessionEvent {
     },
     Connected {
         peer: NodeId,
-        authentication: AuthenticationMode,
     },
     Disconnected {
         peer: NodeId,
         detail: Option<String>,
+    },
+    /// Too many wrong passwords: the room admits nobody else until it is
+    /// reopened. Guests already playing are unaffected.
+    RoomLocked {
+        wrong_passwords: u32,
     },
     /// Signaling is back; the room can take new guests again.
     SignalOnline,
@@ -153,7 +161,7 @@ where
     let credentials = create_room(&options.session.signal_base, identity.node_id())
         .await
         .context("create signaling room")?;
-    let invite = Invite::generate(credentials.code.clone(), identity.node_id())?;
+    let invite = Invite::generate(credentials.code.clone())?;
     let (mut signal, welcome) = SignalSession::connect(
         &options.session.signal_base,
         &credentials.code,
@@ -177,7 +185,6 @@ where
     emit(SessionEvent::RoomCreated {
         code: credentials.code,
         invite: invite.clone(),
-        code_only_enabled: options.allow_code_only,
     });
     emit(SessionEvent::WaitingForPeer);
 
@@ -188,9 +195,8 @@ where
             endpoint: &endpoint,
             report,
             probe: options.session.probe.clone(),
-            room_secret: invite.room_secret(),
+            password: invite.password(),
             minecraft,
-            allow_code_only: options.allow_code_only,
         },
         signal,
         &mut emit,
@@ -206,9 +212,8 @@ struct HostSession<'a> {
     endpoint: &'a quinn::Endpoint,
     report: ProbeReport,
     probe: ProbeOptions,
-    room_secret: crate::invite::RoomSecret,
+    password: RoomPassword,
     minecraft: MinecraftTarget,
-    allow_code_only: bool,
 }
 
 /// Notices the machine's addresses changing and re-probes when they do.
@@ -309,6 +314,7 @@ where
     let mut tunnels = JoinSet::new();
     let mut heartbeat = Instant::now() + SIGNAL_IDLE_HEARTBEAT;
     let mut addresses = AddressWatch::new(session.socket.clone(), session.probe.clone());
+    let mut wrong_passwords = 0;
 
     loop {
         tokio::select! {
@@ -364,9 +370,8 @@ where
                 handshakes.spawn(handshake_task(
                     incoming,
                     session.identity.clone(),
-                    session.room_secret,
-                    signaled.clone(),
-                    session.allow_code_only,
+                    session.password,
+                    wrong_passwords >= MAX_WRONG_PASSWORDS,
                 ));
             }
             Some(joined) = punches.join_next() => {
@@ -398,7 +403,6 @@ where
                         );
                         emit(SessionEvent::Connected {
                             peer: authenticated.node_id,
-                            authentication: authenticated.mode,
                         });
                         tunnels.spawn(tunnel_task(
                             authenticated.node_id,
@@ -409,8 +413,21 @@ where
                     Err(error) => {
                         tracing::warn!(
                             remote = %handshake.remote,
-                            "rejected an unauthenticated guest: {error:#}",
+                            "rejected a guest: {error}",
                         );
+                        // Only a wrong password spends the room's budget. A
+                        // malformed frame or a dropped connection says nothing
+                        // about whether anyone is guessing.
+                        if error.reason == RejectionReason::BadPassword {
+                            wrong_passwords += 1;
+                            if wrong_passwords == MAX_WRONG_PASSWORDS {
+                                tracing::warn!(
+                                    wrong_passwords,
+                                    "the room stopped admitting guests after repeated wrong passwords",
+                                );
+                                emit(SessionEvent::RoomLocked { wrong_passwords });
+                            }
+                        }
                     }
                 }
             }
@@ -489,7 +506,10 @@ async fn punch_task(
 
 struct GuestHandshake {
     remote: SocketAddr,
-    outcome: Result<(quinn::Connection, crate::auth::AuthenticatedPeer)>,
+    outcome: std::result::Result<
+        (quinn::Connection, crate::auth::AuthenticatedPeer),
+        AuthenticationError,
+    >,
 }
 
 /// Completes one guest's QUIC handshake and channel authentication.
@@ -499,51 +519,58 @@ struct GuestHandshake {
 async fn handshake_task(
     incoming: quinn::Incoming,
     identity: Identity,
-    room_secret: crate::invite::RoomSecret,
-    signaled: Arc<Mutex<HashSet<NodeId>>>,
-    allow_code_only: bool,
+    password: RoomPassword,
+    locked: bool,
 ) -> GuestHandshake {
     let remote = incoming.remote_address();
-    let outcome = async {
-        let connection = timeout(QUIC_HANDSHAKE_TIMEOUT, incoming)
-            .await
-            .context("wait for guest QUIC handshake")?
-            .context("accept guest QUIC connection")?;
-        let peers = signaled
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        let authenticated = timeout(
-            CHANNEL_AUTH_TIMEOUT,
-            crate::auth::authenticate_host(
-                &connection,
-                &identity,
-                room_secret,
-                &peers,
-                allow_code_only,
-            ),
-        )
+    let outcome = handshake(incoming, identity, password, locked).await;
+    GuestHandshake { remote, outcome }
+}
+
+async fn handshake(
+    incoming: quinn::Incoming,
+    identity: Identity,
+    password: RoomPassword,
+    locked: bool,
+) -> std::result::Result<(quinn::Connection, crate::auth::AuthenticatedPeer), AuthenticationError> {
+    let connection = timeout(QUIC_HANDSHAKE_TIMEOUT, incoming)
         .await
-        .with_context(|| {
-            format!("guest did not finish authentication within {CHANNEL_AUTH_TIMEOUT:?}")
+        .map_err(|_| protocol_rejection(anyhow!("the guest QUIC handshake timed out")))?
+        .map_err(|error| {
+            protocol_rejection(anyhow::Error::new(error).context("accept a guest QUIC connection"))
         })?;
-        match authenticated {
-            Ok(authenticated) => Ok((connection, authenticated)),
-            Err(error) => {
-                // Closing straight away discards the rejection the guest was
-                // just sent, leaving it to report "connection closed" instead
-                // of why. Give it a moment to read and hang up on its own.
-                let _ = timeout(REJECTION_GRACE, connection.closed()).await;
-                connection.close(
-                    quinn::VarInt::from_u32(REJECTED_GUEST_CLOSE_CODE),
-                    b"authentication rejected",
-                );
-                Err(error)
-            }
+    let authenticated = timeout(
+        CHANNEL_AUTH_TIMEOUT,
+        crate::auth::authenticate_host(&connection, &identity, password, locked),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        Err(protocol_rejection(anyhow!(
+            "the guest did not finish authenticating within {CHANNEL_AUTH_TIMEOUT:?}"
+        )))
+    });
+
+    match authenticated {
+        Ok(authenticated) => Ok((connection, authenticated)),
+        Err(error) => {
+            // Closing straight away discards the rejection the guest was just
+            // sent, leaving it to report "connection closed" instead of why.
+            // Give it a moment to read and hang up on its own.
+            let _ = timeout(REJECTION_GRACE, connection.closed()).await;
+            connection.close(
+                quinn::VarInt::from_u32(REJECTED_GUEST_CLOSE_CODE),
+                b"authentication rejected",
+            );
+            Err(error)
         }
     }
-    .await;
-    GuestHandshake { remote, outcome }
+}
+
+fn protocol_rejection(detail: anyhow::Error) -> AuthenticationError {
+    AuthenticationError {
+        reason: RejectionReason::Protocol,
+        detail,
+    }
 }
 
 struct TunnelExit {
@@ -567,7 +594,7 @@ where
     F: FnMut(SessionEvent),
 {
     let (identity, report, socket) = prepare(&options.session, &mut emit).await?;
-    let code = options.target.code().to_owned();
+    let code = options.invite.code().to_owned();
     let (mut signal, welcome) = SignalSession::connect(
         &options.session.signal_base,
         &code,
@@ -583,19 +610,9 @@ where
     }
     let host = room_host(&peers)?;
     let host_name = host.display_name.clone();
-    let (expected_host, authentication) = match options.target.invite() {
-        Some(invite) => (
-            transport::HostIdentity::Fingerprint(invite.host_fingerprint()),
-            GuestAuthentication::SecureInvite(invite.room_secret()),
-        ),
-        None => (
-            transport::HostIdentity::SignalServer(host.node_id),
-            GuestAuthentication::SignalServer,
-        ),
-    };
     // Built before punching, not after: the endpoint is what drives the magic
     // socket's receive path, so without it no probe frame is ever seen.
-    let endpoint = transport::client_endpoint(socket.clone(), &identity, expected_host)
+    let endpoint = transport::client_endpoint(socket.clone(), &identity)
         .context("configure guest QUIC endpoint")?;
 
     signal
@@ -642,14 +659,13 @@ where
     .context("wait for host QUIC handshake")??;
     let authenticated = timeout(
         CHANNEL_AUTH_TIMEOUT,
-        crate::auth::authenticate_guest(&connection, &identity, authentication),
+        crate::auth::authenticate_guest(&connection, &identity, options.invite.password()),
     )
     .await
     .context("wait for channel authentication")??;
 
     emit(SessionEvent::Connected {
         peer: authenticated.node_id,
-        authentication: authenticated.mode,
     });
 
     let listener =
@@ -882,55 +898,42 @@ mod tests {
     }
 
     /// Anyone who learns the punched address can open a QUIC connection, so a
-    /// wrong secret has to cost that connection and nothing else. The room
+    /// wrong password has to cost that connection and nothing else. The room
     /// stays open and the next guest — the real one — still gets in.
     #[tokio::test]
-    async fn a_rejected_guest_leaves_the_room_open() {
-        use crate::auth::{GuestAuthentication, authenticate_guest};
-        use crate::invite::{HostFingerprint, RoomSecret};
+    async fn a_wrong_password_leaves_the_room_open() {
+        use crate::auth::authenticate_guest;
         use crate::network::SocketSet;
 
         let host_identity = Identity::generate().unwrap();
-        let secret = RoomSecret::from_bytes([3; 16]);
+        let password = RoomPassword::from_u32(517_304).unwrap();
         let host_socket = MagicSocket::new(SocketSet::bind(0).await.unwrap()).unwrap();
         let endpoint = transport::host_endpoint(host_socket, &host_identity).unwrap();
         let host_addr =
             SocketAddr::from((Ipv4Addr::LOCALHOST, endpoint.local_addr().unwrap().port()));
-        let expected = transport::HostIdentity::Fingerprint(HostFingerprint::from_node_id(
-            host_identity.node_id(),
-        ));
 
         let accepting = endpoint.clone();
         let identity = host_identity.clone();
         let host = tokio::spawn(async move {
-            let mut outcomes = Vec::new();
+            let mut reasons = Vec::new();
             let mut accepted = Vec::new();
             for _ in 0..2 {
                 let incoming = accepting.accept().await.expect("the room stays open");
-                let handshake = handshake_task(
-                    incoming,
-                    identity.clone(),
-                    secret,
-                    Arc::new(Mutex::new(HashSet::new())),
-                    false,
-                )
-                .await;
-                outcomes.push(handshake.outcome.is_ok());
-                // Held open: dropping the connection here would cut the guest
-                // off before it reads the result the host just sent.
-                accepted.extend(handshake.outcome.ok());
+                match handshake(incoming, identity.clone(), password, false).await {
+                    Ok(connection) => accepted.push(connection),
+                    Err(error) => reasons.push(error.reason),
+                }
             }
-            (outcomes, accepted)
+            (reasons, accepted)
         });
 
-        for (attempt, guest_secret) in [RoomSecret::from_bytes([9; 16]), secret]
+        for (attempt, guest_password) in [RoomPassword::from_u32(111_111).unwrap(), password]
             .into_iter()
             .enumerate()
         {
             let guest_identity = Identity::generate().unwrap();
             let guest_socket = MagicSocket::new(SocketSet::bind(0).await.unwrap()).unwrap();
-            let guest =
-                transport::client_endpoint(guest_socket, &guest_identity, expected).unwrap();
+            let guest = transport::client_endpoint(guest_socket, &guest_identity).unwrap();
             let connection = timeout(
                 Duration::from_secs(5),
                 transport::connect_one(&guest, host_addr),
@@ -940,18 +943,14 @@ mod tests {
             .expect("the QUIC handshake succeeds either way");
             let authenticated = timeout(
                 Duration::from_secs(5),
-                authenticate_guest(
-                    &connection,
-                    &guest_identity,
-                    GuestAuthentication::SecureInvite(guest_secret),
-                ),
+                authenticate_guest(&connection, &guest_identity, guest_password),
             )
             .await
             .expect("authentication does not hang");
             match (attempt, &authenticated) {
                 (0, Err(error)) => assert!(
-                    error.to_string().contains("proof was rejected"),
-                    "the guest learns why it was turned away, not just that it was: {error:#}",
+                    error.to_string().contains("password did not match"),
+                    "the guest learns why it was turned away: {error:#}",
                 ),
                 (1, Ok(_)) => {}
                 _ => panic!("attempt {attempt} gave the wrong result: {authenticated:?}"),
@@ -959,15 +958,15 @@ mod tests {
             guest.close(quinn::VarInt::from_u32(0), b"test complete");
         }
 
-        let (outcomes, accepted) = timeout(Duration::from_secs(5), host)
+        let (reasons, accepted) = timeout(Duration::from_secs(5), host)
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(outcomes, vec![false, true]);
         assert_eq!(
-            accepted.len(),
-            1,
-            "only the guest with the room secret got in"
+            reasons,
+            vec![RejectionReason::BadPassword],
+            "only the wrong password is counted against the room",
         );
+        assert_eq!(accepted.len(), 1, "only the guest with the password got in");
     }
 }

@@ -12,53 +12,34 @@ use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{CertificateError, DigitallySignedStruct, DistinguishedName, Error, SignatureScheme};
 
 use crate::identity::{Identity, NodeId, node_id_from_certificate};
-use crate::invite::HostFingerprint;
 use crate::magicsock::MagicSocket;
 
 const ALPN: &[u8] = b"pearl/1";
 const MAX_UDP_PAYLOAD_SIZE: u16 = 1_200;
 
-#[derive(Debug, Clone, Copy)]
-pub enum HostIdentity {
-    Fingerprint(HostFingerprint),
-    SignalServer(NodeId),
-}
-
-#[derive(Debug, Clone, Copy)]
-enum PeerExpectation {
-    AnyEd25519,
-    NodeId(NodeId),
-    Fingerprint(HostFingerprint),
-}
-
+/// Accepts any well-formed Ed25519 self-signed certificate.
+///
+/// TLS is deliberately not where peers are authenticated. A certificate here
+/// only establishes that the connection has a stable, self-consistent identity
+/// to bind to; who that identity belongs to is settled afterwards by the
+/// password exchange in [`crate::auth`], whose confirmation covers both
+/// certificates and this connection's exported keying material. Checking a
+/// fingerprint here as well would only re-introduce the long invitation string
+/// that the password replaced.
 #[derive(Debug)]
 struct PeerVerifier {
-    expected: PeerExpectation,
     provider: Arc<CryptoProvider>,
 }
 
 impl PeerVerifier {
-    fn new(expected: PeerExpectation, provider: Arc<CryptoProvider>) -> Arc<Self> {
-        Arc::new(Self { expected, provider })
+    fn new(provider: Arc<CryptoProvider>) -> Arc<Self> {
+        Arc::new(Self { provider })
     }
 
     fn verify_identity(&self, certificate: &CertificateDer<'_>) -> Result<(), Error> {
-        let actual = node_id_from_certificate(certificate.as_ref())
-            .map_err(|_| Error::InvalidCertificate(CertificateError::BadEncoding))?;
-        let accepted = match self.expected {
-            PeerExpectation::AnyEd25519 => true,
-            PeerExpectation::NodeId(expected) => actual == expected,
-            PeerExpectation::Fingerprint(expected) => {
-                HostFingerprint::from_node_id(actual) == expected
-            }
-        };
-        if accepted {
-            Ok(())
-        } else {
-            Err(Error::InvalidCertificate(
-                CertificateError::ApplicationVerificationFailure,
-            ))
-        }
+        node_id_from_certificate(certificate.as_ref())
+            .map(drop)
+            .map_err(|_| Error::InvalidCertificate(CertificateError::BadEncoding))
     }
 
     fn verify_tls12(
@@ -174,19 +155,15 @@ pub fn host_endpoint(socket: Arc<MagicSocket>, identity: &Identity) -> Result<En
     endpoint(socket, Some(server_config(identity)?))
 }
 
-pub fn client_endpoint(
-    socket: Arc<MagicSocket>,
-    identity: &Identity,
-    expected_host: HostIdentity,
-) -> Result<Endpoint> {
+pub fn client_endpoint(socket: Arc<MagicSocket>, identity: &Identity) -> Result<Endpoint> {
     let mut endpoint = endpoint(socket, None)?;
-    endpoint.set_default_client_config(client_config(identity, expected_host)?);
+    endpoint.set_default_client_config(client_config(identity)?);
     Ok(endpoint)
 }
 
 pub fn server_config(identity: &Identity) -> Result<ServerConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let verifier = PeerVerifier::new(PeerExpectation::AnyEd25519, provider.clone());
+    let verifier = PeerVerifier::new(provider.clone());
     let mut tls = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(verifier)
@@ -197,13 +174,9 @@ pub fn server_config(identity: &Identity) -> Result<ServerConfig> {
     Ok(config)
 }
 
-pub fn client_config(identity: &Identity, expected_host: HostIdentity) -> Result<ClientConfig> {
+pub fn client_config(identity: &Identity) -> Result<ClientConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let expected = match expected_host {
-        HostIdentity::Fingerprint(fingerprint) => PeerExpectation::Fingerprint(fingerprint),
-        HostIdentity::SignalServer(node_id) => PeerExpectation::NodeId(node_id),
-    };
-    let verifier = PeerVerifier::new(expected, provider.clone());
+    let verifier = PeerVerifier::new(provider.clone());
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
@@ -302,24 +275,22 @@ mod tests {
         (endpoint, port)
     }
 
-    async fn guest_for(identity: &Identity, expected_host: HostIdentity) -> Endpoint {
-        client_endpoint(bound_socket().await, identity, expected_host).unwrap()
+    async fn guest_for(identity: &Identity) -> Endpoint {
+        client_endpoint(bound_socket().await, identity).unwrap()
     }
 
     async fn bound_socket() -> Arc<MagicSocket> {
         MagicSocket::new(crate::network::SocketSet::bind(0).await.unwrap()).unwrap()
     }
 
+    /// TLS establishes identities without judging them; the password exchange
+    /// in `auth` decides who is allowed in.
     #[tokio::test]
-    async fn authenticates_a_fingerprinted_host_and_ed25519_guest() {
+    async fn both_sides_learn_the_other_certificate_identity() {
         let host_identity = Identity::generate().unwrap();
         let guest_identity = Identity::generate().unwrap();
         let (host, port) = host_at(&host_identity).await;
-        let guest = guest_for(
-            &guest_identity,
-            HostIdentity::Fingerprint(HostFingerprint::from_node_id(host_identity.node_id())),
-        )
-        .await;
+        let guest = guest_for(&guest_identity).await;
         let host_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
 
         let (accepted, connected) = tokio::join!(accept_one(&host), connect_one(&guest, host_addr));
@@ -374,15 +345,13 @@ mod tests {
 
         let host_identity = Identity::generate().unwrap();
         let (host, port) = host_at(&host_identity).await;
-        let expected =
-            HostIdentity::Fingerprint(HostFingerprint::from_node_id(host_identity.node_id()));
 
         for peer in [
             SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
             SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port),
         ] {
             let guest_identity = Identity::generate().unwrap();
-            let guest = guest_for(&guest_identity, expected).await;
+            let guest = guest_for(&guest_identity).await;
             // `join!` alone would wait for `accept_one` forever if the guest
             // never reached the host, turning a failure into a hang.
             let (accepted, connected) = tokio::time::timeout(Duration::from_secs(5), async {
@@ -398,25 +367,14 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn rejects_a_host_with_the_wrong_fingerprint() {
-        let host_identity = Identity::generate().unwrap();
-        let guest_identity = Identity::generate().unwrap();
-        let other_identity = Identity::generate().unwrap();
-        let (host, port) = host_at(&host_identity).await;
-        let guest = guest_for(
-            &guest_identity,
-            HostIdentity::Fingerprint(HostFingerprint::from_node_id(other_identity.node_id())),
-        )
-        .await;
-        let host_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-
-        let (accepted, connected) = tokio::time::timeout(Duration::from_secs(2), async {
-            tokio::join!(accept_one(&host), connect_one(&guest, host_addr))
-        })
-        .await
-        .unwrap();
-        assert!(accepted.is_err());
-        assert!(connected.is_err());
+    /// A peer whose certificate is not an Ed25519 self-signed certificate is
+    /// still refused: the password exchange needs a stable identity to bind
+    /// its confirmation to.
+    #[test]
+    fn refuses_a_certificate_that_is_not_ed25519() {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let verifier = PeerVerifier::new(provider);
+        let junk = CertificateDer::from(vec![0x30, 0x03, 0x02, 0x01, 0x00]);
+        assert!(verifier.verify_identity(&junk).is_err());
     }
 }

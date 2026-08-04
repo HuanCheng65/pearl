@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
-use pearl_core::invite::JoinTarget;
+use pearl_core::invite::Invite;
 use pearl_core::probe::{self, ProbeOptions};
 use pearl_core::punch::PathKind;
 use pearl_core::session::{
@@ -64,10 +64,6 @@ enum Command {
         #[arg(long)]
         mc_log: Option<PathBuf>,
 
-        /// Permit guests who only have the six-digit code. This mode trusts signaling identities.
-        #[arg(long)]
-        allow_code_only: bool,
-
         #[command(flatten)]
         session: SessionArgs,
     },
@@ -94,9 +90,10 @@ enum Command {
 
     /// Join a room and expose the host through a local TCP port.
     Join {
-        /// Secure pearl:// invitation link, or a six-digit code for compatibility mode.
-        #[arg(value_name = "INVITE_OR_CODE")]
-        target: JoinTarget,
+        /// The twelve digits the host read out, as "483920 517304", as one
+        /// run of digits, or as a pearl:// link.
+        #[arg(value_name = "INVITATION")]
+        invite: Invite,
 
         /// Local Minecraft proxy port. Zero selects an available port.
         #[arg(long, default_value_t = 0)]
@@ -200,7 +197,6 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Host {
             mc_port,
             mc_log,
-            allow_code_only,
             session,
         } => {
             let minecraft = match (mc_port, mc_log) {
@@ -211,18 +207,17 @@ async fn run(cli: Cli) -> Result<()> {
             let options = HostOptions {
                 session: session.into_options("Host")?,
                 minecraft,
-                allow_code_only,
             };
             run_until_interrupt(session::run_host(options, print_session_event)).await
         }
         Command::Join {
-            target,
+            invite,
             local_port,
             session,
         } => {
             let options = JoinOptions {
                 session: session.into_options("Guest")?,
-                target,
+                invite,
                 local_port,
             };
             run_until_interrupt(session::run_join(options, print_session_event)).await
@@ -294,21 +289,10 @@ fn print_session_event(event: SessionEvent) {
             nat.class,
             yes_no(nat.ip6),
         ),
-        SessionEvent::RoomCreated {
-            code,
-            invite,
-            code_only_enabled,
-        } => {
+        SessionEvent::RoomCreated { code, invite } => {
             println!("Room code        {code}");
-            println!("Secure invite    {invite}");
-            println!(
-                "Code-only join    {}",
-                if code_only_enabled {
-                    "enabled · trusts signaling identities"
-                } else {
-                    "secure invitation required"
-                }
-            );
+            println!("Invitation       {}", invite.spoken());
+            println!("Or send          {invite}");
         }
         SessionEvent::WaitingForPeer => println!("Connection       waiting for peer endpoint"),
         SessionEvent::Punching { peer, session } => {
@@ -322,14 +306,15 @@ fn print_session_event(event: SessionEvent) {
         SessionEvent::PathFailed { peer, detail } => {
             println!("Path failed      {peer} · {detail}")
         }
-        SessionEvent::Connected {
-            peer,
-            authentication,
-        } => println!("Connected        {peer} · {authentication}"),
+        SessionEvent::Connected { peer } => println!("Connected        {peer}"),
         SessionEvent::Disconnected { peer, detail } => match detail {
             Some(detail) => println!("Disconnected     {peer} · {detail}"),
             None => println!("Disconnected     {peer}"),
         },
+        SessionEvent::RoomLocked { wrong_passwords } => {
+            println!("Room locked      {wrong_passwords} wrong passwords · nobody else can join");
+            println!("                 someone may be guessing; restart Pearl for a new invitation")
+        }
         SessionEvent::SignalOnline => println!("Signaling        connected"),
         SessionEvent::SignalOffline { detail } => {
             println!("Signaling        offline · {detail}");

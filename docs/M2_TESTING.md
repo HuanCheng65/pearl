@@ -33,14 +33,15 @@ pearl host \
   --name Steve
 ```
 
-Send the complete `Secure invite` line value to the guest through a trusted chat channel. Keep the host process running.
+Read the twelve digits on the `Invitation` line to the guest, or send the `Or send` link. Keep the host process running.
 
 ## Guest
 
-Pass the invitation as one quoted argument:
+Pass the twelve digits as one quoted argument. The spoken form, one run of
+digits, and the link are all accepted:
 
 ```bash
-pearl join 'pearl://483920#<fragment>' \
+pearl join '483920 517304' \
   --signal https://signal.example.com \
   --name Alex \
   --local-port 25566
@@ -51,7 +52,7 @@ Pearl should print these stages in order:
 1. `Network`
 2. `Hole punching`
 3. `Path ready ... LAN | direct IPv6 | UDP punched`
-4. `Connected ... secure invite`
+4. `Connected`
 5. `Minecraft connect to 127.0.0.1:25566`
 
 Join `127.0.0.1:25566` from Minecraft Direct Connection and play for at least ten minutes.
@@ -62,9 +63,9 @@ Join `127.0.0.1:25566` from Minecraft Direct Connection and play for at least te
 - The host and guest each show a selected path and a plausible RTT.
 - Minecraft login, chunk loading, movement, chat, and inventory actions work in both directions.
 - The connection stays active across at least three 20-second keepalive intervals.
-- A one-character change near the middle of the invitation fragment causes fingerprint or room-secret authentication failure.
+- A single wrong digit in the password is refused, and the guest is told the password did not match rather than seeing a bare connection error.
+- Eight wrong passwords lock the room: the host prints `Room locked`, further guests are turned away, and guests already playing are unaffected.
 - The rejected guest does not end the host session: the host logs the rejection and the correct invitation still connects afterwards.
-- The six-digit code is rejected by a host started in secure mode.
 - A second guest joining while the first is playing gets its own `Path ready` and `Connected` lines on the host, and both guests can play at the same time.
 - Closing one guest prints `Disconnected` on the host and leaves the other guest's game untouched.
 - A guest turned away for a bad invitation reports the reason it was given, not a bare connection error.
@@ -72,7 +73,6 @@ Join `127.0.0.1:25566` from Minecraft Direct Connection and play for at least te
 - The room appears in Minecraft's multiplayer screen on the guest's machine, named after the host, without using Direct Connection.
 - Interrupting the network between the host and the signaling service leaves connected guests playing, and the host prints `Signaling connected` once it is back. A guest that joins afterwards still connects, which is what proves the host re-published its candidates.
 - Stopping the Minecraft server while the tunnel is up produces a `tunnel stream failed` warning naming the unreachable port rather than silence.
-- `--allow-code-only` enables the explicitly marked signaling-trust compatibility flow.
 
 ## Result Record
 
