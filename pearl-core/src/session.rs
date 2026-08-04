@@ -125,6 +125,19 @@ pub enum SessionEvent {
         code: String,
         invite: Invite,
     },
+    /// What a player calls themselves. Every other event names a peer by its
+    /// node ID, which is fifty-six characters of base32 and tells a human
+    /// nothing; this is what lets a display say who it means.
+    PeerNamed {
+        peer: NodeId,
+        name: String,
+    },
+    /// How far a punch has got. It runs for the best part of twenty seconds
+    /// and until now said nothing at all while it did.
+    PunchProgress {
+        peer: NodeId,
+        stage: crate::punch::PunchStage,
+    },
     WaitingForPeer,
     Punching {
         peer: NodeId,
@@ -450,6 +463,8 @@ where
     // connection that just took it.
     let mut paths = JoinSet::new();
     let (path_updates, mut path_reports) = tokio::sync::mpsc::channel(PATH_UPDATE_QUEUE);
+    let (punch_progress, mut punch_reports) =
+        tokio::sync::mpsc::channel::<crate::punch::PunchProgress>(PATH_UPDATE_QUEUE);
     let mut connections: std::collections::HashMap<NodeId, quinn::Connection> =
         std::collections::HashMap::new();
     let mut clients: std::collections::HashMap<NodeId, Arc<RelayClient>> =
@@ -495,6 +510,7 @@ where
                                 peer_nat: peer_endpoint.nat,
                                 start_at,
                             },
+                            Some(punch_progress.clone()),
                         ));
                     }
                     Ok(ServerMessage::PeerLeft { node_id }) => {
@@ -508,7 +524,19 @@ where
                     Ok(ServerMessage::Welcome { peers, .. }) => {
                         *signaled.lock().unwrap_or_else(PoisonError::into_inner) =
                             peers.iter().map(|peer| peer.node_id).collect();
+                        for peer in &peers {
+                            emit(SessionEvent::PeerNamed {
+                                peer: peer.node_id,
+                                name: peer.display_name.clone(),
+                            });
+                        }
                         emit(SessionEvent::SignalOnline);
+                    }
+                    Ok(ServerMessage::PeerJoined { peer }) => {
+                        emit(SessionEvent::PeerNamed {
+                            peer: peer.node_id,
+                            name: peer.display_name,
+                        });
                     }
                     Ok(_) => {}
                     Err(error) => {
@@ -586,6 +614,12 @@ where
                         emit(SessionEvent::RelayedPath { peer, carrier });
                     }
                 }
+            }
+            Some(progress) = punch_reports.recv() => {
+                emit(SessionEvent::PunchProgress {
+                    peer: progress.peer,
+                    stage: progress.stage,
+                });
             }
             Some((peer, update)) = path_reports.recv() => {
                 apply_path_update(
@@ -874,8 +908,18 @@ fn apply_path_update<F>(
                 costs.spawn(measure_switch(peer, previous, kind, connection.clone()));
             }
         }
-        // The first path of a session is already reported as `PathReady`.
-        PathUpdate::Active { .. } => {}
+        // The first path of a session was already reported as `PathReady`, but
+        // often with no round trip: a path settled on a probe that arrived
+        // rather than one that came back has nothing to time. This is the
+        // first heartbeat, so it is the first real measurement, and without it
+        // a display has to keep saying "measuring" for the whole session.
+        PathUpdate::Active { kind, rtt, .. } => {
+            emit(SessionEvent::PathReady {
+                peer,
+                path: kind,
+                rtt,
+            });
+        }
         PathUpdate::Lost => emit(SessionEvent::PathLost { peer }),
         PathUpdate::Unreachable => {
             socket.clear_path(peer);
@@ -956,6 +1000,7 @@ async fn punch_task(
     local: NodeId,
     local_nat: NatProfile,
     command: PunchCommand,
+    progress: Option<tokio::sync::mpsc::Sender<crate::punch::PunchProgress>>,
 ) -> PunchReport {
     let peer = command.peer;
     let mut probes = socket.subscribe(peer);
@@ -963,7 +1008,7 @@ async fn punch_task(
     // the socket recognise the addresses those probes come from, so the QUIC
     // handshake that follows lands on the right connection.
     socket.attach_peer(peer);
-    let outcome = punch_peer(&socket, local, local_nat, command, &mut probes).await;
+    let outcome = punch_peer(&socket, local, local_nat, command, &mut probes, progress).await;
     PunchReport {
         peer,
         outcome,
@@ -1078,6 +1123,12 @@ where
     }
     let host = room_host(&peers)?;
     let host_name = host.display_name.clone();
+    for peer in &peers {
+        emit(SessionEvent::PeerNamed {
+            peer: peer.node_id,
+            name: peer.display_name.clone(),
+        });
+    }
     // Built before punching, not after: the endpoint is what drives the magic
     // socket's receive path, so without it no probe frame is ever seen.
     // Answers as well as dials: another player may need this machine to carry
@@ -1103,6 +1154,8 @@ where
     let host_addr = socket.attach_peer(peer);
 
     let (path_updates, path_reports) = tokio::sync::mpsc::channel(PATH_UPDATE_QUEUE);
+    let (punch_progress, mut punch_reports) =
+        tokio::sync::mpsc::channel::<crate::punch::PunchProgress>(PATH_UPDATE_QUEUE);
     let (relay_paths, relayed) = tokio::sync::mpsc::channel(PATH_UPDATE_QUEUE);
     let (found, discovered) = tokio::sync::mpsc::channel(PATH_DISCOVERY_QUEUE);
     let relay = Relay::new(identity.node_id());
@@ -1133,6 +1186,7 @@ where
                 report.nat.clone(),
                 command,
                 &mut probes,
+                Some(punch_progress),
             )
             .await
         };
@@ -1177,6 +1231,14 @@ where
             tokio::select! {
                 result = &mut direct => break result,
                 result = &mut carried, if found.is_none() => found = Some(result),
+                // Drained here rather than after, because the whole point of
+                // it is to say something during the wait.
+                Some(progress) = punch_reports.recv() => {
+                    emit(SessionEvent::PunchProgress {
+                        peer: progress.peer,
+                        stage: progress.stage,
+                    });
+                }
             }
         };
 
@@ -1464,6 +1526,7 @@ async fn try_relay_through(
         search.local_nat.clone(),
         command,
         &mut probes,
+        None,
     )
     .await
     .context("reach the player who would carry")?;
@@ -1620,6 +1683,7 @@ async fn punch_peer(
     local_nat: NatProfile,
     command: PunchCommand,
     probes: &mut ProbeStream,
+    progress: Option<tokio::sync::mpsc::Sender<crate::punch::PunchProgress>>,
 ) -> Result<PunchOutcome> {
     let _session_id: SessionId = command
         .session
@@ -1637,7 +1701,10 @@ async fn punch_peer(
         command.start_at,
         &local_nat,
         &peer_nat,
-        PunchConfig::default(),
+        PunchConfig {
+            progress,
+            ..PunchConfig::default()
+        },
     )
     .await
     .map_err(|error| {
@@ -1852,6 +1919,7 @@ async fn maintain_signal(
                                 peer_nat: peer_endpoint.nat,
                                 start_at,
                             },
+                            None,
                         ));
                     }
                     Ok(_) => {}

@@ -483,6 +483,33 @@ fn session_event_json(event: &SessionEvent) -> Value {
             // decides whether peers can reach this machine without guessing.
             "forwarded": forwarded,
         }),
+        SessionEvent::PeerNamed { peer, name } => json!({
+            "event": "peer_named", "peer": peer.to_string(), "name": name,
+        }),
+        // A launcher can show the same waiting a terminal does, rather than a
+        // spinner over twenty seconds of nothing.
+        SessionEvent::PunchProgress { peer, stage } => json!({
+            "event": "punch_progress",
+            "peer": peer.to_string(),
+            "stage": match stage {
+                crate::punch::PunchStage::Direct { .. } => "direct",
+                crate::punch::PunchStage::Mappings { .. } => "mappings",
+                crate::punch::PunchStage::Guessing { .. } => "guessing",
+                crate::punch::PunchStage::Waiting => "waiting",
+            },
+            "done": match stage {
+                crate::punch::PunchStage::Guessing { done, .. } => Some(*done),
+                _ => None,
+            },
+            // What the stage is counting towards: guesses to make, addresses
+            // to probe, or mappings held open.
+            "total": match stage {
+                crate::punch::PunchStage::Guessing { total, .. } => Some(*total),
+                crate::punch::PunchStage::Direct { candidates } => Some(*candidates as u64),
+                crate::punch::PunchStage::Mappings { open } => Some(*open as u64),
+                crate::punch::PunchStage::Waiting => None,
+            },
+        }),
         SessionEvent::RoomCreated { code, invite } => json!({
             "event": "room_created",
             "code": code,

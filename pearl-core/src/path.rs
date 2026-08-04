@@ -231,11 +231,19 @@ pub async fn maintain(task: PathTask) {
         .position(|path| path.addr == established.peer_addr)
         .expect("the established path is always in the set");
     paths[active].alive = true;
-    paths[active].rtt = Some(established.rtt);
+    // Only when there is one. A path that settled on a probe which arrived
+    // rather than one that came back has nothing to time, and seeding the
+    // smoother with that zero would drag the first real sample down to an
+    // eighth of itself.
+    paths[active].rtt = (!established.rtt.is_zero()).then_some(established.rtt);
     paths[active].confirmations = config.switch_confirmations;
     socket.set_path(peer, established.peer_addr);
 
     let mut sent = HashMap::<u64, Outstanding>::new();
+    // What the session has been told about the path in use. The first report
+    // often carries no round trip, and without a second one a display has to
+    // keep saying "measuring" for the rest of the session.
+    let mut reported = paths[active].rtt;
     let mut explore_until = started + config.explore_for;
     let mut lost_since: Option<Instant> = None;
     let mut learned = 0;
@@ -279,7 +287,27 @@ pub async fn maintain(task: PathTask) {
                     if !unreachable {
                         explore_until = now + config.explore_for;
                     }
+                    reported = paths[active].rtt;
                     if updates.send((peer, update)).await.is_err() || unreachable {
+                        return;
+                    }
+                }
+
+                // The path did not change, but what is known about it may
+                // have. Saying so once is what turns an unmeasured path into
+                // a number on somebody's screen.
+                if paths[active].rtt != reported
+                    && let Some(rtt) = paths[active].rtt
+                {
+                    reported = Some(rtt);
+                    let update = PathUpdate::Active {
+                        addr: paths[active].addr,
+                        kind: paths[active].kind,
+                        rtt,
+                        previous: None,
+                        stale_state: false,
+                    };
+                    if updates.send((peer, update)).await.is_err() {
                         return;
                     }
                 }

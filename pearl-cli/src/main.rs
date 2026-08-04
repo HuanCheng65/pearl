@@ -8,12 +8,13 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use pearl_core::invite::Invite;
 use pearl_core::probe::{self, ProbeOptions};
-use pearl_core::punch::PathKind;
 use pearl_core::session::{
     self, HostOptions, JoinOptions, MinecraftSource, SessionEvent, SessionOptions,
 };
 use pearl_core::sidecar::{self, Sidecar};
 use tracing_subscriber::EnvFilter;
+
+mod status;
 
 /// Diagnostics go to stderr so the status lines on stdout stay pipeable.
 const DEFAULT_LOG_FILTER: &str = "pearl_cli=info,pearl_core=info";
@@ -249,7 +250,11 @@ async fn run(cli: Cli) -> Result<()> {
                 session: session.into_options("Host")?,
                 minecraft,
             };
-            run_until_interrupt(session::run_host(options, print_session_event)).await
+            let name = options.session.display_name.clone();
+            run_until_interrupt(with_status("hosting", name, |emit| {
+                session::run_host(options, emit)
+            }))
+            .await
         }
         Command::Join {
             invite,
@@ -261,7 +266,11 @@ async fn run(cli: Cli) -> Result<()> {
                 invite,
                 local_port,
             };
-            run_until_interrupt(session::run_join(options, print_session_event)).await
+            let name = options.session.display_name.clone();
+            run_until_interrupt(with_status("joined", name, |emit| {
+                session::run_join(options, emit)
+            }))
+            .await
         }
         Command::Serve {
             listen,
@@ -291,6 +300,41 @@ async fn run(cli: Cli) -> Result<()> {
             }
         }
     }
+}
+
+/// Runs a session with a display attached.
+///
+/// The display needs a clock as much as it needs events: elapsed times and a
+/// spinner have to move while nothing is happening, which is exactly when
+/// somebody is looking at it. So events go through a channel and the loop here
+/// owns both.
+async fn with_status<F, Fut>(role: &'static str, name: String, session: F) -> Result<()>
+where
+    F: FnOnce(Box<dyn FnMut(SessionEvent) + Send>) -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
+    let (events, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+    let mut output = status::Output::new(role, name);
+    let session = session(Box::new(move |event| {
+        let _ = events.send(event);
+    }));
+    tokio::pin!(session);
+
+    let mut ticker = tokio::time::interval(status::TICK);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let result = loop {
+        tokio::select! {
+            outcome = &mut session => break outcome,
+            Some(event) = inbox.recv() => output.handle(event),
+            _ = ticker.tick() => output.tick(),
+        }
+    };
+    // Whatever the session said on its way out, including why it stopped.
+    while let Ok(event) = inbox.try_recv() {
+        output.handle(event);
+    }
+    output.finish();
+    result
 }
 
 fn probe_options(
@@ -329,153 +373,6 @@ where
     }
 }
 
-fn print_session_event(event: SessionEvent) {
-    match event {
-        SessionEvent::IdentityReady { node_id } => println!("Node ID          {node_id}"),
-        SessionEvent::NetworkReady {
-            listen_addr,
-            nat,
-            port_taken,
-            forwarded,
-        } => {
-            println!(
-                "Network          UDP {} · NAT {:?} · IPv6 {}",
-                listen_addr.port(),
-                nat.class,
-                yes_no(nat.ip6),
-            );
-            println!("Forwarded port   {forwarded}");
-            if let Some(port) = port_taken {
-                println!("                 port {port} was already in use, so this is another one");
-                println!(
-                    "                 a router forward or firewall rule for {port} does nothing"
-                );
-            }
-        }
-        SessionEvent::RoomCreated { code, invite } => {
-            println!("Room code        {code}");
-            println!("Invitation       {}", invite.spoken());
-            println!("Or send          {invite}");
-        }
-        SessionEvent::WaitingForPeer => println!("Connection       waiting for peer endpoint"),
-        SessionEvent::Punching { peer, session } => {
-            println!("Hole punching    {peer} · {session}")
-        }
-        SessionEvent::PathReady { peer, path, rtt } => println!(
-            "Path ready       {peer} · {} · {:.1} ms",
-            path_name(path),
-            rtt.as_secs_f64() * 1_000.0,
-        ),
-        SessionEvent::PathFailed { peer, detail } => {
-            println!("Path failed      {peer}");
-            print_wrapped(&detail);
-        }
-        SessionEvent::PathChanged {
-            peer,
-            from,
-            to,
-            rtt,
-        } => println!(
-            "Path switched    {peer} · {} → {} · {:.1} ms",
-            path_name(from),
-            path_name(to),
-            rtt.as_secs_f64() * 1_000.0,
-        ),
-        SessionEvent::PathLost { peer } => {
-            println!("Path lost        {peer} · looking for another way through")
-        }
-        SessionEvent::RelayedPath { peer, carrier } => {
-            println!("Relayed path     {peer} · carried by {carrier}")
-        }
-        SessionEvent::Forwarding {
-            peers,
-            rate_kbps,
-            total_mb,
-        } => println!(
-            "Forwarding       {} player(s) · {rate_kbps} kbps · {total_mb:.1} MB so far",
-            peers.len(),
-        ),
-        SessionEvent::PathSwitchCost {
-            peer,
-            from,
-            to,
-            lost_packets,
-            congestion_events,
-            rtt_before,
-            rtt_after,
-        } => println!(
-            "Switch cost      {peer} · {} · {lost_packets} lost · {congestion_events} congestion events · {:.1} → {:.1} ms",
-            if from.crosses_classes(to) {
-                format!("{} → {} (across classes)", path_name(from), path_name(to))
-            } else {
-                format!("{} (same class)", path_name(to))
-            },
-            rtt_before.as_secs_f64() * 1_000.0,
-            rtt_after.as_secs_f64() * 1_000.0,
-        ),
-        SessionEvent::Connected { peer } => println!("Connected        {peer}"),
-        SessionEvent::Disconnected { peer, detail } => match detail {
-            Some(detail) => println!("Disconnected     {peer} · {detail}"),
-            None => println!("Disconnected     {peer}"),
-        },
-        SessionEvent::RoomLocked { wrong_passwords } => {
-            println!("Room locked      {wrong_passwords} wrong passwords · nobody else can join");
-            println!("                 someone may be guessing; restart Pearl for a new invitation")
-        }
-        SessionEvent::SignalOnline => println!("Signaling        connected"),
-        SessionEvent::SignalOffline { detail } => {
-            println!("Signaling        offline · {detail}");
-            println!("                 connected players are unaffected; new players cannot join")
-        }
-        SessionEvent::GuestProxyReady { local_addr } => {
-            println!("Minecraft        connect to {local_addr}")
-        }
-        SessionEvent::WatchingGameLog { path } => {
-            println!("Game log         watching {}", path.display());
-            println!("                 open your world to LAN and Pearl picks up the port")
-        }
-        SessionEvent::AnnouncedToLan { motd } => {
-            println!("LAN discovery    listed as \"{motd}\" in the multiplayer screen")
-        }
-    }
-}
-
-fn path_name(path: PathKind) -> &'static str {
-    match path {
-        PathKind::Lan => "LAN",
-        PathKind::DirectIpv6 => "direct IPv6",
-        PathKind::Mapped => "forwarded port",
-        PathKind::Punched => "UDP punched",
-        PathKind::Via => "relayed",
-    }
-}
-
-/// Prints an explanation under a status line, wrapped to the column the other
-/// lines start at.
-///
-/// The reason a connection failed is a sentence or three, not a field value.
-/// Left on one line it runs off the terminal and the part that says what to do
-/// about it is the part that scrolls away.
-fn print_wrapped(text: &str) {
-    const INDENT: &str = "                 ";
-    const WIDTH: usize = 62;
-
-    let mut line = String::new();
-    for word in text.split_whitespace() {
-        if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > WIDTH {
-            println!("{INDENT}{line}");
-            line.clear();
-        }
-        if !line.is_empty() {
-            line.push(' ');
-        }
-        line.push_str(word);
-    }
-    if !line.is_empty() {
-        println!("{INDENT}{line}");
-    }
-}
-
 fn print_report(report: &probe::ProbeReport) {
     println!("UDP socket       {}", report.listen_addr);
     if let Some(port) = report.port_taken {
@@ -487,10 +384,11 @@ fn print_report(report: &probe::ProbeReport) {
     println!("UDP blocked      {}", yes_no(report.nat.udp_blocked));
     println!("Same address     {}", yes_no(report.nat.ip_stable));
     if !report.nat.ip_stable {
-        print_wrapped(
-            "the servers below saw this machine at different public addresses, so a \
-             carrier NAT is picking one per destination. No IPv4 address published here \
-             is reachable by another player; a direct path needs IPv6 or a local network.",
+        println!(
+            "                 the servers below saw this machine at different public\n\
+             \x20                addresses, so a carrier NAT is picking one per\n\
+             \x20                destination. No IPv4 address published here is\n\
+             \x20                reachable by another player."
         );
     }
     println!();

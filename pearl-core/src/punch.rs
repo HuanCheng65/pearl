@@ -139,6 +139,25 @@ impl PathKind {
     }
 }
 
+/// What a punch is doing at the moment, and how far through it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PunchStage {
+    /// Probing the addresses the peer published.
+    Direct { candidates: usize },
+    /// Holding mappings open for a peer that has to find them.
+    Mappings { open: usize },
+    /// Guessing which port the peer's NAT opened.
+    Guessing { done: u64, total: u64 },
+    /// Another peer holds the phase that can only run alone.
+    Waiting,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PunchProgress {
+    pub peer: NodeId,
+    pub stage: PunchStage,
+}
+
 /// Where the peer answered. The sockets themselves stay with the magic socket,
 /// which already knows how to reach this address.
 #[derive(Debug, Clone)]
@@ -177,6 +196,13 @@ pub struct PunchConfig {
     pub birthday_initial_delay: Duration,
     pub birthday_round_interval: Duration,
     pub birthday_duration: Duration,
+    /// Where to report what the punch is doing, if anyone is watching.
+    ///
+    /// A punch is eighteen seconds of silence to anybody looking at it, and
+    /// the numbers that would explain the wait live in counters that only ever
+    /// surfaced in the failure message. Nothing here changes what the punch
+    /// does; it only says so.
+    pub progress: Option<tokio::sync::mpsc::Sender<PunchProgress>>,
     /// How long to wait for another peer's birthday phase to finish.
     ///
     /// The peer on the other end of *this* punch is working to its own clock
@@ -207,6 +233,7 @@ impl Default for PunchConfig {
             birthday_round_interval: Duration::from_millis(500),
             birthday_duration: Duration::from_secs(8),
             birthday_queue_wait: Duration::from_secs(2),
+            progress: None,
         }
     }
 }
@@ -512,6 +539,7 @@ pub async fn punch_with_nat(
 
     // One birthday phase at a time, and only the phase — the direct window
     // above sends a handful of packets a round and costs nothing to overlap.
+    report(&puncher, &config, PunchStage::Waiting);
     let turn = tokio::time::timeout(config.birthday_queue_wait, BIRTHDAY_TURN.acquire()).await;
     let Ok(Ok(_turn)) = turn else {
         tracing::info!(
@@ -539,6 +567,13 @@ async fn direct_window(
     config: &PunchConfig,
     diagnostics: &mut PunchDiagnostics,
 ) -> Option<BestPath> {
+    report(
+        puncher,
+        config,
+        PunchStage::Direct {
+            candidates: candidates.len(),
+        },
+    );
     let started = Instant::now();
     // The direct window always runs to completion. Shortening it when a
     // birthday round is queued would remove the very slack DESIGN §4.2 relies
@@ -650,6 +685,13 @@ async fn birthday_edm(
         }
     }
     diagnostics.birthday_sockets = sockets.len().try_into().unwrap_or(u64::MAX);
+    report(
+        puncher,
+        config,
+        PunchStage::Mappings {
+            open: sockets.len(),
+        },
+    );
     tracing::info!(
         sockets = sockets.len(),
         targets = targets.len(),
@@ -1004,6 +1046,16 @@ async fn birthday_eim_paced(
                     fired += 1;
                     released += 1;
                 }
+                // Once per wake-up rather than once per guess: the schedule
+                // releases a batch at a time and nobody can read faster.
+                report(
+                    puncher,
+                    config,
+                    PunchStage::Guessing {
+                        done: fired as u64,
+                        total: guesses.len() as u64,
+                    },
+                );
             }
             inbound = puncher.probes.recv() => {
                 let Some(inbound) = inbound else { break };
@@ -1076,6 +1128,18 @@ fn server_clock_delta_ms(start_at_unix_ms: u64) -> i64 {
         start_at_unix_ms.saturating_sub(now_ms).min(i64::MAX as u64) as i64
     } else {
         -(now_ms.saturating_sub(start_at_unix_ms).min(i64::MAX as u64) as i64)
+    }
+}
+
+/// Says what is happening, and never waits to. A display that missed an update
+/// shows a stale count for a moment; a punch that blocked on one would miss
+/// the window it is reporting on.
+fn report(puncher: &Puncher<'_>, config: &PunchConfig, stage: PunchStage) {
+    if let Some(progress) = config.progress.as_ref() {
+        let _ = progress.try_send(PunchProgress {
+            peer: puncher.peer,
+            stage,
+        });
     }
 }
 
