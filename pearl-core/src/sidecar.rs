@@ -470,6 +470,7 @@ fn session_event_json(event: &SessionEvent) -> Value {
             listen_addr,
             nat,
             port_taken,
+            forwarded,
         } => json!({
             "event": "network",
             "listen_addr": listen_addr.to_string(),
@@ -478,6 +479,9 @@ fn session_event_json(event: &SessionEvent) -> Value {
             // case. A launcher shows this to explain why a port forward the
             // player set up is not being used.
             "port_taken": port_taken,
+            // Whether the router forwarded a port of its own accord, which
+            // decides whether peers can reach this machine without guessing.
+            "forwarded": forwarded,
         }),
         SessionEvent::RoomCreated { code, invite } => json!({
             "event": "room_created",

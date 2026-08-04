@@ -78,7 +78,8 @@ const RENEW_FLOOR: Duration = Duration::from_secs(15);
 
 /// Which protocol produced a mapping. Recorded so a field test can tell what
 /// a given network actually supports.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Protocol {
     Pcp,
     NatPmp,

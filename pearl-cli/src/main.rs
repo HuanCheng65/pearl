@@ -336,6 +336,7 @@ fn print_session_event(event: SessionEvent) {
             listen_addr,
             nat,
             port_taken,
+            forwarded,
         } => {
             println!(
                 "Network          UDP {} · NAT {:?} · IPv6 {}",
@@ -343,6 +344,7 @@ fn print_session_event(event: SessionEvent) {
                 nat.class,
                 yes_no(nat.ip6),
             );
+            println!("Forwarded port   {forwarded}");
             if let Some(port) = port_taken {
                 println!("                 port {port} was already in use, so this is another one");
                 println!(
@@ -479,6 +481,7 @@ fn print_report(report: &probe::ProbeReport) {
     if let Some(port) = report.port_taken {
         println!("                 port {port} was already in use, so this is another one");
     }
+    println!("Forwarded port   {}", report.forwarded);
     println!("NAT class        {:?}", report.nat.class);
     println!("Global IPv6      {}", yes_no(report.nat.ip6));
     println!("UDP blocked      {}", yes_no(report.nat.udp_blocked));

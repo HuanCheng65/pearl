@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -10,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::magicsock::{MagicSocket, StunStream};
 use crate::network::SocketSet;
+use crate::portmap;
 use crate::stun;
 
 pub const DEFAULT_STUN_SERVERS: &[&str] = &[
@@ -106,6 +108,38 @@ pub struct StunObservation {
     pub error: Option<String>,
 }
 
+/// What the gateway agreed to forward to this socket, if it was asked at all.
+///
+/// The candidate list cannot say this on its own: a missing `Mapped` entry
+/// looks the same whether no router answered or nobody asked. Someone working
+/// out why two machines will not connect needs to tell those apart, and
+/// finding out currently means turning on debug logging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Forwarding {
+    /// Port mapping was turned off for this session.
+    Off,
+    /// Asked, and no gateway granted a mapping worth announcing. Either
+    /// nothing there speaks PCP, NAT-PMP or UPnP, or what it granted was on a
+    /// middle network no peer could reach.
+    Declined,
+    /// The gateway forwards this address to this socket for the lease.
+    Granted {
+        address: SocketAddr,
+        protocol: portmap::Protocol,
+    },
+}
+
+impl fmt::Display for Forwarding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Off => f.write_str("off"),
+            Self::Declined => f.write_str("none · no gateway answered PCP, NAT-PMP or UPnP"),
+            Self::Granted { address, protocol } => write!(f, "{address} · {protocol}"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProbeReport {
     pub listen_addr: SocketAddr,
@@ -115,6 +149,7 @@ pub struct ProbeReport {
     /// The preferred port, when something else already held it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub port_taken: Option<u16>,
+    pub forwarded: Forwarding,
 }
 
 #[derive(Debug)]
@@ -274,7 +309,7 @@ async fn observe<S: stun::StunSocket>(
     // would otherwise be added to how long a room code takes to appear.
     let mapping = options
         .port_mapping
-        .then(|| tokio::spawn(crate::portmap::request(listen_addr.port())));
+        .then(|| tokio::spawn(portmap::request(listen_addr.port())));
 
     let mut observations = Vec::with_capacity(options.stun_servers.len());
     let mut mapped_addresses = Vec::new();
@@ -321,7 +356,9 @@ async fn observe<S: stun::StunSocket>(
     // part of describing the network rather than a rescue after the guessing
     // fails. Whether the gateway's answer is worth anything can only be
     // settled here, against what STUN saw.
+    let mut forwarded = Forwarding::Off;
     if let Some(mapping) = mapping {
+        forwarded = Forwarding::Declined;
         let public_ip = mapped_addresses
             .iter()
             .find_map(|address| match address.ip() {
@@ -332,8 +369,12 @@ async fn observe<S: stun::StunSocket>(
             tracing::debug!(%joined, "the port mapping request did not finish");
             None
         });
-        if let Some(mapped) = granted.and_then(|grant| crate::portmap::accept(grant, public_ip)) {
+        if let Some(mapped) = granted.and_then(|grant| portmap::accept(grant, public_ip)) {
             adopt_mapped_candidate(&mut candidates, mapped.external);
+            forwarded = Forwarding::Granted {
+                address: mapped.external,
+                protocol: mapped.protocol,
+            };
         }
     }
 
@@ -347,6 +388,7 @@ async fn observe<S: stun::StunSocket>(
         },
         observations,
         port_taken: None,
+        forwarded,
     })
 }
 

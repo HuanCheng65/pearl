@@ -117,6 +117,9 @@ pub enum SessionEvent {
         /// The preferred port, when something else already held it and an
         /// ephemeral one was used instead.
         port_taken: Option<u16>,
+        /// What the router agreed to forward, so a player can see whether that
+        /// happened at all without turning on debug logging.
+        forwarded: probe::Forwarding,
     },
     RoomCreated {
         code: String,
@@ -688,6 +691,7 @@ where
                         listen_addr: report.listen_addr,
                         nat: report.nat.clone(),
                         port_taken: report.port_taken,
+                        forwarded: report.forwarded,
                     });
                     session.report = report;
                 }
@@ -1507,6 +1511,7 @@ where
         listen_addr: bound.report.listen_addr,
         nat: bound.report.nat.clone(),
         port_taken: bound.report.port_taken,
+        forwarded: bound.report.forwarded,
     });
     let socket = MagicSocket::new(bound.sockets).context("build the session socket")?;
     Ok((identity, bound.report, socket))
