@@ -1,34 +1,41 @@
+# Pearl ships one product built from two crates. It is released as one thing,
+# with one version, one tag and one changelog — not as two crates that happen
+# to move together.
 [workspace]
-# Pearl ships binaries, not crates. Versions therefore come from git tags
-# rather than from what a registry has seen, and nothing is published.
+# Binaries, not crates: versions come from git tags rather than from what a
+# registry has seen, and nothing is published.
 publish = false
-git_tag_enable = true
-git_tag_name = "v{{ version }}"
-git_release_enable = true
-changelog_update = true
+git_only = true
 # cargo-semver-checks compares a crate against its published baseline. There is
 # no published baseline here, so there is nothing for it to compare against.
 semver_check = false
-# One version for the whole workspace: the CLI and the library are one product
-# and are released together, so a change to either moves both.
 dependencies_update = false
 
+# The library moves with the binary — they share the workspace version — but it
+# is not separately released, so it gets neither a tag nor a release of its own.
+# Without this both crates would ask for the same tag name and the second would
+# fail.
 [[package]]
 name = "pearl-core"
-git_only = true
-publish = false
+changelog_update = false
+git_tag_enable = false
+git_release_enable = false
 
+# The binary is what a person downloads, so it carries the release.
 [[package]]
 name = "pearl-cli"
-git_only = true
-publish = false
+changelog_update = true
+changelog_path = "CHANGELOG.md"
+git_tag_enable = true
+git_tag_name = "v{{ version }}"
+git_release_enable = true
 
 [changelog]
 header = """
 # Changelog
 
-Written for someone deciding whether to upgrade, so entries say what changed
-for a player or an integrator rather than which files moved.
+Written for someone deciding whether to upgrade: entries say what changed for a
+player or for a launcher integrating Pearl, not which files moved.
 """
 protect_breaking_commits = true
 commit_parsers = [
