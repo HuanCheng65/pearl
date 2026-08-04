@@ -82,7 +82,7 @@ export default {
     const url = new URL(request.url);
 
     if (request.method === "GET" && url.pathname === "/health") {
-      return json({ status: "ok", service: "pearl-signal", version: "0.1.0" });
+      return json({ status: "ok", service: "pearl-signal", version: "0.1.3" });
     }
 
     if (request.method === "POST" && url.pathname === "/rooms") {

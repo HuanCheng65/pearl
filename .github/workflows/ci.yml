@@ -1,10 +1,22 @@
 name: CI
 
 on:
+  # Tags are covered by the release workflow, which calls this one; leaving
+  # them here as well would do the same work twice for every release.
   push:
+    branches:
+      - "**"
   pull_request:
+  workflow_call:
 
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: One version, in every file that names it
+        run: scripts/version.sh
+
   rust:
     runs-on: ubuntu-latest
     steps:

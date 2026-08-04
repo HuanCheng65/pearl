@@ -243,6 +243,49 @@ sha256sum --check SHA256SUMS
 
 `PEARL_TARGETS` accepts a space-separated `rust-target:archive-label` list when a smaller target set is useful.
 
+## Release
+
+One version number lives in three files — the Rust workspace, the Worker's
+package, and the version the Worker reports on `/health`. `scripts/version.sh`
+reads all three and fails if they disagree; with an argument it sets them:
+
+```bash
+scripts/version.sh            # print the version, or fail if they have drifted
+scripts/version.sh 0.2.0      # set all three and refresh the lockfile
+```
+
+CI runs the no-argument form on every push, so a drift is caught long before a
+release.
+
+To release, set the version, commit, and push a tag:
+
+```bash
+scripts/version.sh 0.2.0
+git commit -a -m "chore: release 0.2.0"
+git tag v0.2.0
+git push origin main --tags
+```
+
+The tag runs the full test suite first, then builds and attaches:
+
+| Archive | Platform |
+| --- | --- |
+| `pearl-<version>-linux-x86_64.tar.gz` | Linux x86-64, statically linked against musl |
+| `pearl-<version>-linux-aarch64.tar.gz` | Linux ARM64, statically linked against musl |
+| `pearl-<version>-windows-x86_64.zip` | Windows x86-64 |
+| `pearl-<version>-windows-aarch64.zip` | Windows ARM64 |
+| `pearl-<version>-macos-universal.tar.gz` | macOS, both architectures in one binary |
+
+A tag whose name does not match the version in the tree fails the build rather
+than publishing archives that contradict their own release. `SHA256SUMS`
+covers every archive.
+
+`workflow_dispatch` runs the same builds without publishing, which is the way
+to check a platform still compiles without spending a version number on it.
+
+Deploying the signaling Worker stays manual: it is a running service, and a
+tag is not by itself a decision to replace it.
+
 ## Verify
 
 ```bash
