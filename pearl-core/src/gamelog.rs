@@ -81,8 +81,15 @@ impl MinecraftTarget {
 /// the world is closed and reopened on a different port, it follows.
 pub fn watch_log(path: PathBuf) -> (MinecraftTarget, tokio::task::JoinHandle<()>) {
     let (sender, receiver) = watch::channel(None);
+    // Where the log already ends is read here rather than inside the task.
+    // Everything before this point belongs to an earlier session, and "before"
+    // has to mean when watching was asked for, not whenever the task happens
+    // to be scheduled — a line written in between would land behind the
+    // starting position and never be seen at all. One stat call is cheap
+    // enough to pay on the caller's thread to make that ordering exact.
+    let start = std::fs::metadata(&path).map(|file| file.len()).unwrap_or(0);
     let handle = tokio::spawn(async move {
-        if let Err(error) = follow(&path, &sender).await {
+        if let Err(error) = follow(&path, start, &sender).await {
             tracing::warn!(path = %path.display(), "stopped watching the Minecraft log: {error:#}");
         }
     });
@@ -95,14 +102,14 @@ pub fn watch_log(path: PathBuf) -> (MinecraftTarget, tokio::task::JoinHandle<()>
     )
 }
 
-async fn follow(path: &Path, sender: &watch::Sender<Option<SocketAddr>>) -> Result<()> {
-    // Start at the end: a port from an earlier session is not the port this
-    // one will use, and forwarding to it would look like a working tunnel to a
-    // dead server.
-    let mut position = tokio::fs::metadata(path)
-        .await
-        .map(|m| m.len())
-        .unwrap_or(0);
+/// Follows the log from `position`, which is where it ended when watching
+/// started: a port from an earlier session is not the port this one will use,
+/// and forwarding to it would look like a working tunnel to a dead server.
+async fn follow(
+    path: &Path,
+    mut position: u64,
+    sender: &watch::Sender<Option<SocketAddr>>,
+) -> Result<()> {
     let mut missing_logged = false;
 
     loop {
@@ -221,13 +228,22 @@ mod tests {
     async fn follows_the_log_and_picks_up_a_reopened_world() {
         let directory = tempdir();
         let path = directory.join("latest.log");
-        tokio::fs::write(&path, "[INFO]: loading world\n")
-            .await
-            .unwrap();
+        // A port from an earlier session is already in the log. Forwarding to
+        // it would look like a working tunnel to a server that is gone.
+        tokio::fs::write(
+            &path,
+            "[INFO]: loading world\n[12:01:03] [Server thread/INFO]: Started serving on 12345\n",
+        )
+        .await
+        .unwrap();
 
         let (mut target, watcher) = watch_log(path.clone());
         assert_eq!(target.current(), None, "no port before the world is open");
 
+        // Written with no await in between, which is the ordering that matters:
+        // where the log already ended has to be fixed by the call above rather
+        // than by whenever the watching task first gets to run, or this line
+        // lands behind the starting position and is never seen.
         append(
             &path,
             "[13:24:51] [Server thread/INFO]: Started serving on 52731\n",
