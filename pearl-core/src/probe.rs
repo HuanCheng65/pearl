@@ -587,6 +587,13 @@ fn is_virtual_interface(name: &str) -> bool {
         "tailscale",
         "tap",
         "tun",
+        // macOS names every tunnel utunN, so neither the mesh VPN nor the
+        // proxies that take over the default route match the names above. A
+        // probe there announced a mesh address and a benchmarking-range one
+        // from a proxy alongside the real LAN address, and a peer has to time
+        // each out: three of the four addresses it was given led nowhere, so
+        // only a quarter of the probes reached the one that could answer.
+        "utun",
         "vboxnet",
         "veth",
         "virbr",
@@ -843,8 +850,14 @@ mod tests {
         assert!(is_virtual_interface("docker0"));
         assert!(is_virtual_interface("br-31a4df"));
         assert!(is_virtual_interface("veth742f"));
+        // Every tunnel on a Mac is called this, so both the mesh VPN and the
+        // proxies people run alongside it land here. A probe that missed them
+        // gave a peer four addresses of which three led nowhere.
+        assert!(is_virtual_interface("utun0"));
+        assert!(is_virtual_interface("utun3"));
         assert!(!is_virtual_interface("eth0"));
         assert!(!is_virtual_interface("wlan0"));
+        assert!(!is_virtual_interface("en0"));
     }
 
     #[test]

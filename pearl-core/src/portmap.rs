@@ -451,7 +451,8 @@ async fn upnp(port: NonZeroU16) -> io::Result<(u16, Ipv4Addr)> {
     .await
     .map_err(io::Error::other)?;
 
-    let local = local_ipv4().ok_or_else(|| io::Error::other("no local IPv4 address to map"))?;
+    let local = local_ipv4_towards(gateway.addr.ip())
+        .ok_or_else(|| io::Error::other("no local IPv4 address on the gateway's network"))?;
     let external_port = upnp_map(&gateway, SocketAddr::from((local, port.get())), port).await?;
     let reported = gateway.get_external_ip().await.map_err(io::Error::other)?;
 
@@ -505,14 +506,33 @@ pub fn accept(grant: Grant, public_ip: Option<Ipv4Addr>) -> Option<Mapped> {
 fn gateway_and_local_address() -> Option<(GatewayAddress, Ipv4Addr)> {
     let gateway = netdev::get_default_gateway().ok()?;
     let address = gateway.ipv4.first().copied()?;
-    Some((GatewayAddress::IpV4(address), local_ipv4()?))
+    Some((
+        GatewayAddress::IpV4(address),
+        local_ipv4_towards(IpAddr::V4(address))?,
+    ))
 }
 
-/// This machine's own IPv4 address on the interface that carries the default
-/// route. PCP wants it in the request, and UPnP forwards to it.
-fn local_ipv4() -> Option<Ipv4Addr> {
-    let interface = netdev::get_default_interface().ok()?;
-    interface.ipv4.first().map(|network| network.addr())
+/// This machine's address on the gateway's own network.
+///
+/// Not the default route's address, which is what this used to ask for. A VPN
+/// or a proxy that takes over the default route leaves that pointing at an
+/// address the router has never heard of — on a Mac running both, the answer
+/// was a carrier-grade address belonging to a mesh VPN. A gateway asked to
+/// forward a port to something that is not on its network refuses, and one
+/// did, with the code for a mapping that belongs to a different client. That
+/// reads as somebody else holding the port rather than as us naming the wrong
+/// machine, which is why it took a field run to spot.
+///
+/// Asking the kernel which source address it would use to reach the gateway
+/// gets the answer routing already has, on every platform, and a connected UDP
+/// socket settles that without sending anything.
+fn local_ipv4_towards(gateway: IpAddr) -> Option<Ipv4Addr> {
+    let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect((gateway, 1)).ok()?;
+    match socket.local_addr().ok()?.ip() {
+        IpAddr::V4(address) if !address.is_unspecified() => Some(address),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
