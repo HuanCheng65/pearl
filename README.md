@@ -119,6 +119,34 @@ cargo run -p pearl-cli -- join 'pearl://483920#<base32-secret-and-fingerprint>' 
 
 The guest command prints a loopback address such as `127.0.0.1:25566`, and announces the room on the local network so it appears in Minecraft's multiplayer screen by itself. Direct Connection with that address works too, for machines where multicast is blocked. Use `--local-port 25566` to request a stable guest port. Both commands accept repeated `--stun host:port` flags, `--udp-port`, `--stun-timeout-ms`, and `--identity <PATH>` for development and network testing.
 
+### Drive Pearl From A Launcher
+
+`pearl serve` speaks newline-delimited JSON-RPC so a launcher can start and stop
+sessions instead of a person running commands. Over stdin and stdout it needs no
+credentials — whoever spawned the process holds the pipes:
+
+```bash
+cargo run -p pearl-cli -- serve --signal http://127.0.0.1:8787
+```
+
+```jsonc
+{"id":1,"method":"host_start","params":{"mc_log":"/home/steve/.minecraft/logs/latest.log"}}
+{"id":1,"ok":true,"result":{"started":"host"}}
+{"event":"room_created","code":"483920","invite":"pearl://483920#..."}
+{"event":"peer_state","node_id":"pearl1...","state":"lan","rtt_ms":12}
+```
+
+Methods are `host_start`, `join`, `host_stop`, `leave`, and `status`. Events
+arrive unprompted on the same stream, and the recent ones are replayed to a
+launcher that attaches part-way through a session.
+
+`--listen 127.0.0.1:PORT` serves the same protocol over a loopback socket
+instead. Any program on the machine can open that socket, so a session there
+must first send `{"method":"authenticate","params":{"token":"..."}}` with the
+token from the configuration directory; nothing else is answered until it does.
+`--print-token` writes it to stdout for a launcher to read at startup. Pearl
+refuses to listen on anything but loopback.
+
 ### Diagnostics
 
 Status lines go to stdout; diagnostics go to stderr through `tracing`, filtered by `RUST_LOG`:

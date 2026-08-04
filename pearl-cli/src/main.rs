@@ -1,4 +1,5 @@
 use std::future::Future;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -11,6 +12,7 @@ use pearl_core::punch::PathKind;
 use pearl_core::session::{
     self, HostOptions, JoinOptions, MinecraftSource, SessionEvent, SessionOptions,
 };
+use pearl_core::sidecar::{self, Sidecar};
 use tracing_subscriber::EnvFilter;
 
 /// Diagnostics go to stderr so the status lines on stdout stay pipeable.
@@ -65,6 +67,26 @@ enum Command {
         /// Permit guests who only have the six-digit code. This mode trusts signaling identities.
         #[arg(long)]
         allow_code_only: bool,
+
+        #[command(flatten)]
+        session: SessionArgs,
+    },
+
+    /// Run as a sidecar so a launcher can drive Pearl over JSON-RPC.
+    Serve {
+        /// Loopback address for the control interface. Without it Pearl talks
+        /// over its own stdin and stdout, which needs no token.
+        #[arg(long)]
+        listen: Option<SocketAddr>,
+
+        /// File holding the local control token. The platform configuration
+        /// directory is used by default.
+        #[arg(long)]
+        token_file: Option<PathBuf>,
+
+        /// Print the token instead of keeping it to the token file.
+        #[arg(long)]
+        print_token: bool,
 
         #[command(flatten)]
         session: SessionArgs,
@@ -204,6 +226,33 @@ async fn run(cli: Cli) -> Result<()> {
                 local_port,
             };
             run_until_interrupt(session::run_join(options, print_session_event)).await
+        }
+        Command::Serve {
+            listen,
+            token_file,
+            print_token,
+            session,
+        } => {
+            let sidecar = Sidecar::new(session.into_options("Pearl")?);
+            match listen {
+                Some(address) => {
+                    let token = sidecar::local_token(token_file.as_deref())
+                        .context("read the local control token")?;
+                    if print_token {
+                        println!("{token}");
+                    }
+                    let bound = sidecar.serve_tcp(address, token).await?;
+                    // stderr, so a launcher parsing stdout for the token is
+                    // not confused by a status line.
+                    eprintln!("Control          listening on {}", bound.local_addr);
+                    run_until_interrupt(async move {
+                        bound.wait().await;
+                        Ok(())
+                    })
+                    .await
+                }
+                None => run_until_interrupt(async move { sidecar.serve_stdio().await }).await,
+            }
         }
     }
 }

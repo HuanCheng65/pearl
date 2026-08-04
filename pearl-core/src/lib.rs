@@ -9,6 +9,7 @@ pub mod network;
 pub mod probe;
 pub mod punch;
 pub mod session;
+pub mod sidecar;
 pub mod signal;
 pub mod stun;
 pub mod transport;
