@@ -877,7 +877,7 @@ fn is_virtual(address: SocketAddr) -> bool {
 }
 
 /// Whether an address stands for a forwarding link rather than a socket.
-fn is_relay(address: SocketAddr) -> bool {
+pub(crate) fn is_relay(address: SocketAddr) -> bool {
     matches!(address.ip(), IpAddr::V4(ip) if ip.octets()[0] == RELAY_PREFIX)
 }
 

@@ -343,6 +343,14 @@ impl Selection {
         if improved {
             self.best = Some(candidate);
         }
+        // A carried path is not something that turned up: it is always there
+        // and it always answers. Letting it start the clock would end the
+        // search a second after a third player appeared, every time, while
+        // the direct attempt it is meant to be a fallback for still had most
+        // of its window left.
+        if candidate.path == PathKind::Via {
+            return;
+        }
         let settled = self
             .best
             .is_some_and(|best| best.path.priority() >= self.ceiling);
@@ -1131,10 +1139,20 @@ async fn handle_probe(
                 count_sent(diagnostics, source);
             }
 
-            // What kind of path this is comes from the announcement when the
-            // address was announced. Guessing it from the address family would
-            // file a local address as a punched one, which ranks it below what
-            // it is and misreports it to the player.
+            // A carried path stands for a third player forwarding, and it
+            // arrives as one of this layer's own synthetic addresses rather
+            // than as anything a NAT produced. Learning it as a candidate
+            // would file it under the only kind that fits an unknown source —
+            // punched — and a player watching would be told a relayed
+            // connection was direct, at a round trip that includes the
+            // detour. Its own path task already keeps it; all that is wanted
+            // here is to say what it is.
+            let relayed = crate::magicsock::is_relay(source);
+
+            // What kind of path this is otherwise comes from the announcement.
+            // Guessing it from the address family would file a local address
+            // as a punched one, which ranks it below what it is and misreports
+            // it to the player.
             let known = candidates
                 .iter()
                 .find(|candidate| candidate.addr == source)
@@ -1144,7 +1162,8 @@ async fn handle_probe(
             } else {
                 CandidateKind::Stun
             });
-            if known.is_none() && *peer_reflexive_count < MAX_PEER_REFLEXIVE_CANDIDATES {
+            if !relayed && known.is_none() && *peer_reflexive_count < MAX_PEER_REFLEXIVE_CANDIDATES
+            {
                 let candidate = Candidate { kind, addr: source };
                 send_probe(
                     puncher,
@@ -1176,7 +1195,10 @@ async fn handle_probe(
             if answered {
                 selection.record(BestPath {
                     address: source,
-                    path: path_for_candidate(&Candidate { kind, addr: source }),
+                    path: match relayed {
+                        true => PathKind::Via,
+                        false => path_for_candidate(&Candidate { kind, addr: source }),
+                    },
                     rtt: Duration::ZERO,
                     source: ProbeSource::Magic,
                 });
@@ -1469,6 +1491,37 @@ mod tests {
             "{} of {expected} probes arrived",
             arrivals.len(),
         );
+    }
+
+    /// A carried path answering must not stand in for a direct one, in what
+    /// gets reported or in how long the search runs. A field log had a player
+    /// told the connection was punched at zero milliseconds while every packet
+    /// went through somebody else's machine, and the search that would have
+    /// found a real path stopped a second after the carrier appeared.
+    #[test]
+    fn a_carried_path_neither_wins_nor_ends_the_search() {
+        let config = PunchConfig::default();
+        let mut selection = Selection::new(&[candidate(CandidateKind::Stun, 25_585)], &config);
+
+        selection.record(BestPath {
+            address: SocketAddr::from(([241, 0, 0, 1], 41_641)),
+            path: PathKind::Via,
+            rtt: Duration::ZERO,
+            source: ProbeSource::Magic,
+        });
+        assert_eq!(selection.best.map(|best| best.path), Some(PathKind::Via));
+        assert!(
+            selection.deadline.is_none(),
+            "a carrier is always there; it cannot be what ends the search",
+        );
+
+        // And anything direct outranks it the moment it answers.
+        selection.record(best(CandidateKind::Stun, 40));
+        assert_eq!(
+            selection.best.map(|best| best.path),
+            Some(PathKind::Punched)
+        );
+        assert!(selection.deadline.is_some());
     }
 
     #[test]
