@@ -22,7 +22,7 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use console::{measure_text_width, truncate_str};
-use indicatif::{ProgressBar, ProgressStyle};
+use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use pearl_core::identity::NodeId;
 use pearl_core::probe::Forwarding;
 use pearl_core::punch::{PathKind, PunchStage};
@@ -202,7 +202,12 @@ pub struct Live {
 
 impl Live {
     fn new(role: &'static str, name: String) -> Self {
-        let bar = ProgressBar::new_spinner();
+        // Drawn to stdout, which is both where the rest of the output goes and
+        // what was tested for a terminal. The default here is stderr, and
+        // leaving it there put the panel in the same stream as the diagnostics:
+        // `2> log` swallowed the display and filled the log with cursor
+        // movements, which is the one thing this must not break.
+        let bar = ProgressBar::with_draw_target(None, ProgressDrawTarget::stdout());
         // The message is the whole panel; indicatif is here for the redrawing,
         // not for a bar.
         bar.set_style(
