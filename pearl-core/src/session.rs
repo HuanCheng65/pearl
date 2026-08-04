@@ -465,6 +465,12 @@ where
     let mut heartbeat = Instant::now() + SIGNAL_IDLE_HEARTBEAT;
     let mut addresses = AddressWatch::new(session.socket.clone(), session.probe.clone()).await;
     let mut wrong_passwords = 0;
+    // Peers with a punch in flight, and the carried paths that turned up while
+    // one was. Adopting a carrier takes the peer's probe stream, which is the
+    // one thing a running punch cannot lose, so these wait for it to finish.
+    let mut punching: HashSet<NodeId> = HashSet::new();
+    let mut deferred_relays: std::collections::HashMap<NodeId, CarriedPath> =
+        std::collections::HashMap::new();
 
     loop {
         tokio::select! {
@@ -477,6 +483,7 @@ where
                             .unwrap_or_else(PoisonError::into_inner)
                             .insert(peer);
                         emit(SessionEvent::Punching { peer, session: punch_session.clone() });
+                        punching.insert(peer);
                         punches.spawn(punch_task(
                             session.socket.clone(),
                             session.identity.node_id(),
@@ -526,6 +533,7 @@ where
             }
             Some(joined) = punches.join_next() => {
                 let report = joined.context("hole-punch task panicked")?;
+                punching.remove(&report.peer);
                 match report.outcome {
                     Ok(outcome) => {
                         emit(SessionEvent::PathReady {
@@ -556,6 +564,28 @@ where
                         report_path(&mut signal, report.peer, None, None, Some(&detail)).await;
                     }
                 }
+                // Anything that arrived while the punch was running is safe to
+                // take now: a punch that found a path left a discovery channel
+                // behind, so this reaches it without touching the probe
+                // stream, and one that did not is no longer listening at all.
+                if let Some(carried) = deferred_relays.remove(&report.peer) {
+                    let (peer, carrier) = (carried.peer, carried.carrier);
+                    let adopted = adopt_relayed_path(
+                        RelayedPath {
+                            socket: &session.socket,
+                            local: session.identity.node_id(),
+                            carried,
+                        },
+                        &mut discoveries,
+                        &mut paths,
+                        &path_updates,
+                    )
+                    .await;
+                    if adopted {
+                        carriers.insert(peer, carrier);
+                        emit(SessionEvent::RelayedPath { peer, carrier });
+                    }
+                }
             }
             Some((peer, update)) = path_reports.recv() => {
                 apply_path_update(
@@ -571,6 +601,17 @@ where
                 // A third node is now carrying packets to a peer this side
                 // could not reach directly. Treat it as any other path: probe
                 // it, and let the path layer decide whether it works.
+                if punching.contains(&carried.peer) {
+                    // Not while the punch is still running. Taking the peer's
+                    // probe stream now would end it on the spot, and it does:
+                    // field logs have a ten-second window cut to three and a
+                    // mapping phase that opened its sockets and sent nothing,
+                    // both stopping in the millisecond a carrier appeared.
+                    // Whatever the punch settles, this is still here after.
+                    tracing::debug!(peer = %carried.peer, "holding a carried path until the punch ends");
+                    deferred_relays.insert(carried.peer, carried);
+                    continue;
+                }
                 let (peer, carrier) = (carried.peer, carried.carrier);
                 let adopted = adopt_relayed_path(
                     RelayedPath {

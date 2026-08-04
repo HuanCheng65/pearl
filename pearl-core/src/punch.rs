@@ -1639,6 +1639,61 @@ mod tests {
         );
     }
 
+    /// Taking a peer's probe stream ends any punch that holds it, on the spot.
+    ///
+    /// Nothing about that is wrong on its own — a punch with no stream hears
+    /// nothing and may as well stop. What made it a fault is that adopting a
+    /// carried path used to do exactly this to a punch that was still running,
+    /// so a carrier turning up cut a ten-second window to three and left a
+    /// mapping phase that opened its sockets and sent nothing. The session
+    /// keeps carriers waiting now; this pins down why it has to.
+    #[tokio::test]
+    async fn taking_the_probe_stream_ends_a_punch() {
+        let local = Identity::generate().unwrap();
+        let peer = Identity::generate().unwrap();
+        let socket = MagicSocket::new(SocketSet::bind(0).await.unwrap()).unwrap();
+        let _endpoint = crate::transport::host_endpoint(socket.clone(), &local).unwrap();
+        let mut probes = socket.subscribe(peer.node_id());
+        let deaf = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let deaf_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, deaf.local_addr().unwrap().port()));
+
+        let config = PunchConfig {
+            start_delay: Duration::ZERO,
+            duration: Duration::from_secs(30),
+            ..PunchConfig::default()
+        };
+        let running = {
+            let socket = socket.clone();
+            let (local, peer) = (local.node_id(), peer.node_id());
+            tokio::spawn(async move {
+                punch(
+                    socket,
+                    &mut probes,
+                    local,
+                    peer,
+                    &[Candidate {
+                        kind: CandidateKind::Stun,
+                        addr: deaf_addr,
+                    }],
+                    0,
+                    config,
+                )
+                .await
+            })
+        };
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(socket.subscribe(peer.node_id()));
+
+        let outcome = tokio::time::timeout(Duration::from_secs(5), running)
+            .await
+            .expect("the punch has to notice its stream is gone, not run its window out")
+            .unwrap();
+        assert!(outcome.is_err(), "nothing ever answered");
+    }
+
     /// Punches as the guessing side at addresses that never answer, one bound
     /// socket per candidate so no probe draws an ICMP rejection.
     async fn punch_against(
