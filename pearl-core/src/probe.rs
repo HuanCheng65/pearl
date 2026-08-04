@@ -152,7 +152,11 @@ impl fmt::Display for Forwarding {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Off => f.write_str("off"),
-            Self::Declined => f.write_str("none · no gateway answered PCP, NAT-PMP or UPnP"),
+            // "yet", because the asking outlives this report: discovery is
+            // slow by design and a grant that lands later is announced then.
+            Self::Declined => {
+                f.write_str("none yet · no gateway has answered PCP, NAT-PMP or UPnP")
+            }
             Self::Granted { address, protocol } => write!(f, "{address} · {protocol}"),
         }
     }

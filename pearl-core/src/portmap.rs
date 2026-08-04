@@ -37,17 +37,35 @@ use crab_nat::{
 };
 use tokio::sync::{Mutex, watch};
 
-/// How long to wait for the whole attempt, across every protocol tried.
+/// How long the first probe waits before describing the network without a
+/// forwarded port.
 ///
-/// This sits in front of a session, so it is a budget rather than a timeout
-/// per protocol: a router that is not going to answer must not be able to
-/// delay a player who would have connected fine without one. Every protocol
-/// here talks to a device on the same LAN, so a gateway that is going to
-/// answer answers in tens of milliseconds; the budget is for the silence.
+/// This sits in front of a room code appearing, so a router that is not going
+/// to answer must not delay a player who would have connected fine without
+/// one. Nothing is abandoned when it expires — the attempt carries on in the
+/// background and the room is told if it lands.
+const FIRST_REPORT: Duration = Duration::from_millis(1_000);
+
+/// How long the attempt itself may take.
 ///
-/// A network with nothing listening pays this once. The probe it belongs to
-/// is cached for the rest of the session.
-const BUDGET: Duration = Duration::from_millis(1_000);
+/// Answering quickly is not something a UPnP gateway does, and the reason is
+/// in the protocol rather than in any one router. Discovery is a multicast
+/// search carrying an MX header, and the spec has every device that hears it
+/// wait a *random* interval between zero and MX seconds before replying, so
+/// that a hundred devices on a segment do not answer at once. The search this
+/// uses asks MX:3, so a perfectly healthy router may sit quiet for three
+/// seconds by design. Only then come the description fetch and two SOAP calls
+/// against the embedded web server of a home router.
+///
+/// A budget shaped around "nobody is home" therefore could not distinguish
+/// that from "somebody is home and following the rules": a fully configured
+/// router with all three protocols enabled reported nothing, every time. The
+/// library's own default for discovery alone is ten seconds.
+const ATTEMPT_BUDGET: Duration = Duration::from_secs(12);
+
+/// How long to listen for replies to the multicast search, which is most of
+/// the attempt: MX:3 plus room for a slow reply and the route to it.
+const UPNP_SEARCH: Duration = Duration::from_secs(5);
 
 /// How patiently to retry a PCP or NAT-PMP request.
 ///
@@ -146,17 +164,47 @@ pub async fn request(local_port: u16) -> Option<Grant> {
         return *existing.grants.borrow();
     }
 
-    let grant = match tokio::time::timeout(BUDGET, attempt(port)).await {
-        Ok(grant) => grant,
+    let (grants, _) = watch::channel(None);
+    let mut running = tokio::spawn(async move {
+        match tokio::time::timeout(ATTEMPT_BUDGET, attempt(port)).await {
+            Ok(grant) => grant,
+            Err(_) => {
+                tracing::debug!("no gateway answered a port mapping request in time");
+                None
+            }
+        }
+    });
+
+    // Whatever arrived quickly goes into the first report. What did not is not
+    // thrown away: a gateway is worth more than the wait, so the attempt runs
+    // on and the room hears about it through the same channel that carries a
+    // renewed or moved mapping.
+    let settled = tokio::time::timeout(FIRST_REPORT, &mut running).await;
+    let grant = match settled {
+        Ok(joined) => {
+            let grant = joined.unwrap_or_default();
+            if grant.is_some() {
+                let _ = grants.send(grant);
+                tokio::spawn(renew_forever(port, grants.clone()));
+            }
+            grant
+        }
         Err(_) => {
-            tracing::debug!("no gateway answered a port mapping request in time");
+            let late = grants.clone();
+            tokio::spawn(async move {
+                let Ok(Some(grant)) = running.await else {
+                    return;
+                };
+                tracing::info!(
+                    "a gateway forwarded a port after the first probe; telling the room"
+                );
+                let _ = late.send(Some(grant));
+                renew_forever(port, late).await;
+            });
             None
         }
     };
-    let (grants, _) = watch::channel(grant);
-    if grant.is_some() {
-        tokio::spawn(renew_forever(port, grants.clone()));
-    }
+
     *held = Some(Held {
         port: local_port,
         grants,
@@ -225,7 +273,9 @@ async fn renew_forever(port: NonZeroU16, grants: watch::Sender<Option<Grant>>) {
             }
             // No PCP or NAT-PMP. The mapping in hand may have come from UPnP,
             // which has no renewal here, so ask for the whole thing again.
-            None => tokio::time::timeout(BUDGET, attempt(port))
+            // Nothing waits on a renewal, so it gets the full budget: cutting
+            // it short is what would drop a mapping that was still there.
+            None => tokio::time::timeout(ATTEMPT_BUDGET, attempt(port))
                 .await
                 .ok()
                 .flatten(),
@@ -295,7 +345,7 @@ async fn gateway_protocols(port: NonZeroU16) -> Option<PortMapping> {
             timeout_config: Some(crab_nat::TimeoutConfig {
                 initial_timeout: GATEWAY_FIRST_TIMEOUT,
                 max_retries: GATEWAY_RETRIES,
-                max_retry_timeout: Some(BUDGET),
+                max_retry_timeout: Some(FIRST_REPORT),
             }),
         },
     )
@@ -337,7 +387,7 @@ fn grant_of(mapping: &PortMapping) -> Grant {
 
 async fn upnp(port: NonZeroU16) -> io::Result<(u16, Ipv4Addr)> {
     let gateway = igd_next::aio::tokio::search_gateway(igd_next::SearchOptions {
-        timeout: Some(BUDGET / 2),
+        timeout: Some(UPNP_SEARCH),
         ..igd_next::SearchOptions::default()
     })
     .await
@@ -496,5 +546,25 @@ mod tests {
     #[test]
     fn a_mapping_is_useless_without_a_public_address() {
         assert_eq!(accept(grant(None, Protocol::NatPmp), None), None);
+    }
+
+    #[test]
+    fn the_attempt_outlives_the_wait_for_it() {
+        // A discovery search asks MX:3, and the spec has a device wait a
+        // random interval up to that before answering. A budget shorter than
+        // MX cannot tell a router that is following the rules from a network
+        // with no router at all, which is exactly what a fully configured
+        // gateway reporting nothing turned out to be.
+        assert!(
+            UPNP_SEARCH >= Duration::from_secs(3),
+            "{UPNP_SEARCH:?} gives up before a conforming gateway has to answer",
+        );
+        // The search is only the first of four exchanges, so the whole attempt
+        // has to have room left after it.
+        assert!(ATTEMPT_BUDGET > UPNP_SEARCH * 2);
+        // And none of that may sit in front of a room code. Nothing is lost by
+        // reporting early: a late grant reaches the room over the same channel
+        // that carries a renewed or moved one.
+        assert!(FIRST_REPORT * 3 < UPNP_SEARCH);
     }
 }
