@@ -1,6 +1,8 @@
 [package]
 name = "pearl-core"
 description = "P2P connectivity library for Minecraft launchers"
+# Never goes to crates.io: Pearl is distributed as a binary.
+publish = false
 version.workspace = true
 edition.workspace = true
 license.workspace = true

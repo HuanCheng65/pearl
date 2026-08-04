@@ -1,6 +1,8 @@
 [package]
 name = "pearl-cli"
 description = "Command line front end for the Pearl P2P connectivity sidecar"
+# Never goes to crates.io: Pearl is distributed as a binary.
+publish = false
 version.workspace = true
 edition.workspace = true
 license.workspace = true
