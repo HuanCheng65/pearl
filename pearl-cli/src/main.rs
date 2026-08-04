@@ -28,6 +28,14 @@ const DEFAULT_LOG_FILTER: &str = "pearl_cli=info,pearl_core=info";
                   hole-punch detail, or RUST_LOG=debug to include the QUIC stack."
 )]
 struct Cli {
+    /// Write diagnostics to this file instead of standard error.
+    ///
+    /// The status display owns the terminal, so diagnostics sharing it have to
+    /// be woven in around the redrawing. Sending them to a file keeps the two
+    /// apart without depending on a shell redirect.
+    #[arg(long, global = true, value_name = "PATH")]
+    log_file: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -187,8 +195,12 @@ impl SessionArgs {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    init_logging();
-    match run(Cli::parse()).await {
+    let cli = Cli::parse();
+    if let Err(error) = init_logging(cli.log_file.as_deref()) {
+        eprintln!("pearl failed: {error:#}");
+        return ExitCode::FAILURE;
+    }
+    match run(cli).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("pearl failed: {error:#}");
@@ -197,14 +209,31 @@ async fn main() -> ExitCode {
     }
 }
 
-fn init_logging() {
+fn init_logging(log_file: Option<&std::path::Path>) -> Result<()> {
     let filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_FILTER));
-    tracing_subscriber::fmt()
+    let builder = tracing_subscriber::fmt()
         .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .with_target(false)
-        .init();
+        .with_target(false);
+    match log_file {
+        Some(path) => {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .with_context(|| format!("open the log file at {}", path.display()))?;
+            // Nothing on a terminal to weave around, and no colour either: a
+            // file full of escape codes is worse than one without them.
+            builder
+                .with_ansi(false)
+                .with_writer(std::sync::Mutex::new(file))
+                .init();
+        }
+        // Through the status display where there is one, so a log line and a
+        // redraw do not land on the same row of the same screen.
+        None => builder.with_writer(status::Diagnostics).init(),
+    }
+    Ok(())
 }
 
 async fn run(cli: Cli) -> Result<()> {

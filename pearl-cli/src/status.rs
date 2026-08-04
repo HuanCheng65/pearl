@@ -17,8 +17,9 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::io::IsTerminal;
+use std::io::{self, IsTerminal};
 use std::net::SocketAddr;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use console::{measure_text_width, truncate_str};
@@ -37,6 +38,64 @@ const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 const LABEL: usize = 12;
 /// Names are a person's own words and can be anything; the layout is not.
 const NAME_WIDTH: usize = 12;
+
+/// The panel currently on screen, if there is one.
+///
+/// Diagnostics go to standard error and the panel is redrawn on standard
+/// output, and on a terminal those are the same screen. Nothing coordinates
+/// two writers to one screen, so a log line lands in the middle of the panel
+/// and the next redraw paints over whatever is left. Routing them through the
+/// panel puts them where its own notes go: above it, and staying there.
+static LIVE: Mutex<Option<ProgressBar>> = Mutex::new(None);
+
+/// Where `tracing` writes when no log file was asked for.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Diagnostics;
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Diagnostics {
+    type Writer = DiagnosticLine;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        DiagnosticLine::default()
+    }
+}
+
+/// One diagnostic, buffered until it is whole.
+///
+/// A line handed over in pieces would be printed in pieces, and each piece
+/// would take a row of its own above the panel.
+#[derive(Debug, Default)]
+pub struct DiagnosticLine {
+    buffer: Vec<u8>,
+}
+
+impl io::Write for DiagnosticLine {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.buffer.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let line = String::from_utf8_lossy(&self.buffer).trim_end().to_owned();
+        self.buffer.clear();
+        if line.is_empty() {
+            return Ok(());
+        }
+        let live = LIVE.lock().unwrap_or_else(PoisonError::into_inner);
+        match live.as_ref() {
+            Some(bar) => bar.println(line),
+            None => eprintln!("{line}"),
+        }
+        Ok(())
+    }
+}
+
+impl Drop for DiagnosticLine {
+    fn drop(&mut self) {
+        use io::Write as _;
+        let _ = self.flush();
+    }
+}
 
 /// A step of getting through to one player, and how it went.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,7 +183,11 @@ pub enum Output {
 impl Output {
     pub fn new(role: &'static str, name: String) -> Self {
         match std::io::stdout().is_terminal() {
-            true => Self::Live(Box::new(Live::new(role, name))),
+            true => {
+                let live = Live::new(role, name);
+                *LIVE.lock().unwrap_or_else(PoisonError::into_inner) = Some(live.bar.clone());
+                Self::Live(Box::new(live))
+            }
             false => Self::Plain(Plain::default()),
         }
     }
@@ -146,6 +209,7 @@ impl Output {
     /// Leaves the last state on screen rather than wiping it away.
     pub fn finish(self) {
         if let Self::Live(live) = self {
+            *LIVE.lock().unwrap_or_else(PoisonError::into_inner) = None;
             live.bar.finish();
         }
     }
