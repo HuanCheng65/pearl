@@ -477,7 +477,7 @@ pub async fn punch_with_nat(
     };
     tracing::info!(
         %peer,
-        candidates = candidates.len(),
+        candidates = %crate::probe::describe_candidates(&candidates),
         ?local_nat,
         ?peer_nat,
         ?birthday_role,

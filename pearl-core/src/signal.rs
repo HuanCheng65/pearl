@@ -406,6 +406,14 @@ impl SignalSession {
 
     /// Publishes candidates and remembers them for the next reconnect.
     pub async fn publish(&mut self, candidates: &[Candidate], nat: &NatProfile) -> Result<()> {
+        // The other half of what a peer's log records about a punch. Which
+        // public port this machine was on is not otherwise written down
+        // anywhere, and two runs of the same pair differing only in that is
+        // exactly the comparison a silent failure needs.
+        tracing::debug!(
+            candidates = %crate::probe::describe_candidates(candidates),
+            "telling the room where this machine is",
+        );
         self.published = Some(Endpoint {
             candidates: candidates.to_vec(),
             nat: nat.clone(),

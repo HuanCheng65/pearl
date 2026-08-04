@@ -92,6 +92,33 @@ pub enum CandidateKind {
     Mapped,
 }
 
+impl fmt::Display for CandidateKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Lan => "lan",
+            Self::Ip6 => "ip6",
+            Self::Stun => "stun",
+            Self::Mapped => "mapped",
+        })
+    }
+}
+
+/// A candidate list on one line, for a log that has to explain a failure after
+/// the fact.
+///
+/// A count says nothing. Which addresses a peer offered, and which public port
+/// its NAT had put it on at the time, is the difference between "the guessing
+/// missed" and "three of the four addresses led nowhere, so the window went
+/// mostly on those" — and between a run that failed and one that worked, when
+/// the only thing that changed was the network.
+pub fn describe_candidates(candidates: &[Candidate]) -> String {
+    candidates
+        .iter()
+        .map(|candidate| format!("{}={}", candidate.kind, candidate.addr))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NatProfile {
     pub class: NatClass,
@@ -843,6 +870,24 @@ mod tests {
             response[28 + index] = octet ^ mask;
         }
         response
+    }
+
+    #[test]
+    fn describes_candidates_by_kind_and_address() {
+        assert_eq!(
+            describe_candidates(&[
+                Candidate {
+                    kind: CandidateKind::Lan,
+                    addr: SocketAddr::from(([192, 168, 1, 5], 25_585)),
+                },
+                Candidate {
+                    kind: CandidateKind::Stun,
+                    addr: SocketAddr::from(([203, 0, 113, 8], 3_139)),
+                },
+            ]),
+            "lan=192.168.1.5:25585 stun=203.0.113.8:3139",
+        );
+        assert_eq!(describe_candidates(&[]), "");
     }
 
     #[test]
