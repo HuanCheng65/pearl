@@ -10,13 +10,6 @@ on:
   workflow_call:
 
 jobs:
-  version:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: One version, in every file that names it
-        run: scripts/version.sh
-
   rust:
     runs-on: ubuntu-latest
     steps:

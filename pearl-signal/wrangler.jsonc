@@ -3,6 +3,11 @@
   "name": "pearl-signal",
   "main": "src/index.ts",
   "compatibility_date": "2026-08-01",
+  // Overridden at deploy time by scripts/deploy-signal.sh, which reads the one
+  // version the repository has. Left as "dev" so a locally run service says so.
+  "vars": {
+    "PEARL_VERSION": "dev"
+  },
   "durable_objects": {
     "bindings": [
       {

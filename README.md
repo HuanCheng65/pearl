@@ -245,28 +245,15 @@ sha256sum --check SHA256SUMS
 
 ## Release
 
-One version number lives in three files — the Rust workspace, the Worker's
-package, and the version the Worker reports on `/health`. `scripts/version.sh`
-reads all three and fails if they disagree; with an argument it sets them:
+The version number is not chosen by hand. Commits on `main` follow
+[Conventional Commits](https://www.conventionalcommits.org/), and
+[release-plz](https://release-plz.dev/) reads them to work out which part of
+the version they move, writes `CHANGELOG.md`, and opens a pull request titled
+`chore: release <version>`. That pull request is rewritten on every push until
+it is merged, so what is pending is always current.
 
-```bash
-scripts/version.sh            # print the version, or fail if they have drifted
-scripts/version.sh 0.2.0      # set all three and refresh the lockfile
-```
-
-CI runs the no-argument form on every push, so a drift is caught long before a
-release.
-
-To release, set the version, commit, and push a tag:
-
-```bash
-scripts/version.sh 0.2.0
-git commit -a -m "chore: release 0.2.0"
-git tag v0.2.0
-git push origin main --tags
-```
-
-The tag runs the full test suite first, then builds and attaches:
+**Merging that pull request is the release.** It tags the commit, opens the
+GitHub release with the changelog as its notes, and then builds and attaches:
 
 | Archive | Platform |
 | --- | --- |
@@ -276,15 +263,28 @@ The tag runs the full test suite first, then builds and attaches:
 | `pearl-<version>-windows-aarch64.zip` | Windows ARM64 |
 | `pearl-<version>-macos-universal.tar.gz` | macOS, both architectures in one binary |
 
-A tag whose name does not match the version in the tree fails the build rather
-than publishing archives that contradict their own release. `SHA256SUMS`
-covers every archive.
+`SHA256SUMS` covers every archive. Nothing is built until the same checks a
+pull request faces have passed.
 
-`workflow_dispatch` runs the same builds without publishing, which is the way
-to check a platform still compiles without spending a version number on it.
+Neither a personal access token nor a GitHub App is needed. A tag pushed by a
+workflow cannot start another workflow, so rather than waiting for its own tag,
+the release calls the binary build directly.
 
-Deploying the signaling Worker stays manual: it is a running service, and a
-tag is not by itself a decision to replace it.
+The version lives only in the workspace `Cargo.toml`. The signaling Worker is
+told its version when it is deployed:
+
+```bash
+scripts/deploy-signal.sh
+```
+
+A Worker that answers `/health` with `"version": "dev"` was started locally
+rather than deployed, which is worth being able to tell apart. Deploying stays
+manual: it is a running service, and releasing the binaries is not by itself a
+decision to replace it.
+
+`workflow_dispatch` on **Release binaries** builds every platform without
+publishing, which is how to check that a platform still compiles without
+spending a version number on it.
 
 ## Verify
 

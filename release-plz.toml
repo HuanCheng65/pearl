@@ -1,0 +1,42 @@
+[workspace]
+# Pearl ships binaries, not crates. Versions therefore come from git tags
+# rather than from what a registry has seen, and nothing is published.
+publish = false
+git_tag_enable = true
+git_tag_name = "v{{ version }}"
+git_release_enable = true
+changelog_update = true
+# cargo-semver-checks compares a crate against its published baseline. There is
+# no published baseline here, so there is nothing for it to compare against.
+semver_check = false
+# One version for the whole workspace: the CLI and the library are one product
+# and are released together, so a change to either moves both.
+dependencies_update = false
+
+[[package]]
+name = "pearl-core"
+git_only = true
+publish = false
+
+[[package]]
+name = "pearl-cli"
+git_only = true
+publish = false
+
+[changelog]
+header = """
+# Changelog
+
+Written for someone deciding whether to upgrade, so entries say what changed
+for a player or an integrator rather than which files moved.
+"""
+protect_breaking_commits = true
+commit_parsers = [
+  { message = "^feat", group = "Added" },
+  { message = "^fix", group = "Fixed" },
+  { message = "^perf", group = "Performance" },
+  { message = "^refactor", group = "Changed" },
+  { message = "^docs", group = "Documentation" },
+  { message = "^ci|^build|^chore", skip = true },
+  { message = "^test", skip = true },
+]

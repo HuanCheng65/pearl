@@ -1,0 +1,75 @@
+name: Release
+
+# The version number is not decided by hand. Conventional Commits on main say
+# what changed, release-plz works out which part of the version that moves,
+# writes the changelog, and proposes it as a pull request. Merging that pull
+# request is the act of releasing.
+on:
+  push:
+    branches:
+      - main
+
+jobs:
+  # Proposes the next version. Reopened and rewritten on every push to main
+  # until it is merged, so the pending release is always current.
+  release-pr:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    concurrency:
+      group: release-plz-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.87.0
+      - uses: release-plz/action@v0.5
+        with:
+          command: release-pr
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # Runs on the merge of that pull request: tags the commit and opens the
+  # GitHub release with the changelog as its notes.
+  tag:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      released: ${{ steps.release-plz.outputs.releases_created }}
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.87.0
+      - uses: release-plz/action@v0.5
+        id: release-plz
+        with:
+          command: release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - id: tag
+        if: steps.release-plz.outputs.releases_created == 'true'
+        env:
+          RELEASES: ${{ steps.release-plz.outputs.releases }}
+        run: echo "tag=$(jq -r '.[0].tag' <<< "$RELEASES")" >> "$GITHUB_OUTPUT"
+
+  # Called rather than triggered by the tag. A tag pushed by a workflow using
+  # the default token does not start another workflow, so a release that waited
+  # for its own tag would wait for ever — and the alternative, a personal access
+  # token or a GitHub App, is a credential to create and look after for no gain.
+  binaries:
+    needs: tag
+    if: needs.tag.outputs.released == 'true'
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.tag.outputs.tag }}
+    permissions:
+      contents: write
