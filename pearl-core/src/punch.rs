@@ -19,8 +19,13 @@ use crate::probe::{Candidate, CandidateKind, NatClass};
 const RECV_BUFFER_LEN: usize = 1_200;
 const MAX_PEER_REFLEXIVE_CANDIDATES: usize = 16;
 const MIN_GUESSED_PORT: u16 = 1_024;
-/// How many paced guesses one late timer wake-up may release at once.
-const MAX_GUESS_CATCH_UP: usize = 4;
+/// How many paced guesses one wake-up may release at once.
+///
+/// Large enough that timer granularity cannot starve the schedule — the gap
+/// between guesses is a couple of milliseconds, which is the same order as the
+/// timer's own resolution — and small enough that the traffic never looks like
+/// the burst that started this.
+const MAX_GUESS_BATCH: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SessionId([u8; 8]);
@@ -794,7 +799,14 @@ async fn birthday_eim_paced(
     let pace = window
         .checked_div(guesses.len().max(1) as u32)
         .unwrap_or(window);
-    let mut next_guess = started + config.birthday_initial_delay;
+    // An absolute schedule rather than a running "now + pace". Each guess owns
+    // an instant, so a late wake-up catches up on the next one instead of
+    // losing what it owed: pacing off `now` quietly dropped a third of the
+    // guesses in a field run, because at two milliseconds apart the timer's
+    // own granularity is most of the interval.
+    let first_guess = started + config.birthday_initial_delay;
+    let due_at = |index: usize| first_guess + pace * index as u32;
+    let mut next_announced = started;
     let mut fired = 0;
     let mut sent = HashMap::<u64, SentProbe>::new();
     let mut selection = Selection::new(candidates, config);
@@ -802,9 +814,9 @@ async fn birthday_eim_paced(
 
     loop {
         let pending = if fired < guesses.len() {
-            next_guess
+            due_at(fired).min(next_announced)
         } else {
-            deadline
+            next_announced
         };
         let wake_at = selection
             .deadline
@@ -817,11 +829,34 @@ async fn birthday_eim_paced(
                 if selection.expired(now) || now >= deadline {
                     break;
                 }
+
+                // The peer's announced addresses stay in rotation. Guessing
+                // replaces nothing: the direct window may have failed only
+                // because the peer had not started sending yet, and a handful
+                // of packets a round is nothing beside the guesses. Dropping
+                // them here once cost a run its connection — the peer's own
+                // pings arrived from an address already on this list, so
+                // nothing was learned as peer-reflexive and no probe of ours
+                // was outstanding to be answered.
+                if now >= next_announced {
+                    for candidate in candidates.iter() {
+                        send_probe(
+                            puncher,
+                            candidate.addr,
+                            path_for_candidate(candidate),
+                            &mut sent,
+                            diagnostics,
+                        )
+                        .await;
+                    }
+                    next_announced = now + config.birthday_round_interval;
+                }
+
+                // Whatever is due goes out, but never more than a batch at a
+                // time: paying a long debt all at once would put back the
+                // burst this pacing exists to avoid.
                 let mut released = 0;
-                while fired < guesses.len()
-                    && now >= next_guess
-                    && released < MAX_GUESS_CATCH_UP
-                {
+                while fired < guesses.len() && now >= due_at(fired) && released < MAX_GUESS_BATCH {
                     send_probe(
                         puncher,
                         guesses[fired],
@@ -833,13 +868,6 @@ async fn birthday_eim_paced(
                     diagnostics.birthday_guesses += 1;
                     fired += 1;
                     released += 1;
-                    next_guess += pace;
-                }
-                // A timer that woke late owes several guesses. Paying the debt
-                // in full would put back the burst this function exists to
-                // avoid, so the schedule slips instead.
-                if next_guess < now {
-                    next_guess = now + pace;
                 }
             }
             inbound = puncher.probes.recv() => {
@@ -967,26 +995,30 @@ async fn handle_probe(
     match frame.kind {
         FrameKind::Ping => {
             diagnostics.valid_ping += 1;
-            if puncher
+            let answered = puncher
                 .socket
                 .send_to(source, &frame.pong(puncher.local).encode())
                 .await
-                .is_ok()
-            {
+                .is_ok();
+            if answered {
                 count_sent(diagnostics, source);
             }
 
-            if !candidates.iter().any(|candidate| candidate.addr == source)
-                && *peer_reflexive_count < MAX_PEER_REFLEXIVE_CANDIDATES
-            {
-                let candidate = Candidate {
-                    kind: if source.is_ipv6() {
-                        CandidateKind::Ip6
-                    } else {
-                        CandidateKind::Stun
-                    },
-                    addr: source,
-                };
+            // What kind of path this is comes from the announcement when the
+            // address was announced. Guessing it from the address family would
+            // file a local address as a punched one, which ranks it below what
+            // it is and misreports it to the player.
+            let known = candidates
+                .iter()
+                .find(|candidate| candidate.addr == source)
+                .map(|candidate| candidate.kind);
+            let kind = known.unwrap_or(if source.is_ipv6() {
+                CandidateKind::Ip6
+            } else {
+                CandidateKind::Stun
+            });
+            if known.is_none() && *peer_reflexive_count < MAX_PEER_REFLEXIVE_CANDIDATES {
+                let candidate = Candidate { kind, addr: source };
                 send_probe(
                     puncher,
                     candidate.addr,
@@ -1000,6 +1032,27 @@ async fn handle_probe(
                 candidates.push(candidate);
                 *peer_reflexive_count += 1;
                 diagnostics.learned_reflexive += 1;
+            }
+
+            // A ping that arrived is proof this path carries traffic from the
+            // peer, and the pong just sent goes back down the same pair of
+            // mappings, so it is proof of the return leg too. Waiting for a
+            // pong to one of our own pings instead would throw that away: the
+            // peer declares the path ready off the back of our answer while we
+            // report failure, which is exactly what a field run produced —
+            // four pings received, no pong for our guesses, one side connected
+            // and the other giving up.
+            //
+            // The round trip is unknown here, so it is left at zero for the
+            // path layer's first heartbeat to measure. Selection ranks by path
+            // kind, not by this number.
+            if answered {
+                selection.record(BestPath {
+                    address: source,
+                    path: path_for_candidate(&Candidate { kind, addr: source }),
+                    rtt: Duration::ZERO,
+                    source: ProbeSource::Magic,
+                });
             }
         }
         FrameKind::Pong => {
@@ -1209,6 +1262,61 @@ mod tests {
                 .iter()
                 .all(|address| address.port() >= MIN_GUESSED_PORT)
         );
+    }
+
+    /// A peer whose pings arrive but whose answers do not must still settle a
+    /// path.
+    ///
+    /// This is a real failure, not a hypothetical: a field run had the peer
+    /// print `Path ready` on the strength of the pongs this side sent back,
+    /// while this side reported that hole punching had failed and gave up.
+    /// Four pings had arrived and been answered. Waiting for a pong to one of
+    /// our own pings threw away proof we already had.
+    #[tokio::test]
+    async fn a_ping_that_arrives_settles_a_path_even_if_no_answer_comes_back() {
+        let local = Identity::generate().unwrap();
+        let peer = Identity::generate().unwrap();
+        let socket = MagicSocket::new(SocketSet::bind(0).await.unwrap()).unwrap();
+        let _endpoint = crate::transport::host_endpoint(socket.clone(), &local).unwrap();
+        let listening = SocketAddr::from((Ipv4Addr::LOCALHOST, local_ipv4_port(&socket)));
+
+        // Pings, never answers. Every probe sent to it disappears.
+        let deaf = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let deaf_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, deaf.local_addr().unwrap().port()));
+        let (from, to) = (peer.node_id(), local.node_id());
+        let pinging = tokio::spawn(async move {
+            loop {
+                let frame = ProbeFrame::ping(from, to, rand::random::<u64>());
+                let _ = deaf.send_to(&frame.encode(), listening).await;
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        });
+
+        let mut probes = socket.subscribe(peer.node_id());
+        let outcome = punch(
+            socket.clone(),
+            &mut probes,
+            local.node_id(),
+            peer.node_id(),
+            &[Candidate {
+                kind: CandidateKind::Lan,
+                addr: deaf_addr,
+            }],
+            0,
+            PunchConfig {
+                start_delay: Duration::from_millis(0),
+                duration: Duration::from_secs(3),
+                ..PunchConfig::default()
+            },
+        )
+        .await
+        .expect("an answered ping is proof enough that the path carries traffic");
+        pinging.abort();
+
+        assert_eq!(outcome.peer_addr, deaf_addr);
+        assert_eq!(outcome.path, PathKind::Lan);
     }
 
     /// Two magic sockets on loopback must find each other through their own
