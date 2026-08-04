@@ -106,8 +106,9 @@ enum Command {
 
 #[derive(Debug, Args)]
 struct SessionArgs {
-    /// Signaling service base URL.
-    #[arg(long, default_value = "http://127.0.0.1:8787")]
+    /// Signaling service base URL. Set PEARL_SIGNAL once instead of passing
+    /// this to every command.
+    #[arg(long, env = "PEARL_SIGNAL", default_value = "http://127.0.0.1:8787")]
     signal: String,
 
     /// Ed25519 identity file. The platform configuration directory is used by default.

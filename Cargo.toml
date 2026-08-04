@@ -11,7 +11,7 @@ rust-version = "1.87"
 [workspace.dependencies]
 anyhow = "1.0.98"
 bytes = "1.12.1"
-clap = { version = "4.5.41", features = ["derive"] }
+clap = { version = "4.5.41", features = ["derive", "env"] }
 data-encoding = "2.9.0"
 directories = "6.0.0"
 futures-util = "0.3.31"

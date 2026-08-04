@@ -86,6 +86,30 @@ curl -X POST http://localhost:8787/rooms \
 
 The response contains `code` and `host_token`. Connect to `/rooms/{code}/ws`, then send `hello` as the first WebSocket message.
 
+### Deploy the signaling service
+
+Two machines on different networks cannot both reach a local `wrangler dev`, so
+a real test needs the Worker deployed. The free tier covers it.
+
+```bash
+cd pearl-signal
+pnpm install
+pnpm exec wrangler login
+pnpm exec wrangler deploy
+```
+
+Wrangler prints the URL it published to, ending in `workers.dev`. Check it and
+keep it:
+
+```bash
+export PEARL_SIGNAL=https://pearl-signal.<your-subdomain>.workers.dev
+curl -i -A pearl/0.1.3 "$PEARL_SIGNAL/health"
+```
+
+A `workers.dev` subdomain is not inside a zone you own, so none of the rules
+below apply to it. They are only needed when the service is put on a custom
+hostname.
+
 ### Cloudflare security rules
 
 The signaling hostname serves a machine-to-machine API. Cloudflare Challenge Pages return HTML and interrupt the JSON and WebSocket protocols. Configure the dedicated signaling hostname as follows:
