@@ -30,7 +30,10 @@ spake2 = "0.4.0"
 subtle = { version = "2.6.1", default-features = false }
 tokio = { version = "1.46.1", features = ["fs", "io-std", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-tungstenite = { version = "0.27.0", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
-time = "=0.3.41"
+# Pinned exactly for a while, which turned out to hold the whole workspace
+# to a version predating what other crates now need. Nothing here uses it
+# directly; it is declared so the transitive one stays on a known floor.
+time = "0.3.41"
 tracing = "0.1.41"
 tracing-subscriber = { version = "0.3.19", default-features = false, features = ["ansi", "env-filter", "fmt", "smallvec", "std"] }
 x509-parser = "0.17.0"

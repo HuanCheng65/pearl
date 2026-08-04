@@ -22,12 +22,16 @@ use std::net::SocketAddr;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use console::{measure_text_width, truncate_str};
-use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use pearl_core::identity::NodeId;
 use pearl_core::probe::Forwarding;
 use pearl_core::punch::{PathKind, PunchStage};
 use pearl_core::session::SessionEvent;
+use ratatui::DefaultTerminal;
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use ratatui::layout::{Constraint, Layout};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, List, ListItem, Paragraph};
 
 /// How often the panel is redrawn. Fast enough that a spinner looks alive and
 /// elapsed times tick, slow enough to cost nothing.
@@ -46,7 +50,7 @@ const NAME_WIDTH: usize = 12;
 /// two writers to one screen, so a log line lands in the middle of the panel
 /// and the next redraw paints over whatever is left. Routing them through the
 /// panel puts them where its own notes go: above it, and staying there.
-static LIVE: Mutex<Option<ProgressBar>> = Mutex::new(None);
+static LIVE: Mutex<Option<std::sync::mpsc::Sender<String>>> = Mutex::new(None);
 
 /// Where `tracing` writes when no log file was asked for.
 #[derive(Debug, Clone, Copy, Default)]
@@ -83,7 +87,12 @@ impl io::Write for DiagnosticLine {
         }
         let live = LIVE.lock().unwrap_or_else(PoisonError::into_inner);
         match live.as_ref() {
-            Some(bar) => bar.println(line),
+            // The screen belongs to the panel while it is up, so a diagnostic
+            // written straight to it would tear a hole in the frame. It goes
+            // to the panel's own log instead.
+            Some(sink) => {
+                let _ = sink.send(line);
+            }
             None => eprintln!("{line}"),
         }
         Ok(())
@@ -114,6 +123,15 @@ impl Step {
             Self::Doing(_) => SPINNER[frame % SPINNER.len()],
             Self::Done(_) => "✓",
             Self::Failed(_) => "✗",
+        }
+    }
+
+    fn style(&self) -> Style {
+        match self {
+            Self::Ahead => Style::new().fg(Color::DarkGray),
+            Self::Doing(_) => Style::new().fg(Color::Yellow),
+            Self::Done(_) => Style::new().fg(Color::Green),
+            Self::Failed(_) => Style::new().fg(Color::Red),
         }
     }
 
@@ -181,6 +199,36 @@ impl Player {
     }
 }
 
+/// Watches for the key that stops the session.
+///
+/// Raw mode takes Ctrl-C away from the terminal, so the one thing everybody
+/// knows how to do would otherwise do nothing at all. Read on a thread of its
+/// own because the underlying call blocks, and a blocked reactor would stop
+/// the session it is meant to be watching over.
+fn watch_for_quit() -> tokio::sync::mpsc::Receiver<()> {
+    let (asked, quit) = tokio::sync::mpsc::channel(1);
+    std::thread::spawn(move || {
+        loop {
+            match event::read() {
+                Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => {
+                    let stop = matches!(key.code, KeyCode::Char('q') | KeyCode::Esc)
+                        || (key.modifiers.contains(KeyModifiers::CONTROL)
+                            && matches!(key.code, KeyCode::Char('c')));
+                    if stop {
+                        let _ = asked.blocking_send(());
+                        return;
+                    }
+                }
+                Ok(_) => {}
+                // The terminal went away, which the session will find out
+                // about in its own time.
+                Err(_) => return,
+            }
+        }
+    });
+    quit
+}
+
 /// The panel, or the transcript, depending on where the output goes.
 pub enum Output {
     Live(Box<Live>),
@@ -190,11 +238,15 @@ pub enum Output {
 impl Output {
     pub fn new(role: &'static str, name: String) -> Self {
         match std::io::stdout().is_terminal() {
-            true => {
-                let live = Live::new(role, name);
-                *LIVE.lock().unwrap_or_else(PoisonError::into_inner) = Some(live.bar.clone());
-                Self::Live(Box::new(live))
-            }
+            // A terminal that will not give up raw mode or the alternate
+            // screen is not one to fight; the transcript works everywhere.
+            true => match Live::new(role, name) {
+                Ok(live) => Self::Live(Box::new(live)),
+                Err(error) => {
+                    eprintln!("pearl: falling back to plain output: {error}");
+                    Self::Plain(Plain::default())
+                }
+            },
             false => Self::Plain(Plain::default()),
         }
     }
@@ -206,6 +258,17 @@ impl Output {
         }
     }
 
+    /// Resolves when somebody asks for the session to stop, and never for a
+    /// transcript, whose Ctrl-C still reaches the process the usual way.
+    pub async fn stopped(&mut self) {
+        match self {
+            Self::Live(live) => {
+                live.quit.recv().await;
+            }
+            Self::Plain(_) => std::future::pending().await,
+        }
+    }
+
     /// Redraws elapsed times and spinners. Nothing to do for a transcript.
     pub fn tick(&mut self) {
         if let Self::Live(live) = self {
@@ -213,11 +276,17 @@ impl Output {
         }
     }
 
-    /// Leaves the last state on screen rather than wiping it away.
+    /// Puts the terminal back the way it was, and leaves behind the summary
+    /// that the alternate screen is about to take with it.
     pub fn finish(self) {
         if let Self::Live(live) = self {
             *LIVE.lock().unwrap_or_else(PoisonError::into_inner) = None;
-            live.bar.finish();
+            let parting = live.parting_words();
+            drop(live);
+            ratatui::restore();
+            for line in parting {
+                println!("{line}");
+            }
         }
     }
 }
@@ -252,9 +321,16 @@ impl Plain {
     }
 }
 
+/// How many past events the panel keeps. The screen shows what fits; the rest
+/// is history nobody can scroll back to, so it is bounded rather than kept.
+const LOG_DEPTH: usize = 200;
+
 /// The panel.
 pub struct Live {
-    bar: ProgressBar,
+    terminal: DefaultTerminal,
+    quit: tokio::sync::mpsc::Receiver<()>,
+    diagnostics: std::sync::mpsc::Receiver<String>,
+    log: std::collections::VecDeque<String>,
     role: &'static str,
     name: String,
     frame: usize,
@@ -269,27 +345,22 @@ pub struct Live {
     names: HashMap<NodeId, String>,
     /// In arrival order, which is the order they are shown in.
     players: Vec<(NodeId, Player)>,
-    /// What is on screen. Redrawing is clear-the-rows-then-write-them, so
-    /// doing it when nothing changed is pure flicker — and at eight frames a
-    /// second, that is most of them.
-    painted: String,
 }
 
 impl Live {
-    fn new(role: &'static str, name: String) -> Self {
-        // Drawn to stdout, which is both where the rest of the output goes and
-        // what was tested for a terminal. The default here is stderr, and
-        // leaving it there put the panel in the same stream as the diagnostics:
-        // `2> log` swallowed the display and filled the log with cursor
-        // movements, which is the one thing this must not break.
-        let bar = ProgressBar::with_draw_target(None, ProgressDrawTarget::stdout());
-        // The message is the whole panel; indicatif is here for the redrawing,
-        // not for a bar.
-        bar.set_style(
-            ProgressStyle::with_template("{msg}").expect("a bare message template is valid"),
-        );
-        Self {
-            bar,
+    fn new(role: &'static str, name: String) -> io::Result<Self> {
+        // Raw mode, the alternate screen, and a panic hook that puts the
+        // terminal back before anything else runs — a panic that skipped that
+        // would leave the shell in raw mode with no echo, which is the one
+        // failure a person cannot recover from without knowing to type `reset`.
+        let terminal = ratatui::try_init()?;
+        let (sink, diagnostics) = std::sync::mpsc::channel();
+        *LIVE.lock().unwrap_or_else(PoisonError::into_inner) = Some(sink);
+        Ok(Self {
+            terminal,
+            quit: watch_for_quit(),
+            diagnostics,
+            log: std::collections::VecDeque::new(),
             role,
             name,
             frame: 0,
@@ -303,8 +374,7 @@ impl Live {
             signal: None,
             names: HashMap::new(),
             players: Vec::new(),
-            painted: String::new(),
-        }
+        })
     }
 
     fn player(&mut self, peer: NodeId) -> &mut Player {
@@ -476,48 +546,71 @@ impl Live {
         self.draw();
     }
 
-    /// Puts a line above the panel, where it stays.
-    fn note(&self, text: String) {
-        self.bar.println(format!("  {text}"));
-    }
-
-    fn wrap(&self, text: &str) {
-        let width = self.width().saturating_sub(LABEL + 2).max(24);
-        let mut line = String::new();
-        for word in text.split_whitespace() {
-            if !line.is_empty() && measure_text_width(&line) + 1 + word.len() > width {
-                self.bar.println(format!("{:LABEL$}{line}", ""));
-                line.clear();
-            }
-            if !line.is_empty() {
-                line.push(' ');
-            }
-            line.push_str(word);
-        }
-        if !line.is_empty() {
-            self.bar.println(format!("{:LABEL$}{line}", ""));
+    /// Records something worth keeping. The log pane wraps and scrolls it.
+    fn note(&mut self, text: String) {
+        self.log.push_back(text);
+        while self.log.len() > LOG_DEPTH {
+            self.log.pop_front();
         }
     }
 
-    fn width(&self) -> usize {
-        // Narrow terminals get a narrow panel; absurd ones do not get an
-        // absurd panel, because nothing here reads well at 300 columns.
-        usize::from(console::Term::stdout().size().1).clamp(48, 100)
+    fn wrap(&mut self, text: &str) {
+        self.note(text.to_owned());
     }
 
     fn draw(&mut self) {
-        // The spinner only turns while something is actually waiting. With
-        // nothing in flight the panel changes once a second, when an elapsed
-        // time ticks over, and the other seven frames are skipped entirely.
+        while let Ok(line) = self.diagnostics.try_recv() {
+            self.note(line);
+        }
         if self.spinning() {
             self.frame = self.frame.wrapping_add(1);
         }
-        let next = self.render();
-        if next == self.painted {
-            return;
-        }
-        self.painted = next.clone();
-        self.bar.set_message(next);
+
+        let header = self.header();
+        let players = self.player_rows();
+        let log: Vec<String> = self.log.iter().rev().take(64).rev().cloned().collect();
+        let title = match self.node_id {
+            Some(_) => format!(" Pearl · {} as {} ", self.role, self.name),
+            None => " Pearl · starting ".to_owned(),
+        };
+
+        // Whatever goes wrong drawing a frame, the session underneath it is
+        // still running and is the part that matters.
+        let _ = self.terminal.draw(|frame| {
+            let [top, middle, bottom] = Layout::vertical([
+                Constraint::Length(header.len() as u16 + 2),
+                Constraint::Min(4),
+                Constraint::Percentage(40),
+            ])
+            .areas(frame.area());
+
+            frame.render_widget(
+                Paragraph::new(header).block(Block::bordered().title(title.clone())),
+                top,
+            );
+            frame.render_widget(
+                List::new(players).block(Block::bordered().title(" players ")),
+                middle,
+            );
+            // Wrapped here rather than truncated, because the useful half of
+            // a diagnostic is usually the end of it. Only the width inside the
+            // border is known at this point, which is why it happens here.
+            let width = usize::from(bottom.width.saturating_sub(4)).max(20);
+            let wrapped: Vec<ListItem> = log
+                .iter()
+                .flat_map(|line| wrap_to(line, width))
+                .map(|line| ListItem::new(Line::raw(line)))
+                .collect();
+            // Scrolled to the end: what just happened is what somebody is
+            // looking for, and there is no scrolling back for the rest.
+            let shown = usize::from(bottom.height.saturating_sub(2));
+            let start = wrapped.len().saturating_sub(shown);
+            frame.render_widget(
+                List::new(wrapped[start..].to_vec())
+                    .block(Block::bordered().title(" what happened · q to stop ")),
+                bottom,
+            );
+        });
     }
 
     fn spinning(&self) -> bool {
@@ -526,48 +619,42 @@ impl Live {
             .any(|(_, player)| player.phase == Phase::Connecting)
     }
 
-    fn render(&self) -> String {
-        let width = self.width();
-        let mut out = String::new();
-        let title = match self.node_id {
-            Some(_) => format!("Pearl · {} as {}", self.role, self.name),
-            None => "Pearl · starting".to_owned(),
-        };
-        let _ = writeln!(out, "\n{title}\n");
-
+    fn header(&self) -> Vec<Line<'static>> {
+        let mut rows = Vec::new();
         if let Some((spoken, link)) = &self.invite {
-            row(&mut out, width, "Invite", spoken);
-            row(&mut out, width, "Link", link);
+            rows.push(field("Invite", spoken, Style::new().fg(Color::Cyan)));
+            rows.push(field("Link", link, Style::new()));
         } else if let Some(room) = &self.room {
-            row(&mut out, width, "Room", room);
+            rows.push(field("Room", room, Style::new().fg(Color::Cyan)));
         }
-        if let Some(network) = &self.network {
-            row(&mut out, width, "Network", network);
-        }
-        if let Some(forwarded) = &self.forwarded {
-            row(&mut out, width, "Forwarded", forwarded);
-        }
-        if let Some(minecraft) = &self.minecraft {
-            row(&mut out, width, "Minecraft", minecraft);
+        for (label, value) in [
+            ("Network", self.network.as_ref()),
+            ("Forwarded", self.forwarded.as_ref()),
+            ("Minecraft", self.minecraft.as_ref()),
+            ("Signaling", self.signal.as_ref()),
+        ] {
+            if let Some(value) = value {
+                rows.push(field(label, value, Style::new()));
+            }
         }
         if let Some(lan) = &self.lan_name {
-            row(
-                &mut out,
-                width,
+            rows.push(field(
                 "",
                 &format!("or pick \"{lan}\" in the game"),
-            );
+                Style::new(),
+            ));
         }
-        if let Some(signal) = &self.signal {
-            row(&mut out, width, "Signaling", signal);
+        if rows.is_empty() {
+            rows.push(Line::raw("  looking at this network"));
         }
+        rows
+    }
 
+    fn player_rows(&self) -> Vec<ListItem<'static>> {
         if self.players.is_empty() {
-            let _ = writeln!(out, "\n  waiting for someone to join");
-            return out;
+            return vec![ListItem::new(Line::raw("  waiting for someone to join"))];
         }
-
-        let _ = writeln!(out, "\n  {:─<1$}", "── players ", width.saturating_sub(4));
+        let mut rows = Vec::new();
         for (peer, player) in &self.players {
             let name = player.name.clone().unwrap_or_else(|| {
                 self.names
@@ -576,34 +663,95 @@ impl Live {
                     .unwrap_or_else(|| short(*peer))
             });
             let (state, detail) = summary(player);
-            let elapsed = elapsed(player.since);
             let spin = match player.phase {
-                Phase::Connecting => format!(" {}", SPINNER[self.frame % SPINNER.len()]),
-                _ => String::new(),
+                Phase::Connecting => SPINNER[self.frame % SPINNER.len()],
+                _ => " ",
             };
-            let line = format!(
-                "  {:NAME_WIDTH$}{state:<13}{:<24}{elapsed}{spin}",
-                truncate_str(&name, NAME_WIDTH - 1, "…"),
-                truncate_str(&detail, 23, "…"),
-            );
-            let _ = writeln!(out, "{}", truncate_str(line.trim_end(), width, "…"));
-
+            rows.push(ListItem::new(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(
+                    format!("{name:<NAME_WIDTH$}"),
+                    Style::new().add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("{state:<12}"), state_style(player.phase)),
+                Span::raw(format!("{detail:<24}")),
+                Span::styled(
+                    format!("{:<8}", elapsed(player.since)),
+                    Style::new().fg(Color::DarkGray),
+                ),
+                Span::raw(spin),
+            ])));
             if player.show_steps() {
                 for step in &player.steps {
                     if matches!(step, Step::Ahead) {
                         continue;
                     }
-                    let _ = writeln!(
-                        out,
-                        "  {:NAME_WIDTH$}{} {}",
-                        "",
-                        step.mark(self.frame),
-                        step.text(),
-                    );
+                    rows.push(ListItem::new(Line::from(vec![
+                        Span::raw(format!("{:NAME_WIDTH$}    ", "")),
+                        Span::styled(step.mark(self.frame).to_owned(), step.style()),
+                        Span::raw(format!(" {}", step.text())),
+                    ])));
                 }
             }
         }
-        out
+        rows
+    }
+
+    /// What is worth printing on the real screen once the panel is gone.
+    fn parting_words(&self) -> Vec<String> {
+        let mut lines = vec![String::new()];
+        for (peer, player) in &self.players {
+            let name = player.name.clone().unwrap_or_else(|| short(*peer));
+            let (state, detail) = summary(player);
+            lines.push(format!("  {name:<NAME_WIDTH$}{state:<12}{detail}"));
+        }
+        for line in self.log.iter().rev().take(8).rev() {
+            lines.push(format!("  {line}"));
+        }
+        lines
+    }
+}
+
+/// Breaks a line to `width`, indenting what carries over so a wrapped
+/// diagnostic still reads as one entry rather than several.
+fn wrap_to(text: &str, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut current = String::from("  ");
+    for word in text.split_whitespace() {
+        if current.trim().is_empty() {
+            current.push_str(word);
+            continue;
+        }
+        if current.chars().count() + 1 + word.chars().count() > width {
+            lines.push(std::mem::replace(&mut current, format!("{:6}", "")));
+        }
+        if !current.trim().is_empty() {
+            current.push(' ');
+        }
+        current.push_str(word);
+    }
+    if !current.trim().is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+fn field(label: &str, value: &str, style: Style) -> Line<'static> {
+    Line::from(vec![
+        Span::raw("  "),
+        Span::styled(format!("{label:<LABEL$}"), Style::new().fg(Color::DarkGray)),
+        Span::styled(value.to_owned(), style),
+    ])
+}
+
+fn state_style(phase: Phase) -> Style {
+    match phase {
+        Phase::Connected => Style::new().fg(Color::Green),
+        Phase::Reachable => Style::new().fg(Color::Cyan),
+        Phase::Connecting => Style::new().fg(Color::Yellow),
+        Phase::Interrupted => Style::new().fg(Color::Yellow),
+        Phase::NoRoute => Style::new().fg(Color::Red),
+        Phase::Gone => Style::new().fg(Color::DarkGray),
     }
 }
 
@@ -645,11 +793,6 @@ fn done_of(step: &Step, fallback: &str) -> Step {
         Step::Failed(text) => Step::Failed(text.clone()),
         Step::Ahead => Step::Done(fallback.to_owned()),
     }
-}
-
-fn row(out: &mut String, width: usize, label: &str, value: &str) {
-    let line = format!("  {label:<LABEL$}{value}");
-    let _ = writeln!(out, "{}", truncate_str(&line, width, "…"));
 }
 
 fn rtt(value: Duration) -> String {

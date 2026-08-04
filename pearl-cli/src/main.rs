@@ -230,8 +230,12 @@ fn init_logging(log_file: Option<&std::path::Path>) -> Result<()> {
                 .init();
         }
         // Through the status display where there is one, so a log line and a
-        // redraw do not land on the same row of the same screen.
-        None => builder.with_writer(status::Diagnostics).init(),
+        // redraw do not land on the same row of the same screen. No colour:
+        // the panel draws text into cells and would print the escape codes.
+        None => builder
+            .with_ansi(false)
+            .with_writer(status::Diagnostics)
+            .init(),
     }
     Ok(())
 }
@@ -356,6 +360,7 @@ where
             outcome = &mut session => break outcome,
             Some(event) = inbox.recv() => output.handle(event),
             _ = ticker.tick() => output.tick(),
+            () = output.stopped() => break Ok(()),
         }
     };
     // Whatever the session said on its way out, including why it stopped.
