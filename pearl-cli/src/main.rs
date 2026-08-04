@@ -332,12 +332,19 @@ fn print_session_event(event: SessionEvent) {
         }
         SessionEvent::PathSwitchCost {
             peer,
+            from,
+            to,
             lost_packets,
             congestion_events,
             rtt_before,
             rtt_after,
         } => println!(
-            "Switch cost      {peer} · {lost_packets} lost · {congestion_events} congestion events · {:.1} → {:.1} ms",
+            "Switch cost      {peer} · {} · {lost_packets} lost · {congestion_events} congestion events · {:.1} → {:.1} ms",
+            if from.crosses_classes(to) {
+                format!("{} → {} (across classes)", path_name(from), path_name(to))
+            } else {
+                format!("{} (same class)", path_name(to))
+            },
             rtt_before.as_secs_f64() * 1_000.0,
             rtt_after.as_secs_f64() * 1_000.0,
         ),

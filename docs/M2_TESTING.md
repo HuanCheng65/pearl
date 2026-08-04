@@ -75,7 +75,9 @@ Join `127.0.0.1:25566` from Minecraft Direct Connection and play for at least te
 - Interrupting the network between the host and the signaling service leaves connected guests playing, and the host prints `Signaling connected` once it is back. A guest that joins afterwards still connects, which is what proves the host re-published its candidates.
 - Stopping the Minecraft server while the tunnel is up produces a `tunnel stream failed` warning naming the unreachable port rather than silence.
 - With the guest on Wi-Fi and a wired route to the host also available, unplugging or disabling one of them prints `Path switched` and **the player stays in the world** — no kick, no rejoin, no chat disconnect message. This is the point of the whole path layer; a player being thrown out is a failure even if it reconnects.
-- After that switch, the guest prints a `Switch cost` line. Record the numbers: they are the measurement that decides whether carrying congestion state across a switch is acceptable or whether the connection has to be rebuilt instead. Single-digit lost packets is fine; tens or hundreds is not.
+- After that switch, the guest prints a `Switch cost` line. Record the numbers **separately for `(same class)` and `(across classes)` switches** — the line says which it was. They decide opposite things, so averaging them together answers neither question:
+  - *Same class* (one local address to another, one punched mapping to another): the old estimates still describe a similar link. Loss here means the carried state hurts even between alike paths, which would be surprising.
+  - *Across classes* (local ↔ punched ↔ relayed): the only case where discarding the estimates could be worth it. Single-digit lost packets means leave it alone; tens or hundreds is the evidence for resetting the congestion state on this kind of switch and not the other.
 - Killing the active path outright (blocking the peer's address at the firewall) prints `Path lost` and then either a `Path switched` to something else or, after ten seconds, a clean failure — not a hang.
 - With three players where two cannot reach each other, the third carries: the stuck player prints `Relayed path`, the carrying player logs `carrying packets between two peers`, and the game works. Force this with `--relay-only` on the stuck player when the networks are too cooperative to reproduce it naturally.
 - The carrying player's own game is unaffected while forwarding, and closing the carried player's session leaves the carrier playing.
@@ -93,7 +95,8 @@ Selected path:
 RTT:
 Time to connect:
 Session duration:
-Path switches observed / switch cost:
+Path switches, same class (lost / congestion events / RTT before → after):
+Path switches, across classes (lost / congestion events / RTT before → after):
 Carried by another player:
 Result:
 Error and diagnostics:

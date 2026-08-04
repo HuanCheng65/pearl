@@ -144,8 +144,18 @@ pub enum SessionEvent {
     /// These are the deltas over the seconds that follow. Small numbers mean
     /// the carried state was harmless, which is the answer this measurement
     /// exists to establish rather than assume.
+    ///
+    /// The two classes are reported because they would need opposite
+    /// treatments. Between paths of the *same* class — one local address to
+    /// another, one punched mapping to another — the old estimates still
+    /// describe a similar link, and throwing them away would restart from an
+    /// initial window for nothing. Only a switch that crosses classes could
+    /// ever justify a reset. Averaging the two together would hide whichever
+    /// effect is real, so they are kept apart from the start.
     PathSwitchCost {
         peer: NodeId,
+        from: PathKind,
+        to: PathKind,
         lost_packets: u64,
         congestion_events: u64,
         rtt_before: Duration,
@@ -706,7 +716,7 @@ fn apply_path_update<F>(
                 rtt,
             });
             if let Some(connection) = connections.get(&peer) {
-                costs.spawn(measure_switch(peer, connection.clone()));
+                costs.spawn(measure_switch(peer, previous, kind, connection.clone()));
             }
         }
         // The first path of a session is already reported as `PathReady`.
@@ -726,12 +736,19 @@ fn apply_path_update<F>(
 
 /// Reads the connection's loss accounting across a switch and reports the
 /// difference.
-async fn measure_switch(peer: NodeId, connection: quinn::Connection) -> SessionEvent {
+async fn measure_switch(
+    peer: NodeId,
+    from: PathKind,
+    to: PathKind,
+    connection: quinn::Connection,
+) -> SessionEvent {
     let before = connection.stats().path;
     tokio::time::sleep(SWITCH_MEASUREMENT).await;
     let after = connection.stats().path;
     SessionEvent::PathSwitchCost {
         peer,
+        from,
+        to,
         lost_packets: after.lost_packets.saturating_sub(before.lost_packets),
         congestion_events: after
             .congestion_events

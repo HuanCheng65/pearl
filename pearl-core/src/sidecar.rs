@@ -512,6 +512,8 @@ fn session_event_json(event: &SessionEvent) -> Value {
         SessionEvent::RelayedPath { peer } => peer_state(peer, "via", json!({})),
         SessionEvent::PathSwitchCost {
             peer,
+            from,
+            to,
             lost_packets,
             congestion_events,
             rtt_before,
@@ -519,6 +521,11 @@ fn session_event_json(event: &SessionEvent) -> Value {
         } => json!({
             "event": "path_switch_cost",
             "node_id": peer.to_string(),
+            "from": path_state(*from),
+            "to": path_state(*to),
+            // The two kinds of switch would need opposite treatments, so they
+            // are never to be averaged together.
+            "across_classes": from.crosses_classes(*to),
             "lost_packets": lost_packets,
             "congestion_events": congestion_events,
             "rtt_before_ms": rtt_before.as_millis().min(u128::from(u64::MAX)) as u64,

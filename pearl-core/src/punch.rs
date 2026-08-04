@@ -87,6 +87,18 @@ impl PathKind {
         }
     }
 
+    /// Whether moving between these two is a change of *kind* of path rather
+    /// than a change of address.
+    ///
+    /// The distinction is the one that would decide whether a switch should
+    /// reset the sender's congestion state. Two local addresses behave alike,
+    /// so the old estimates are still roughly right and discarding them would
+    /// restart from an initial window for nothing. A local address and a
+    /// relayed one have nothing in common.
+    pub fn crosses_classes(self, other: Self) -> bool {
+        self != other
+    }
+
     pub fn report_name(self) -> &'static str {
         match self {
             Self::Lan => "ip4",
@@ -1076,6 +1088,18 @@ mod tests {
         assert_eq!(selection.ceiling, PathKind::Punched.priority());
         selection.note_candidate(&candidate(CandidateKind::Lan, 2));
         assert_eq!(selection.ceiling, PathKind::Lan.priority());
+    }
+
+    /// The two kinds of switch would be treated oppositely, so a switch
+    /// between two addresses of the same class must never be mistaken for one
+    /// that changes what kind of link is underneath.
+    #[test]
+    fn moving_between_addresses_of_one_class_is_not_a_class_change() {
+        assert!(!PathKind::Lan.crosses_classes(PathKind::Lan));
+        assert!(!PathKind::Punched.crosses_classes(PathKind::Punched));
+        assert!(PathKind::Lan.crosses_classes(PathKind::Punched));
+        assert!(PathKind::Punched.crosses_classes(PathKind::Via));
+        assert!(PathKind::DirectIpv6.crosses_classes(PathKind::Lan));
     }
 
     #[test]
