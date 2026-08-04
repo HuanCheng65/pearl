@@ -1816,6 +1816,10 @@ where
     let mut paths = JoinSet::new();
     let mut carried_traffic = ForwardingReport::default();
     let mut carried_tick = Instant::now() + FORWARDING_REPORT_INTERVAL;
+    // Signalling maintenance runs in its own future and cannot hold the same
+    // `emit` this loop does, so what it learns about the room comes back here.
+    let (room_events, mut from_room) =
+        tokio::sync::mpsc::channel::<SessionEvent>(PATH_UPDATE_QUEUE);
     // Signaling maintenance runs forever; parking it afterwards keeps `select!`
     // from polling a future that has already finished.
     let maintenance = async {
@@ -1827,6 +1831,7 @@ where
                 established.local,
                 established.nat,
                 established.path_updates.clone(),
+                room_events,
             )
             .await;
         }
@@ -1837,6 +1842,7 @@ where
 
     loop {
         tokio::select! {
+            Some(event) = from_room.recv() => emit(event),
             result = &mut tunnel => return result,
             _ = &mut maintenance => {}
             Some((peer, update)) = established.paths.recv() => {
@@ -1894,6 +1900,7 @@ async fn maintain_signal(
     local: NodeId,
     nat: NatProfile,
     updates: tokio::sync::mpsc::Sender<(NodeId, PathUpdate)>,
+    events: tokio::sync::mpsc::Sender<SessionEvent>,
 ) {
     let mut signal = Some(signal);
     let mut addresses = AddressWatch::new(socket.clone(), probe_options).await;
@@ -1905,6 +1912,26 @@ async fn maintain_signal(
             message = next_signal_message(&mut signal) => {
                 heartbeat = Instant::now() + SIGNAL_IDLE_HEARTBEAT;
                 match message {
+                    Ok(ServerMessage::Welcome { peers, .. }) => {
+                        for peer in peers {
+                            let _ = events
+                                .send(SessionEvent::PeerNamed {
+                                    peer: peer.node_id,
+                                    name: peer.display_name,
+                                })
+                                .await;
+                        }
+                    }
+                    // Somebody who arrived after this session did. Without
+                    // this they stay a node ID on every display in the room.
+                    Ok(ServerMessage::PeerJoined { peer }) => {
+                        let _ = events
+                            .send(SessionEvent::PeerNamed {
+                                peer: peer.node_id,
+                                name: peer.display_name,
+                            })
+                            .await;
+                    }
                     Ok(ServerMessage::PunchGo { session, peer, peer_endpoint, start_at }) => {
                         tracing::info!(%peer, "another player wants to be carried; punching back");
                         socket.attach_peer(peer);

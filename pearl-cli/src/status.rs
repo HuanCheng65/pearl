@@ -128,6 +128,10 @@ impl Step {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Connecting,
+    /// A path is up. Whether a game tunnel runs over it is a separate
+    /// question: a player who is only carrying somebody else's packets never
+    /// opens one, and used to sit on "connecting" for the whole session.
+    Reachable,
     Connected,
     Interrupted,
     NoRoute,
@@ -142,6 +146,8 @@ struct Player {
     path: Option<PathKind>,
     rtt: Duration,
     carrier: Option<NodeId>,
+    /// Whether this player is carrying somebody else's packets for us.
+    carrying: bool,
     /// Introduced, direct addresses, guessing or holding mappings, a carrier.
     steps: [Step; 4],
 }
@@ -155,6 +161,7 @@ impl Player {
             path: None,
             rtt: Duration::ZERO,
             carrier: None,
+            carrying: false,
             steps: [
                 Step::Done("found each other".to_owned()),
                 Step::Ahead,
@@ -387,6 +394,9 @@ impl Live {
                 let player = self.player(peer);
                 player.path = Some(path);
                 player.rtt = rtt;
+                if player.phase == Phase::Connecting {
+                    player.phase = Phase::Reachable;
+                }
                 for step in &mut player.steps[1..] {
                     if let Step::Doing(text) = step {
                         *step = Step::Done(std::mem::take(text));
@@ -425,6 +435,7 @@ impl Live {
                 let player = self.player(peer);
                 player.carrier = Some(carrier);
                 player.steps[3] = Step::Done(format!("carried by {name}"));
+                self.player(carrier).carrying = true;
             }
             SessionEvent::Connected { peer } => {
                 let player = self.player(peer);
@@ -605,6 +616,16 @@ fn summary(player: &Player) -> (String, String) {
                 (Some(PathKind::Via), _) | (_, true) => format!("relayed · {}", rtt(player.rtt)),
                 (Some(path), _) => format!("{} · {}", path_name(path), rtt(player.rtt)),
                 (None, _) => String::new(),
+            },
+        ),
+        Phase::Reachable => (
+            match player.carrying {
+                true => "carrying".to_owned(),
+                false => "reachable".to_owned(),
+            },
+            match player.path {
+                Some(path) => format!("{} · {}", path_name(path), rtt(player.rtt)),
+                None => String::new(),
             },
         ),
         Phase::Connecting => ("connecting".to_owned(), String::new()),
