@@ -49,7 +49,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, Runtime, TokioRuntime, UdpPoller};
@@ -250,6 +250,16 @@ pub struct MagicSocket {
     next_subscription: AtomicU64,
     next_relay: AtomicU32,
     driven: AtomicBool,
+    /// Where the QUIC driver is parked, so a socket adopted later can wake it.
+    ///
+    /// A poll registers readiness with the sockets that exist at that moment
+    /// and nothing else. Adopting one afterwards therefore leaves the driver
+    /// asleep on a set that does not include it, and on a path that has just
+    /// been punched there is nothing else to wake it — the peer is waiting for
+    /// us to answer, which is the very thing we cannot hear it ask for. Sends
+    /// work, so the path looks alive from here while going one way only: both
+    /// ends agree on a path, then the handshake times out.
+    recv_waker: Mutex<Option<Waker>>,
     /// Carried over from the bind so a later re-probe still reports it.
     port_taken: Option<u16>,
 }
@@ -306,6 +316,7 @@ impl MagicSocket {
             ipv6_view: local_addr.is_ipv6(),
             local_addr,
             next_receive: AtomicUsize::new(0),
+            recv_waker: Mutex::new(None),
             next_subscription: AtomicU64::new(0),
             next_relay: AtomicU32::new(0),
             driven: AtomicBool::new(false),
@@ -549,7 +560,36 @@ impl MagicSocket {
         let index = table.sockets.len() - 1;
         table.routes.insert(to_native(peer_addr), index);
         tracing::debug!(%peer_addr, index, "adopted a punched socket");
+        drop(table);
+        // The driver is asleep on the sockets it last saw, which do not
+        // include this one. Nothing else is going to arrive to wake it: the
+        // peer is waiting for an answer to a packet only this socket can hear.
+        self.wake_receiver();
         Ok(())
+    }
+
+    /// Remembers where the QUIC driver is parked.
+    fn park(&self, cx: &Context<'_>) {
+        let mut parked = self
+            .recv_waker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match parked.as_ref() {
+            Some(waker) if waker.will_wake(cx.waker()) => {}
+            _ => *parked = Some(cx.waker().clone()),
+        }
+    }
+
+    /// Puts the QUIC driver back to work, so it polls the sockets afresh.
+    fn wake_receiver(&self) {
+        let waker = self
+            .recv_waker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
     }
 
     /// Records that a QUIC endpoint now drives this socket's receive path.
@@ -896,6 +936,11 @@ impl AsyncUdpSocket for MagicSocket {
         if let Poll::Ready(received) = self.poll_injected(cx, bufs, meta) {
             return Poll::Ready(Ok(received));
         }
+        // Parked before the sockets are read, never after. A socket adopted
+        // between the read and the park would otherwise wake a waker that is
+        // not there yet, and this poll would sleep through the arrival that
+        // adopting it was for.
+        self.park(cx);
         let table = self.table.read().unwrap_or_else(PoisonError::into_inner);
         let count = table.sockets.len();
         // Rotate which socket gets the first look so a busy path cannot starve
@@ -1042,6 +1087,43 @@ mod tests {
             assert_eq!(meta.addr, virtual_addr, "{real} should look like the peer");
             assert_eq!(socket.resolve(to_native(virtual_addr)), Some(real));
         }
+    }
+
+    /// The birthday side of a punch wins on one of its scratch sockets and
+    /// hands that socket over, because it is the only one carrying a mapping
+    /// the peer can reach. Everything arriving on it afterwards is the peer
+    /// answering — including the QUIC handshake. A field run had both ends
+    /// agree on a path and then time out waiting for each other, because the
+    /// driver was still asleep on the sockets it had before.
+    #[tokio::test]
+    async fn a_socket_adopted_after_the_driver_parked_still_receives() {
+        let local = Identity::generate().unwrap();
+        let peer = Identity::generate().unwrap();
+        let socket = MagicSocket::new(SocketSet::bind(0).await.unwrap()).unwrap();
+        let _endpoint = crate::transport::host_endpoint(socket.clone(), &local).unwrap();
+        let mut probes = socket.subscribe(peer.node_id());
+
+        // The peer, and the socket that will be handed over to reach it.
+        let far = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let far_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, far.local_addr().unwrap().port()));
+        let adopted = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let adopted_addr =
+            SocketAddr::from((Ipv4Addr::LOCALHOST, adopted.local_addr().unwrap().port()));
+
+        // Let the driver settle on the sockets it already has. Without that
+        // there is nothing parked and nothing to miss.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        socket.adopt(adopted, far_addr).unwrap();
+
+        let frame = ProbeFrame::ping(peer.node_id(), local.node_id(), 7);
+        far.send_to(&frame.encode(), adopted_addr).await.unwrap();
+
+        let inbound = tokio::time::timeout(Duration::from_secs(5), probes.recv())
+            .await
+            .expect("the adopted socket has to be polled without another packet to prompt it")
+            .expect("the probe stream stayed open");
+        assert_eq!(inbound.source, far_addr);
+        assert_eq!(inbound.frame.transaction_id, 7);
     }
 
     /// A peer with no usable path must not stall the endpoint driver: quinn
