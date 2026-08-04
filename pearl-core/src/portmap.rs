@@ -29,11 +29,13 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::NonZeroU16;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use crab_nat::{
     GatewayAddress, InternetProtocol, PortMapping, PortMappingOptions, PortMappingType,
 };
+use tokio::sync::{Mutex, watch};
 
 /// How long to wait for the whole attempt, across every protocol tried.
 ///
@@ -56,13 +58,23 @@ const BUDGET: Duration = Duration::from_millis(1_000);
 const GATEWAY_RETRIES: usize = 2;
 const GATEWAY_FIRST_TIMEOUT: Duration = Duration::from_millis(200);
 
-/// What to ask the gateway for. Routers clamp this down as they see fit.
-///
-/// Long enough that a session never renews in practice, which keeps this to
-/// one exchange at startup. A mapping that expires mid-session costs nothing
-/// anyway: established connections keep their own NAT state alive with
-/// traffic, and only a peer arriving later would miss the candidate.
+/// What to ask the gateway for. Routers clamp this down as they see fit, often
+/// hard: an hour is common and two minutes is not unheard of, so what is asked
+/// for says nothing about what has to be renewed.
 const LIFETIME: Duration = Duration::from_secs(7_200);
+
+/// The longest a mapping goes unchecked, whatever lease the gateway granted.
+///
+/// Renewing at half the lease is what the RFCs suggest and leaves room for a
+/// retry, but on a long lease that alone would leave a rebooted router
+/// undetected for half an hour. A gateway that restarts loses every mapping it
+/// held while reporting nothing, and the room would go on advertising an
+/// address that stopped working — the one failure mode where a peer waits out
+/// a full probe timeout for an address that was fine when it was published.
+const RENEW_CEILING: Duration = Duration::from_secs(600);
+
+/// Never renew faster than this, however short a lease a gateway hands back.
+const RENEW_FLOOR: Duration = Duration::from_secs(15);
 
 /// Which protocol produced a mapping. Recorded so a field test can tell what
 /// a given network actually supports.
@@ -103,19 +115,137 @@ pub struct Grant {
     pub protocol: Protocol,
 }
 
-/// Asks the gateway to forward `local_port`.
+/// The mapping this process holds, and a way to hear when it changes.
 ///
-/// Returns `None` whenever no gateway answers, which is the ordinary case on
-/// a network with no port mapping protocol enabled. Nothing here is an error
+/// One per process rather than one per probe: a mapping is a thing held on a
+/// gateway, not a measurement to be repeated. Asking twice would leave the
+/// first one to lapse on its own while a second lease ran beside it.
+static HELD: LazyLock<Mutex<Option<Held>>> = LazyLock::new(|| Mutex::new(None));
+
+struct Held {
+    port: u16,
+    grants: watch::Sender<Option<Grant>>,
+}
+
+/// Asks the gateway to forward `local_port` and keeps the mapping alive.
+///
+/// The first call talks to the gateway and leaves a task renewing whatever it
+/// got; later calls for the same port return what that task currently holds,
+/// without touching the network.
+///
+/// Returns `None` whenever no gateway answers, which is the ordinary case on a
+/// network with no port mapping protocol enabled. Nothing here is an error
 /// worth failing a session over.
 pub async fn request(local_port: u16) -> Option<Grant> {
     let port = NonZeroU16::new(local_port)?;
-    match tokio::time::timeout(BUDGET, attempt(port)).await {
+    let mut held = HELD.lock().await;
+    if let Some(existing) = held.as_ref()
+        && existing.port == local_port
+    {
+        return *existing.grants.borrow();
+    }
+
+    let grant = match tokio::time::timeout(BUDGET, attempt(port)).await {
         Ok(grant) => grant,
         Err(_) => {
             tracing::debug!("no gateway answered a port mapping request in time");
             None
         }
+    };
+    let (grants, _) = watch::channel(grant);
+    if grant.is_some() {
+        tokio::spawn(renew_forever(port, grants.clone()));
+    }
+    *held = Some(Held {
+        port: local_port,
+        grants,
+    });
+    grant
+}
+
+/// Hears about a mapping that changed or went away.
+///
+/// A new external port has to reach the room: peers were told the old one, and
+/// nothing else in the session would notice.
+pub async fn subscribe() -> watch::Receiver<Option<Grant>> {
+    let held = HELD.lock().await;
+    match held.as_ref() {
+        Some(existing) => existing.grants.subscribe(),
+        // Nothing has asked for a mapping yet. A receiver on a channel with no
+        // sender never fires, which is the right behaviour for a caller
+        // watching a mapping that does not exist.
+        None => watch::channel(None).1,
+    }
+}
+
+/// Holds the mapping open for as long as the process wants it.
+///
+/// Two things end a mapping early and neither announces itself. A lease runs
+/// out — routers routinely clamp two hours down to one, and some to minutes —
+/// and a gateway restarts, losing every mapping it held. Both leave the room
+/// advertising an address that has stopped working, which is worse than never
+/// having had one: a peer spends a full probe timeout on it before falling
+/// back to anything else.
+async fn renew_forever(port: NonZeroU16, grants: watch::Sender<Option<Grant>>) {
+    let mut mapping: Option<PortMapping> = None;
+
+    loop {
+        let remaining = mapping.as_ref().map(|held| {
+            held.expiration()
+                .saturating_duration_since(std::time::Instant::now())
+        });
+        tokio::time::sleep(renew_delay(remaining)).await;
+        if grants.is_closed() {
+            return;
+        }
+
+        let epoch_before = mapping.as_ref().map(PortMapping::gateway_epoch);
+        let kept = match mapping.as_mut() {
+            Some(held) => held.renew().await.is_ok(),
+            None => false,
+        };
+        if !kept {
+            // Either nothing renewable was held, or the gateway refused.
+            // Asking again covers both, and covers a gateway that quietly
+            // forgot the mapping without ever saying so.
+            mapping = gateway_protocols(port).await;
+        }
+
+        let grant = match mapping.as_ref() {
+            Some(held) => {
+                if epoch_before.is_some_and(|before| held.gateway_epoch() < before) {
+                    // RFC 6886 §3.6: an epoch that went backwards means the
+                    // gateway restarted and took every mapping with it. The
+                    // renewal above already replaced ours; saying so is what
+                    // explains an address that changed under a live room.
+                    tracing::info!("the gateway restarted, so the port mapping was made again");
+                }
+                Some(grant_of(held))
+            }
+            // No PCP or NAT-PMP. The mapping in hand may have come from UPnP,
+            // which has no renewal here, so ask for the whole thing again.
+            None => tokio::time::timeout(BUDGET, attempt(port))
+                .await
+                .ok()
+                .flatten(),
+        };
+
+        grants.send_if_modified(|current| {
+            let changed =
+                current.map(|held| held.external_port) != grant.map(|held| held.external_port);
+            if changed {
+                match grant {
+                    Some(grant) => tracing::info!(
+                        protocol = %grant.protocol,
+                        port = grant.external_port,
+                        "the forwarded port changed",
+                    ),
+                    None => tracing::info!("the gateway stopped forwarding a port"),
+                }
+            }
+            *current = grant;
+            changed
+        });
     }
 }
 
@@ -128,9 +258,10 @@ async fn attempt(port: NonZeroU16) -> Option<Grant> {
 
     // PCP and NAT-PMP win ties. Where a router speaks both, they cost one UDP
     // exchange against UPnP's discovery, description fetch and SOAP call, and
-    // the lease they hand back is the one the router itself prefers to renew.
-    if let Some(grant) = gateway {
-        return Some(grant);
+    // they report a lease and an epoch, which is what makes a mapping keepable
+    // rather than merely obtained.
+    if let Some(mapping) = gateway {
+        return Some(grant_of(&mapping));
     }
     match upnp {
         Ok((external_port, reported)) => Some(Grant {
@@ -147,7 +278,10 @@ async fn attempt(port: NonZeroU16) -> Option<Grant> {
 
 /// PCP and NAT-PMP share a request and differ only in the reply, so one
 /// exchange against the default gateway tries both.
-async fn gateway_protocols(port: NonZeroU16) -> Option<Grant> {
+///
+/// Hands back the mapping rather than just its address: it carries the lease
+/// and the gateway's epoch, which is what the keeper needs to hold it open.
+async fn gateway_protocols(port: NonZeroU16) -> Option<PortMapping> {
     let (gateway, local) = gateway_and_local_address()?;
     match PortMapping::new(
         gateway,
@@ -166,21 +300,37 @@ async fn gateway_protocols(port: NonZeroU16) -> Option<Grant> {
     )
     .await
     {
-        Ok(mapping) => {
-            let (protocol, reported) = match mapping.mapping_type() {
-                PortMappingType::Pcp { external_ip, .. } => (Protocol::Pcp, Some(external_ip)),
-                PortMappingType::NatPmp => (Protocol::NatPmp, None),
-            };
-            Some(Grant {
-                external_port: mapping.external_port().get(),
-                reported,
-                protocol,
-            })
-        }
+        Ok(mapping) => Some(mapping),
         Err(error) => {
             tracing::debug!(%error, "no PCP or NAT-PMP mapping");
             None
         }
+    }
+}
+
+/// How long to leave a mapping alone before renewing it.
+///
+/// Half the lease is what the RFCs suggest and leaves room for a retry before
+/// it lapses. The ceiling is not about the lease at all — it bounds how long a
+/// restarted gateway can go unnoticed. The floor keeps a gateway that hands
+/// back a very short lease from turning this into a busy loop.
+fn renew_delay(remaining: Option<Duration>) -> Duration {
+    match remaining {
+        Some(remaining) => (remaining / 2).clamp(RENEW_FLOOR, RENEW_CEILING),
+        // Nothing renewable is held, so there is no lease to pace against.
+        None => RENEW_CEILING,
+    }
+}
+
+fn grant_of(mapping: &PortMapping) -> Grant {
+    let (protocol, reported) = match mapping.mapping_type() {
+        PortMappingType::Pcp { external_ip, .. } => (Protocol::Pcp, Some(external_ip)),
+        PortMappingType::NatPmp => (Protocol::NatPmp, None),
+    };
+    Grant {
+        external_port: mapping.external_port().get(),
+        reported,
+        protocol,
     }
 }
 
@@ -307,6 +457,39 @@ mod tests {
         let mapped = accept(grant(None, Protocol::NatPmp), Some(PUBLIC))
             .expect("a mapping with nothing to contradict it");
         assert_eq!(mapped.external, SocketAddr::from((PUBLIC, 41_000)));
+    }
+
+    #[test]
+    fn a_lease_is_renewed_at_half_of_it_and_checked_regardless() {
+        // A short lease is paced against itself, leaving as long again to
+        // notice a refusal and try before it lapses.
+        assert_eq!(
+            renew_delay(Some(Duration::from_secs(600))),
+            Duration::from_secs(300)
+        );
+
+        // Anything longer is paced against the ceiling instead. Half of the
+        // hour a router typically grants would leave a restarted gateway
+        // undetected for thirty minutes, and a renewal is one datagram to a
+        // device on the same LAN, so there is nothing to save by waiting.
+        assert_eq!(renew_delay(Some(Duration::from_secs(3_600))), RENEW_CEILING);
+
+        // A gateway handing back seconds must not turn this into a busy loop.
+        assert_eq!(renew_delay(Some(Duration::from_secs(2))), RENEW_FLOOR);
+        assert_eq!(renew_delay(Some(Duration::ZERO)), RENEW_FLOOR);
+
+        // Nothing renewable in hand: still check, on the ceiling, because the
+        // mapping may have come from UPnP or the gateway may have come back.
+        assert_eq!(renew_delay(None), RENEW_CEILING);
+    }
+
+    #[tokio::test]
+    async fn watching_a_mapping_nobody_holds_never_fires() {
+        // A session started before anything asked for a mapping subscribes to
+        // a channel with no sender. It must report closed rather than deliver
+        // a spurious change, or the session loop would spin re-probing.
+        let mut watcher = subscribe().await;
+        assert!(watcher.changed().await.is_err());
     }
 
     #[test]

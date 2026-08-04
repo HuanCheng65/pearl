@@ -16,6 +16,7 @@ use crate::identity::{Identity, NodeId};
 use crate::invite::{Invite, RoomPassword};
 use crate::magicsock::{MagicSocket, ProbeStream};
 use crate::path::{Discovered, PathConfig, PathUpdate};
+use crate::portmap;
 use crate::probe::{NatClass, NatProfile, ProbeOptions, ProbeReport};
 use crate::punch::{PathKind, PunchConfig, PunchError, PunchOutcome, SessionId};
 use crate::relay::{CarriedPath, PeerServices, Relay, RelayClient};
@@ -330,16 +331,21 @@ struct AddressWatch {
     known: Vec<IpAddr>,
     next_check: Instant,
     refresh: JoinSet<io::Result<ProbeReport>>,
+    /// Fires when the gateway hands back a different forwarded port, or stops
+    /// forwarding one. Peers were told the old address and nothing else in the
+    /// session would notice it had gone stale.
+    mapping: tokio::sync::watch::Receiver<Option<portmap::Grant>>,
 }
 
 impl AddressWatch {
-    fn new(socket: Arc<MagicSocket>, options: ProbeOptions) -> Self {
+    async fn new(socket: Arc<MagicSocket>, options: ProbeOptions) -> Self {
         Self {
             socket,
             options,
             known: probe::local_addresses().unwrap_or_default(),
             next_check: Instant::now() + ADDRESS_CHECK_INTERVAL,
             refresh: JoinSet::new(),
+            mapping: portmap::subscribe().await,
         }
     }
 
@@ -358,6 +364,11 @@ impl AddressWatch {
             "local addresses changed; re-probing",
         );
         self.known = addresses;
+        self.reprobe();
+    }
+
+    /// Re-measures the network and re-publishes what it finds.
+    fn reprobe(&mut self) {
         // A cached probe describes the network that just went away, and an
         // interface that flaps back to its old addresses would otherwise match
         // the cache key while sitting behind a different mapping.
@@ -373,6 +384,20 @@ impl AddressWatch {
 }
 
 /// Publishes a refreshed probe and hands it back to the caller.
+/// Waits for the forwarded port to change.
+///
+/// Takes the receiver rather than the whole watch so a `select!` can hold this
+/// and the re-probe task set at the same time; they are separate fields, and
+/// the borrow checker only sees that when they are named separately.
+async fn mapping_changed(mapping: &mut tokio::sync::watch::Receiver<Option<portmap::Grant>>) {
+    // A closed channel means nothing is holding a mapping, so there is nothing
+    // to wait for. Never resolving is what a `select!` arm wants here;
+    // returning would spin it.
+    if mapping.changed().await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
 async fn publish_refresh(
     joined: std::result::Result<io::Result<ProbeReport>, tokio::task::JoinError>,
     signal: &mut Option<SignalSession>,
@@ -435,7 +460,7 @@ where
     let mut carried_traffic = ForwardingReport::default();
     let mut costs = JoinSet::new();
     let mut heartbeat = Instant::now() + SIGNAL_IDLE_HEARTBEAT;
-    let mut addresses = AddressWatch::new(session.socket.clone(), session.probe.clone());
+    let mut addresses = AddressWatch::new(session.socket.clone(), session.probe.clone()).await;
     let mut wrong_passwords = 0;
 
     loop {
@@ -651,6 +676,12 @@ where
                 }
             }
             _ = sleep_until(addresses.next_check) => addresses.tick(),
+            // The forwarded port moved or lapsed. Peers hold the old address,
+            // so the room has to be told before anyone tries it.
+            () = mapping_changed(&mut addresses.mapping) => {
+                tracing::info!("the forwarded port changed; re-publishing candidates");
+                addresses.reprobe();
+            }
             Some(joined) = addresses.refresh.join_next() => {
                 if let Some(report) = publish_refresh(joined, &mut signal).await {
                     emit(SessionEvent::NetworkReady {
@@ -1728,7 +1759,7 @@ async fn maintain_signal(
     updates: tokio::sync::mpsc::Sender<(NodeId, PathUpdate)>,
 ) {
     let mut signal = Some(signal);
-    let mut addresses = AddressWatch::new(socket.clone(), probe_options);
+    let mut addresses = AddressWatch::new(socket.clone(), probe_options).await;
     let mut heartbeat = Instant::now() + SIGNAL_IDLE_HEARTBEAT;
     let mut punches = JoinSet::new();
     let mut legs = JoinSet::new();
@@ -1794,6 +1825,12 @@ async fn maintain_signal(
                 }
             }
             _ = sleep_until(addresses.next_check) => addresses.tick(),
+            // The forwarded port moved or lapsed. Peers hold the old address,
+            // so the room has to be told before anyone tries it.
+            () = mapping_changed(&mut addresses.mapping) => {
+                tracing::info!("the forwarded port changed; re-publishing candidates");
+                addresses.reprobe();
+            }
             Some(joined) = addresses.refresh.join_next() => {
                 publish_refresh(joined, &mut signal).await;
             }
