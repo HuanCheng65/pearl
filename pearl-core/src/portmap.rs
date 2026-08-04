@@ -385,6 +385,64 @@ fn grant_of(mapping: &PortMapping) -> Grant {
     }
 }
 
+/// Asks the gateway for the port this socket is already on, and settles for
+/// another only if it will not give that one.
+///
+/// Asking for "whichever port you like" was what this did, and a router with
+/// UPnP switched on refused it outright: error 728, no ports available, from a
+/// home gateway with nothing else mapped. That is the answer of a device that
+/// does not really implement reserving a port, not of one that has run out —
+/// the same device grants an explicit request. Asking for a specific port also
+/// happens to be what is wanted here: the default UDP port is fixed precisely
+/// so that a forward keeps working across restarts, and a port drawn at random
+/// each session throws that away.
+///
+/// The lease is asked for and then given up on. A gateway that will only make
+/// a mapping permanent is worth taking up on it — a mapping that has to be
+/// cleaned up later beats none at all — but the timed one is tried first,
+/// because it tidies after itself if this process never gets to.
+async fn upnp_map(
+    gateway: &igd_next::aio::Gateway<igd_next::aio::tokio::Tokio>,
+    local_addr: SocketAddr,
+    port: NonZeroU16,
+) -> io::Result<u16> {
+    const PROTOCOL: igd_next::PortMappingProtocol = igd_next::PortMappingProtocol::UDP;
+    const LEASES: [u32; 2] = [LIFETIME.as_secs() as u32, 0];
+    let mut refused = Vec::new();
+
+    for lease in LEASES {
+        match gateway
+            .add_port(PROTOCOL, port.get(), local_addr, lease, "Pearl")
+            .await
+        {
+            Ok(()) => {
+                tracing::debug!(
+                    port = port.get(),
+                    lease,
+                    "the gateway forwarded the port asked for"
+                );
+                return Ok(port.get());
+            }
+            Err(error) => refused.push(format!("port {port} for {lease}s: {error}")),
+        }
+    }
+
+    // Whatever it will give, rather than nothing. Once only: this call retries
+    // internally, up to twenty times on a gateway without AddAnyPortMapping,
+    // and a second pass would double that to express a lease preference worth
+    // far less than having a mapping at all.
+    match gateway.add_any_port(PROTOCOL, local_addr, 0, "Pearl").await {
+        Ok(external) => {
+            tracing::debug!(external, "the gateway forwarded a port of its own choosing");
+            Ok(external)
+        }
+        Err(error) => {
+            refused.push(format!("any port: {error}"));
+            Err(io::Error::other(refused.join("; ")))
+        }
+    }
+}
+
 async fn upnp(port: NonZeroU16) -> io::Result<(u16, Ipv4Addr)> {
     let gateway = igd_next::aio::tokio::search_gateway(igd_next::SearchOptions {
         timeout: Some(UPNP_SEARCH),
@@ -394,19 +452,11 @@ async fn upnp(port: NonZeroU16) -> io::Result<(u16, Ipv4Addr)> {
     .map_err(io::Error::other)?;
 
     let local = local_ipv4().ok_or_else(|| io::Error::other("no local IPv4 address to map"))?;
-    let external = gateway
-        .get_any_address(
-            igd_next::PortMappingProtocol::UDP,
-            SocketAddr::from((local, port.get())),
-            LIFETIME.as_secs() as u32,
-            "Pearl",
-        )
-        .await
-        .map_err(io::Error::other)?;
+    let external_port = upnp_map(&gateway, SocketAddr::from((local, port.get())), port).await?;
     let reported = gateway.get_external_ip().await.map_err(io::Error::other)?;
 
     match reported {
-        IpAddr::V4(address) => Ok((external.port(), address)),
+        IpAddr::V4(address) => Ok((external_port, address)),
         IpAddr::V6(_) => Err(io::Error::other(
             "gateway reported an IPv6 external address",
         )),
