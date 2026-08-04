@@ -266,9 +266,23 @@ GitHub release with the changelog as its notes, and then builds and attaches:
 `SHA256SUMS` covers every archive. Nothing is built until the same checks a
 pull request faces have passed.
 
-Neither a personal access token nor a GitHub App is needed. A tag pushed by a
-workflow cannot start another workflow, so rather than waiting for its own tag,
-the release calls the binary build directly.
+### One-time setup
+
+A tag pushed with a workflow's own `GITHUB_TOKEN` cannot start another
+workflow, so release-plz needs a token that is not it — otherwise the tag
+appears and the binaries never build. Create a GitHub App for the repository
+with **Contents: read and write** and **Pull requests: read and write**,
+install it on the repository, and store two secrets:
+
+| Secret | Value |
+| --- | --- |
+| `RELEASE_APP_ID` | The App's ID |
+| `RELEASE_APP_PRIVATE_KEY` | The private key generated in the App's settings |
+
+A fine-grained personal access token with the same two permissions works as
+well; swap the `actions/create-github-app-token` step for the secret holding
+it. The App is preferred only because its tokens are short-lived and belong to
+the repository rather than to a person.
 
 The version lives only in the workspace `Cargo.toml`. The signaling Worker is
 told its version when it is deployed:
@@ -282,8 +296,10 @@ rather than deployed, which is worth being able to tell apart. Deploying stays
 manual: it is a running service, and releasing the binaries is not by itself a
 decision to replace it.
 
-`workflow_dispatch` on **Release binaries** builds every platform without
-publishing, which is how to check that a platform still compiles without
+**Release binaries** can also be run by hand. With a tag, it rebuilds that tag
+and attaches the results — which is what to use when one platform failed and
+only that needs retrying. Without one, it builds the current branch and
+publishes nothing, which is how to check that a platform still compiles without
 spending a version number on it.
 
 ## Verify

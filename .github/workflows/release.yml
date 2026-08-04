@@ -1,18 +1,18 @@
 name: Release binaries
 
 on:
-  # Normally called by the release workflow once it has tagged and opened the
-  # release; the tag trigger is here for a tag pushed by hand.
-  workflow_call:
-    inputs:
-      tag:
-        description: The tag to attach the binaries to.
-        required: true
-        type: string
-  workflow_dispatch:
   push:
     tags:
       - "v*"
+  # Rebuilds an existing tag when one platform failed and only that needs
+  # retrying, or builds the current branch to check a platform still compiles
+  # without spending a version number on it.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag to build and attach binaries to. Empty builds the branch without publishing.
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -34,6 +34,8 @@ jobs:
       tag: ${{ steps.package.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.87.0
@@ -74,6 +76,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.87.0
@@ -118,6 +122,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.87.0
@@ -152,6 +158,8 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.87.0
