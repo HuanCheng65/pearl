@@ -1,11 +1,13 @@
+use std::collections::HashSet;
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use tokio::time::{timeout, timeout_at};
+use tokio::task::JoinSet;
+use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 
 use crate::auth::{AuthenticationMode, GuestAuthentication};
 use crate::identity::{Identity, NodeId};
@@ -19,12 +21,9 @@ use crate::{probe, punch, transport, tunnel};
 const QUIC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const CHANNEL_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const SIGNAL_IDLE_HEARTBEAT: Duration = Duration::from_secs(30);
-/// Anyone who learns the punched address can open a QUIC connection, so a
-/// failed authentication must not end the host session — otherwise a single
-/// bogus connection denies the room to its real guest. Bounded so a peer
-/// looping on a wrong secret still terminates with a readable error.
-const MAX_REJECTED_GUESTS: usize = 8;
 const REJECTED_GUEST_CLOSE_CODE: u32 = 1;
+/// How long a rejected guest gets to read why before its connection goes away.
+const REJECTION_GRACE: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone)]
 pub struct SessionOptions {
@@ -67,11 +66,25 @@ pub enum SessionEvent {
         peer: NodeId,
         session: String,
     },
-    Connected {
+    /// A path to this peer is usable. Reported separately from
+    /// [`SessionEvent::Connected`] because with several guests the punch and
+    /// the tunnel no longer happen in lockstep.
+    PathReady {
         peer: NodeId,
         path: PathKind,
         rtt: Duration,
+    },
+    PathFailed {
+        peer: NodeId,
+        detail: String,
+    },
+    Connected {
+        peer: NodeId,
         authentication: AuthenticationMode,
+    },
+    Disconnected {
+        peer: NodeId,
+        detail: Option<String>,
     },
     GuestProxyReady {
         local_addr: SocketAddr,
@@ -129,38 +142,291 @@ where
     });
     emit(SessionEvent::WaitingForPeer);
 
-    let command = wait_for_punch(&mut signal, None).await?;
-    let peer = command.peer;
-    let punched = punch_peer(
-        &mut signal,
-        &socket,
-        &report,
-        identity.node_id(),
-        command,
+    let result = serve_guests(
+        HostSession {
+            identity,
+            socket,
+            endpoint: &endpoint,
+            report,
+            room_secret: invite.room_secret(),
+            minecraft: SocketAddr::from((Ipv4Addr::LOCALHOST, options.minecraft_port)),
+            allow_code_only: options.allow_code_only,
+        },
+        signal,
         &mut emit,
     )
-    .await?;
-    let (connection, authenticated) = accept_authenticated_guest(
-        &endpoint,
-        &identity,
-        invite.room_secret(),
-        peer,
-        options.allow_code_only,
-    )
-    .await?;
-
-    emit(SessionEvent::Connected {
-        peer: authenticated.node_id,
-        path: punched.path,
-        rtt: punched.rtt,
-        authentication: authenticated.mode,
-    });
-
-    let minecraft = SocketAddr::from((Ipv4Addr::LOCALHOST, options.minecraft_port));
-    let proxy = tunnel::run_host_proxy(connection, minecraft);
-    let result = run_established(signal, proxy).await;
+    .await;
     endpoint.close(quinn::VarInt::from_u32(0), b"Pearl host stopped");
     result
+}
+
+struct HostSession<'a> {
+    identity: Identity,
+    socket: Arc<MagicSocket>,
+    endpoint: &'a quinn::Endpoint,
+    report: ProbeReport,
+    room_secret: crate::invite::RoomSecret,
+    minecraft: SocketAddr,
+    allow_code_only: bool,
+}
+
+/// Runs the room until the QUIC endpoint fails.
+///
+/// Every guest is independent: it gets its own punch, its own authentication
+/// and its own tunnel, and none of them can end the session for the others. A
+/// guest that fails to punch, presents the wrong secret, or drops out is
+/// reported and forgotten while the rest keep playing.
+async fn serve_guests<F>(session: HostSession<'_>, signal: SignalClient, emit: &mut F) -> Result<()>
+where
+    F: FnMut(SessionEvent),
+{
+    // Losing signaling stops new guests from arriving but must not disturb the
+    // ones already connected: an established path does not depend on it.
+    let mut signal = Some(signal);
+    let signaled = Arc::new(Mutex::new(HashSet::new()));
+    let mut punches = JoinSet::new();
+    let mut handshakes = JoinSet::new();
+    let mut tunnels = JoinSet::new();
+    let mut heartbeat = Instant::now() + SIGNAL_IDLE_HEARTBEAT;
+
+    loop {
+        tokio::select! {
+            message = next_signal_message(&mut signal) => {
+                heartbeat = Instant::now() + SIGNAL_IDLE_HEARTBEAT;
+                match message {
+                    Ok(ServerMessage::PunchGo { session: punch_session, peer, peer_endpoint, start_at }) => {
+                        signaled
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .insert(peer);
+                        emit(SessionEvent::Punching { peer, session: punch_session.clone() });
+                        punches.spawn(punch_task(
+                            session.socket.clone(),
+                            session.identity.node_id(),
+                            session.report.nat.clone(),
+                            PunchCommand {
+                                session: punch_session,
+                                peer,
+                                candidates: peer_endpoint.candidates,
+                                peer_nat: peer_endpoint.nat,
+                                start_at,
+                            },
+                        ));
+                    }
+                    Ok(ServerMessage::PeerLeft { node_id }) => {
+                        signaled
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .remove(&node_id);
+                    }
+                    Ok(ServerMessage::Error { code, msg, diag }) => {
+                        return Err(signal_error(&code, &msg, diag.as_ref()));
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::warn!("signaling stopped; connected guests are unaffected: {error:#}");
+                        signal = None;
+                    }
+                }
+            }
+            incoming = session.endpoint.accept() => {
+                let incoming = incoming.context("host QUIC endpoint closed")?;
+                handshakes.spawn(handshake_task(
+                    incoming,
+                    session.identity.clone(),
+                    session.room_secret,
+                    signaled.clone(),
+                    session.allow_code_only,
+                ));
+            }
+            Some(joined) = punches.join_next() => {
+                let report = joined.context("hole-punch task panicked")?;
+                match report.outcome {
+                    Ok(outcome) => {
+                        emit(SessionEvent::PathReady {
+                            peer: report.peer,
+                            path: outcome.path,
+                            rtt: outcome.rtt,
+                        });
+                        report_path(&mut signal, report.peer, Some(&outcome), None).await;
+                    }
+                    Err(error) => {
+                        let detail = format!("{error:#}");
+                        emit(SessionEvent::PathFailed { peer: report.peer, detail: detail.clone() });
+                        report_path(&mut signal, report.peer, None, Some(&detail)).await;
+                    }
+                }
+            }
+            Some(joined) = handshakes.join_next() => {
+                let handshake = joined.context("guest handshake task panicked")?;
+                match handshake.outcome {
+                    Ok((connection, authenticated)) => {
+                        tracing::info!(
+                            peer = %authenticated.node_id,
+                            remote = %handshake.remote,
+                            "guest authenticated",
+                        );
+                        emit(SessionEvent::Connected {
+                            peer: authenticated.node_id,
+                            authentication: authenticated.mode,
+                        });
+                        tunnels.spawn(tunnel_task(
+                            authenticated.node_id,
+                            connection,
+                            session.minecraft,
+                        ));
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            remote = %handshake.remote,
+                            "rejected an unauthenticated guest: {error:#}",
+                        );
+                    }
+                }
+            }
+            Some(joined) = tunnels.join_next() => {
+                let exit = joined.context("guest tunnel task panicked")?;
+                emit(SessionEvent::Disconnected {
+                    peer: exit.peer,
+                    detail: exit.result.err().map(|error| format!("{error:#}")),
+                });
+            }
+            _ = sleep_until(heartbeat) => {
+                heartbeat = Instant::now() + SIGNAL_IDLE_HEARTBEAT;
+                if let Some(client) = signal.as_mut() {
+                    if let Err(error) = client.ping().await {
+                        tracing::warn!("signaling heartbeat failed: {error:#}");
+                        signal = None;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Waits for the next signaling message, or forever once signaling is gone.
+async fn next_signal_message(signal: &mut Option<SignalClient>) -> Result<ServerMessage> {
+    match signal {
+        Some(client) => client.next().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn report_path(
+    signal: &mut Option<SignalClient>,
+    peer: NodeId,
+    outcome: Option<&PunchOutcome>,
+    detail: Option<&str>,
+) {
+    let Some(client) = signal.as_mut() else {
+        return;
+    };
+    let result = client
+        .path_report(
+            peer,
+            outcome.map(|outcome| outcome.path.report_name()),
+            None,
+            outcome.map(|outcome| outcome.rtt.as_millis().try_into().unwrap_or(u64::MAX)),
+            detail,
+        )
+        .await;
+    if let Err(error) = result {
+        tracing::warn!("could not report the active path: {error:#}");
+        *signal = None;
+    }
+}
+
+struct PunchReport {
+    peer: NodeId,
+    outcome: Result<PunchOutcome>,
+}
+
+async fn punch_task(
+    socket: Arc<MagicSocket>,
+    local: NodeId,
+    local_nat: NatProfile,
+    command: PunchCommand,
+) -> PunchReport {
+    let peer = command.peer;
+    PunchReport {
+        peer,
+        outcome: punch_peer(&socket, local, local_nat, command).await,
+    }
+}
+
+struct GuestHandshake {
+    remote: SocketAddr,
+    outcome: Result<(quinn::Connection, crate::auth::AuthenticatedPeer)>,
+}
+
+/// Completes one guest's QUIC handshake and channel authentication.
+///
+/// Anyone who learns the punched address can open a QUIC connection, so a
+/// rejection here is routine and only ever costs the connection it belongs to.
+async fn handshake_task(
+    incoming: quinn::Incoming,
+    identity: Identity,
+    room_secret: crate::invite::RoomSecret,
+    signaled: Arc<Mutex<HashSet<NodeId>>>,
+    allow_code_only: bool,
+) -> GuestHandshake {
+    let remote = incoming.remote_address();
+    let outcome = async {
+        let connection = timeout(QUIC_HANDSHAKE_TIMEOUT, incoming)
+            .await
+            .context("wait for guest QUIC handshake")?
+            .context("accept guest QUIC connection")?;
+        let peers = signaled
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let authenticated = timeout(
+            CHANNEL_AUTH_TIMEOUT,
+            crate::auth::authenticate_host(
+                &connection,
+                &identity,
+                room_secret,
+                &peers,
+                allow_code_only,
+            ),
+        )
+        .await
+        .with_context(|| {
+            format!("guest did not finish authentication within {CHANNEL_AUTH_TIMEOUT:?}")
+        })?;
+        match authenticated {
+            Ok(authenticated) => Ok((connection, authenticated)),
+            Err(error) => {
+                // Closing straight away discards the rejection the guest was
+                // just sent, leaving it to report "connection closed" instead
+                // of why. Give it a moment to read and hang up on its own.
+                let _ = timeout(REJECTION_GRACE, connection.closed()).await;
+                connection.close(
+                    quinn::VarInt::from_u32(REJECTED_GUEST_CLOSE_CODE),
+                    b"authentication rejected",
+                );
+                Err(error)
+            }
+        }
+    }
+    .await;
+    GuestHandshake { remote, outcome }
+}
+
+struct TunnelExit {
+    peer: NodeId,
+    result: Result<()>,
+}
+
+async fn tunnel_task(
+    peer: NodeId,
+    connection: quinn::Connection,
+    minecraft: SocketAddr,
+) -> TunnelExit {
+    TunnelExit {
+        peer,
+        result: tunnel::run_host_proxy(connection, minecraft).await,
+    }
 }
 
 pub async fn run_join<F>(options: JoinOptions, mut emit: F) -> Result<()>
@@ -207,15 +473,35 @@ where
     emit(SessionEvent::WaitingForPeer);
 
     let command = wait_for_punch(&mut signal, Some(host.node_id)).await?;
-    let punched = punch_peer(
-        &mut signal,
-        &socket,
-        &report,
-        identity.node_id(),
-        command,
-        &mut emit,
-    )
-    .await?;
+    // From here on signaling is optional: it can drop without disturbing a
+    // path that is already up.
+    let mut signal = Some(signal);
+    let peer = command.peer;
+    emit(SessionEvent::Punching {
+        peer,
+        session: command.session.clone(),
+    });
+    let punched = punch_peer(&socket, identity.node_id(), report.nat.clone(), command).await;
+    let punched = match punched {
+        Ok(punched) => {
+            emit(SessionEvent::PathReady {
+                peer,
+                path: punched.path,
+                rtt: punched.rtt,
+            });
+            report_path(&mut signal, peer, Some(&punched), None).await;
+            punched
+        }
+        Err(error) => {
+            let detail = format!("{error:#}");
+            emit(SessionEvent::PathFailed {
+                peer,
+                detail: detail.clone(),
+            });
+            report_path(&mut signal, peer, None, Some(&detail)).await;
+            return Err(error);
+        }
+    };
     let connection = timeout(
         QUIC_HANDSHAKE_TIMEOUT,
         transport::connect_one(&endpoint, punched.peer_addr),
@@ -231,8 +517,6 @@ where
 
     emit(SessionEvent::Connected {
         peer: authenticated.node_id,
-        path: punched.path,
-        rtt: punched.rtt,
         authentication: authenticated.mode,
     });
 
@@ -247,61 +531,6 @@ where
     let result = run_established(signal, proxy).await;
     endpoint.close(quinn::VarInt::from_u32(0), b"Pearl guest stopped");
     result
-}
-
-/// Accepts guests until one authenticates, rejecting and logging the rest.
-async fn accept_authenticated_guest(
-    endpoint: &quinn::Endpoint,
-    identity: &Identity,
-    room_secret: crate::invite::RoomSecret,
-    signaled_peer: NodeId,
-    allow_code_only: bool,
-) -> Result<(quinn::Connection, crate::auth::AuthenticatedPeer)> {
-    let mut rejected = 0;
-    loop {
-        let connection = timeout(QUIC_HANDSHAKE_TIMEOUT, transport::accept_one(endpoint))
-            .await
-            .context("wait for guest QUIC handshake")??;
-        let remote = connection.remote_address();
-        let result = timeout(
-            CHANNEL_AUTH_TIMEOUT,
-            crate::auth::authenticate_host(
-                &connection,
-                identity,
-                room_secret,
-                signaled_peer,
-                allow_code_only,
-            ),
-        )
-        .await;
-
-        let error = match result {
-            Ok(Ok(authenticated)) => {
-                tracing::info!(peer = %authenticated.node_id, %remote, "guest authenticated");
-                return Ok((connection, authenticated));
-            }
-            Ok(Err(error)) => error,
-            Err(_) => {
-                anyhow!("guest did not finish authentication within {CHANNEL_AUTH_TIMEOUT:?}")
-            }
-        };
-
-        connection.close(
-            quinn::VarInt::from_u32(REJECTED_GUEST_CLOSE_CODE),
-            b"authentication rejected",
-        );
-        rejected += 1;
-        tracing::warn!(
-            %remote,
-            rejected,
-            "rejected an unauthenticated guest: {error:#}"
-        );
-        if rejected >= MAX_REJECTED_GUESTS {
-            return Err(error).context(format!(
-                "{MAX_REJECTED_GUESTS} connections failed authentication; the guest may be using a stale invitation"
-            ));
-        }
-    }
 }
 
 /// Binds the session socket and reports what the network looks like from it.
@@ -393,30 +622,20 @@ async fn wait_for_punch(
     }
 }
 
-async fn punch_peer<F>(
-    signal: &mut SignalClient,
+async fn punch_peer(
     socket: &Arc<MagicSocket>,
-    report: &ProbeReport,
     local: NodeId,
+    local_nat: NatProfile,
     command: PunchCommand,
-    emit: &mut F,
-) -> Result<PunchOutcome>
-where
-    F: FnMut(SessionEvent),
-{
+) -> Result<PunchOutcome> {
     let _session_id: SessionId = command
         .session
         .parse()
         .context("parse signaling punch session ID")?;
-    emit(SessionEvent::Punching {
-        peer: command.peer,
-        session: command.session.clone(),
-    });
-    let local_nat = report.nat.clone();
     let peer_nat = command.peer_nat.clone();
     let mut probes = socket.subscribe(command.peer);
 
-    match punch::punch_with_nat(
+    punch::punch_with_nat(
         socket.clone(),
         &mut probes,
         local,
@@ -428,34 +647,14 @@ where
         PunchConfig::default(),
     )
     .await
-    {
-        Ok(outcome) => {
-            signal
-                .path_report(
-                    command.peer,
-                    Some(outcome.path.report_name()),
-                    None,
-                    Some(outcome.rtt.as_millis().try_into().unwrap_or(u64::MAX)),
-                    None,
-                )
-                .await
-                .context("report active path")?;
-            Ok(outcome)
-        }
-        Err(error) => {
-            let detail = error.to_string();
-            signal
-                .path_report(command.peer, None, None, None, Some(&detail))
-                .await
-                .context("report unavailable path")?;
-            let diagnostics = serde_json::json!({
-                "local_nat": local_nat,
-                "peer_nat": peer_nat,
-            });
-            Err(anyhow!(error))
-                .with_context(|| format!("establish a direct UDP path; diagnostics: {diagnostics}"))
-        }
-    }
+    .map_err(anyhow::Error::from)
+    .with_context(|| {
+        let diagnostics = serde_json::json!({
+            "local_nat": local_nat,
+            "peer_nat": peer_nat,
+        });
+        format!("establish a direct UDP path; diagnostics: {diagnostics}")
+    })
 }
 
 fn signal_error(code: &str, message: &str, diag: Option<&serde_json::Value>) -> anyhow::Error {
@@ -465,10 +664,13 @@ fn signal_error(code: &str, message: &str, diag: Option<&serde_json::Value>) -> 
     }
 }
 
-async fn run_established<F>(signal: SignalClient, tunnel: F) -> Result<()>
+async fn run_established<F>(signal: Option<SignalClient>, tunnel: F) -> Result<()>
 where
     F: Future<Output = Result<()>>,
 {
+    let Some(signal) = signal else {
+        return tunnel.await;
+    };
     let maintenance = maintain_signal(signal);
     tokio::pin!(maintenance);
     tokio::pin!(tunnel);
@@ -481,7 +683,7 @@ where
 
 async fn maintain_signal(mut signal: SignalClient) {
     loop {
-        let deadline = tokio::time::Instant::now() + SIGNAL_IDLE_HEARTBEAT;
+        let deadline = Instant::now() + SIGNAL_IDLE_HEARTBEAT;
         match timeout_at(deadline, signal.next()).await {
             Ok(Ok(_)) => {}
             Ok(Err(_)) => return,
@@ -518,5 +720,95 @@ mod tests {
     fn rejects_ambiguous_host_snapshots() {
         let peers = [peer("host"), peer("host")];
         assert!(room_host(&peers).is_err());
+    }
+
+    /// Anyone who learns the punched address can open a QUIC connection, so a
+    /// wrong secret has to cost that connection and nothing else. The room
+    /// stays open and the next guest — the real one — still gets in.
+    #[tokio::test]
+    async fn a_rejected_guest_leaves_the_room_open() {
+        use crate::auth::{GuestAuthentication, authenticate_guest};
+        use crate::invite::{HostFingerprint, RoomSecret};
+        use crate::network::SocketSet;
+
+        let host_identity = Identity::generate().unwrap();
+        let secret = RoomSecret::from_bytes([3; 16]);
+        let host_socket = MagicSocket::new(SocketSet::bind(0).await.unwrap()).unwrap();
+        let endpoint = transport::host_endpoint(host_socket, &host_identity).unwrap();
+        let host_addr =
+            SocketAddr::from((Ipv4Addr::LOCALHOST, endpoint.local_addr().unwrap().port()));
+        let expected = transport::HostIdentity::Fingerprint(HostFingerprint::from_node_id(
+            host_identity.node_id(),
+        ));
+
+        let accepting = endpoint.clone();
+        let identity = host_identity.clone();
+        let host = tokio::spawn(async move {
+            let mut outcomes = Vec::new();
+            let mut accepted = Vec::new();
+            for _ in 0..2 {
+                let incoming = accepting.accept().await.expect("the room stays open");
+                let handshake = handshake_task(
+                    incoming,
+                    identity.clone(),
+                    secret,
+                    Arc::new(Mutex::new(HashSet::new())),
+                    false,
+                )
+                .await;
+                outcomes.push(handshake.outcome.is_ok());
+                // Held open: dropping the connection here would cut the guest
+                // off before it reads the result the host just sent.
+                accepted.extend(handshake.outcome.ok());
+            }
+            (outcomes, accepted)
+        });
+
+        for (attempt, guest_secret) in [RoomSecret::from_bytes([9; 16]), secret]
+            .into_iter()
+            .enumerate()
+        {
+            let guest_identity = Identity::generate().unwrap();
+            let guest_socket = MagicSocket::new(SocketSet::bind(0).await.unwrap()).unwrap();
+            let guest =
+                transport::client_endpoint(guest_socket, &guest_identity, expected).unwrap();
+            let connection = timeout(
+                Duration::from_secs(5),
+                transport::connect_one(&guest, host_addr),
+            )
+            .await
+            .expect("the host answers both guests")
+            .expect("the QUIC handshake succeeds either way");
+            let authenticated = timeout(
+                Duration::from_secs(5),
+                authenticate_guest(
+                    &connection,
+                    &guest_identity,
+                    GuestAuthentication::SecureInvite(guest_secret),
+                ),
+            )
+            .await
+            .expect("authentication does not hang");
+            match (attempt, &authenticated) {
+                (0, Err(error)) => assert!(
+                    error.to_string().contains("proof was rejected"),
+                    "the guest learns why it was turned away, not just that it was: {error:#}",
+                ),
+                (1, Ok(_)) => {}
+                _ => panic!("attempt {attempt} gave the wrong result: {authenticated:?}"),
+            }
+            guest.close(quinn::VarInt::from_u32(0), b"test complete");
+        }
+
+        let (outcomes, accepted) = timeout(Duration::from_secs(5), host)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcomes, vec![false, true]);
+        assert_eq!(
+            accepted.len(),
+            1,
+            "only the guest with the room secret got in"
+        );
     }
 }

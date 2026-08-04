@@ -251,16 +251,22 @@ fn print_session_event(event: SessionEvent) {
         SessionEvent::Punching { peer, session } => {
             println!("Hole punching    {peer} · {session}")
         }
-        SessionEvent::Connected {
-            peer,
-            path,
-            rtt,
-            authentication,
-        } => println!(
-            "Connected        {peer} · {} · {:.1} ms · {authentication}",
+        SessionEvent::PathReady { peer, path, rtt } => println!(
+            "Path ready       {peer} · {} · {:.1} ms",
             path_name(path),
             rtt.as_secs_f64() * 1_000.0,
         ),
+        SessionEvent::PathFailed { peer, detail } => {
+            println!("Path failed      {peer} · {detail}")
+        }
+        SessionEvent::Connected {
+            peer,
+            authentication,
+        } => println!("Connected        {peer} · {authentication}"),
+        SessionEvent::Disconnected { peer, detail } => match detail {
+            Some(detail) => println!("Disconnected     {peer} · {detail}"),
+            None => println!("Disconnected     {peer}"),
+        },
         SessionEvent::GuestProxyReady { local_addr } => {
             println!("Minecraft        connect to {local_addr}")
         }

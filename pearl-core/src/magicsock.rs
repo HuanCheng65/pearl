@@ -32,7 +32,7 @@ use std::collections::HashMap;
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::task::{Context, Poll};
 
@@ -91,10 +91,17 @@ impl SocketTable {
 #[derive(Debug)]
 pub struct MagicSocket {
     table: RwLock<SocketTable>,
-    subscriptions: Mutex<HashMap<NodeId, mpsc::Sender<InboundProbe>>>,
+    subscriptions: Mutex<HashMap<NodeId, Subscription>>,
     local_addr: SocketAddr,
     next_receive: AtomicUsize,
+    next_subscription: AtomicU64,
     driven: AtomicBool,
+}
+
+#[derive(Debug)]
+struct Subscription {
+    id: u64,
+    sender: mpsc::Sender<InboundProbe>,
 }
 
 impl MagicSocket {
@@ -135,23 +142,28 @@ impl MagicSocket {
             subscriptions: Mutex::new(HashMap::new()),
             local_addr,
             next_receive: AtomicUsize::new(0),
+            next_subscription: AtomicU64::new(0),
             driven: AtomicBool::new(false),
         }))
     }
 
     /// Routes probe frames from `peer` to the returned stream until it drops.
     ///
-    /// Re-subscribing replaces the previous stream, which then reports the
-    /// peer as gone; a session only ever punches one peer at a time.
+    /// A guest that reconnects gets a second punch for the same node, so
+    /// subscribing again supersedes the earlier stream: that one stops
+    /// receiving and its punch ends. Streams carry an identity so the loser
+    /// releasing itself cannot take the winner's subscription with it.
     pub fn subscribe(self: &Arc<Self>, peer: NodeId) -> ProbeStream {
         let (sender, receiver) = mpsc::channel(PROBE_QUEUE_DEPTH);
+        let id = self.next_subscription.fetch_add(1, Ordering::Relaxed);
         self.subscriptions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(peer, sender);
+            .insert(peer, Subscription { id, sender });
         ProbeStream {
             socket: self.clone(),
             peer,
+            id,
             receiver,
         }
     }
@@ -216,11 +228,17 @@ impl MagicSocket {
             .is_some()
     }
 
-    fn unsubscribe(&self, peer: NodeId) {
-        self.subscriptions
+    fn unsubscribe(&self, peer: NodeId, id: u64) {
+        let mut subscriptions = self
+            .subscriptions
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&peer);
+            .unwrap_or_else(PoisonError::into_inner);
+        if subscriptions
+            .get(&peer)
+            .is_some_and(|subscription| subscription.id == id)
+        {
+            subscriptions.remove(&peer);
+        }
     }
 
     /// Splits a received batch into probe frames, which are routed to the path
@@ -282,11 +300,15 @@ impl MagicSocket {
             .subscriptions
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let Some(sender) = subscriptions.get(&frame.source) else {
+        let Some(subscription) = subscriptions.get(&frame.source) else {
             tracing::trace!(%source, peer = %frame.source, "dropped a probe for an unknown peer");
             return;
         };
-        if sender.try_send(InboundProbe { source, frame }).is_err() {
+        if subscription
+            .sender
+            .try_send(InboundProbe { source, frame })
+            .is_err()
+        {
             tracing::debug!(%source, peer = %frame.source, "dropped a probe: the path layer is behind");
         }
     }
@@ -297,10 +319,12 @@ impl MagicSocket {
 pub struct ProbeStream {
     socket: Arc<MagicSocket>,
     peer: NodeId,
+    id: u64,
     receiver: mpsc::Receiver<InboundProbe>,
 }
 
 impl ProbeStream {
+    /// Returns `None` once a later subscription has superseded this one.
     pub async fn recv(&mut self) -> Option<InboundProbe> {
         self.receiver.recv().await
     }
@@ -308,7 +332,7 @@ impl ProbeStream {
 
 impl Drop for ProbeStream {
     fn drop(&mut self) {
-        self.socket.unsubscribe(self.peer);
+        self.socket.unsubscribe(self.peer, self.id);
     }
 }
 
@@ -593,6 +617,25 @@ mod tests {
         let stream = socket.subscribe(peer);
         assert!(socket.subscriptions.lock().unwrap().contains_key(&peer));
         drop(stream);
+        assert!(socket.subscriptions.lock().unwrap().is_empty());
+    }
+
+    /// A guest that punches twice must not have its live subscription torn
+    /// down when the superseded one finally drops.
+    #[tokio::test]
+    async fn resubscribing_supersedes_the_earlier_stream() {
+        let socket = MagicSocket::new(SocketSet::bind(0).await.unwrap()).unwrap();
+        let peer = Identity::generate().unwrap().node_id();
+        let mut first = socket.subscribe(peer);
+        let second = socket.subscribe(peer);
+
+        assert!(first.recv().await.is_none(), "the first stream is retired");
+        drop(first);
+        assert!(
+            socket.subscriptions.lock().unwrap().contains_key(&peer),
+            "the live subscription survives"
+        );
+        drop(second);
         assert!(socket.subscriptions.lock().unwrap().is_empty());
     }
 

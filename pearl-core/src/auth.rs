@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fmt;
 
 use anyhow::{Context, Result, bail};
@@ -54,11 +55,17 @@ pub enum GuestAuthentication {
     SignalServer,
 }
 
+/// Authenticates one guest.
+///
+/// `signaled_peers` holds every node the signaling service has announced for
+/// this room. It only matters in code-only mode, where the certificate is all
+/// there is to check a guest against; a room can hold several guests, so this
+/// is a set rather than the one peer a session used to expect.
 pub async fn authenticate_host(
     connection: &Connection,
     identity: &Identity,
     room_secret: RoomSecret,
-    signaled_peer: NodeId,
+    signaled_peers: &HashSet<NodeId>,
     allow_code_only: bool,
 ) -> Result<AuthenticatedPeer> {
     let peer = transport::peer_node_id(connection).context("read guest certificate identity")?;
@@ -113,7 +120,7 @@ pub async fn authenticate_host(
                 send_result(&mut send, STATUS_CODE_MODE_DISABLED).await?;
                 bail!("host requires a secure invitation link");
             }
-            if peer != signaled_peer {
+            if !signaled_peers.contains(&peer) {
                 send_result(&mut send, STATUS_PEER_MISMATCH).await?;
                 bail!("guest certificate differs from the signaling identity");
             }
@@ -272,14 +279,9 @@ mod tests {
         )
         .await;
 
+        let signaled = HashSet::from([guest_identity.node_id()]);
         let (host_result, guest_result) = tokio::join!(
-            authenticate_host(
-                &host,
-                &host_identity,
-                secret,
-                guest_identity.node_id(),
-                false,
-            ),
+            authenticate_host(&host, &host_identity, secret, &signaled, false,),
             authenticate_guest(
                 &guest,
                 &guest_identity,
@@ -305,12 +307,13 @@ mod tests {
         )
         .await;
 
+        let signaled = HashSet::from([guest_identity.node_id()]);
         let (host_result, guest_result) = tokio::join!(
             authenticate_host(
                 &host,
                 &host_identity,
                 RoomSecret::from_bytes([1; 16]),
-                guest_identity.node_id(),
+                &signaled,
                 false,
             ),
             authenticate_guest(
@@ -334,12 +337,13 @@ mod tests {
         )
         .await;
 
+        let signaled = HashSet::from([guest_identity.node_id()]);
         let (host_result, guest_result) = tokio::join!(
             authenticate_host(
                 &host,
                 &host_identity,
                 RoomSecret::from_bytes([0; 16]),
-                guest_identity.node_id(),
+                &signaled,
                 true,
             ),
             authenticate_guest(&guest, &guest_identity, GuestAuthentication::SignalServer,),
@@ -359,12 +363,13 @@ mod tests {
         )
         .await;
 
+        let signaled = HashSet::from([guest_identity.node_id()]);
         let (host_result, guest_result) = tokio::join!(
             authenticate_host(
                 &host,
                 &host_identity,
                 RoomSecret::from_bytes([0; 16]),
-                guest_identity.node_id(),
+                &signaled,
                 false,
             ),
             authenticate_guest(&guest, &guest_identity, GuestAuthentication::SignalServer,),

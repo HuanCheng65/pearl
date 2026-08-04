@@ -50,8 +50,9 @@ Pearl should print these stages in order:
 
 1. `Network`
 2. `Hole punching`
-3. `Connected ... secure invite`
-4. `Minecraft connect to 127.0.0.1:25566`
+3. `Path ready ... LAN | direct IPv6 | UDP punched`
+4. `Connected ... secure invite`
+5. `Minecraft connect to 127.0.0.1:25566`
 
 Join `127.0.0.1:25566` from Minecraft Direct Connection and play for at least ten minutes.
 
@@ -64,6 +65,9 @@ Join `127.0.0.1:25566` from Minecraft Direct Connection and play for at least te
 - A one-character change near the middle of the invitation fragment causes fingerprint or room-secret authentication failure.
 - The rejected guest does not end the host session: the host logs the rejection and the correct invitation still connects afterwards.
 - The six-digit code is rejected by a host started in secure mode.
+- A second guest joining while the first is playing gets its own `Path ready` and `Connected` lines on the host, and both guests can play at the same time.
+- Closing one guest prints `Disconnected` on the host and leaves the other guest's game untouched.
+- A guest turned away for a bad invitation reports the reason it was given, not a bare connection error.
 - Stopping the Minecraft server while the tunnel is up produces a `tunnel stream failed` warning naming the unreachable port rather than silence.
 - `--allow-code-only` enables the explicitly marked signaling-trust compatibility flow.
 
