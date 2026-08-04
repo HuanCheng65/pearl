@@ -56,7 +56,9 @@ cargo run -p pearl-cli -- probe --json \
   --stun stun.cloudflare.com:3478
 ```
 
-The preferred UDP port is `41641`. Pearl selects an ephemeral port when that port is occupied.
+The preferred UDP port is `25585`. Pearl selects an ephemeral port when that port is occupied and says so, because a router forward or firewall rule written for the preferred port stops applying the moment that happens.
+
+Pass `--no-ipv6` to ignore IPv6 and connect over IPv4 only. Where both players have working IPv6 the direct v6 path always wins, so this is how you exercise the hole punching everyone else depends on. Both ends have to pass it.
 
 ## Run The Signal Service
 

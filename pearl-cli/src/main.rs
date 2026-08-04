@@ -36,7 +36,7 @@ enum Command {
     /// Inspect local interfaces and classify the current NAT mapping.
     Probe {
         /// Preferred UDP port. Pearl falls back to an ephemeral port when occupied.
-        #[arg(long, default_value_t = 41_641)]
+        #[arg(long, default_value_t = probe::DEFAULT_UDP_PORT)]
         port: u16,
 
         /// Per-server STUN timeout in milliseconds.
@@ -46,6 +46,10 @@ enum Command {
         /// STUN server in host:port form. Repeat the flag to compare mappings.
         #[arg(long = "stun", action = clap::ArgAction::Append)]
         stun_servers: Vec<String>,
+
+        /// Ignore IPv6 and report the machine as IPv4 only.
+        #[arg(long)]
+        no_ipv6: bool,
 
         /// Emit the full machine-readable report.
         #[arg(long)]
@@ -120,8 +124,14 @@ struct SessionArgs {
     name: Option<String>,
 
     /// Preferred UDP port. Pearl falls back to an ephemeral port when occupied.
-    #[arg(long, default_value_t = 41_641)]
+    #[arg(long, default_value_t = probe::DEFAULT_UDP_PORT)]
     udp_port: u16,
+
+    /// Ignore IPv6 and connect over IPv4 only. Where both players have working
+    /// IPv6 the direct v6 path always wins; this is how you exercise the hole
+    /// punching that everyone else depends on. Both ends have to pass it.
+    #[arg(long)]
+    no_ipv6: bool,
 
     /// Per-server STUN timeout in milliseconds.
     #[arg(long, default_value_t = 1_500)]
@@ -153,7 +163,12 @@ impl SessionArgs {
             signal_base: self.signal,
             identity_path: self.identity,
             display_name,
-            probe: probe_options(self.udp_port, self.stun_timeout_ms, self.stun_servers),
+            probe: probe_options(
+                self.udp_port,
+                self.stun_timeout_ms,
+                self.stun_servers,
+                !self.no_ipv6,
+            ),
             relay_only: self.relay_only,
         })
     }
@@ -187,9 +202,10 @@ async fn run(cli: Cli) -> Result<()> {
             port,
             timeout_ms,
             stun_servers,
+            no_ipv6,
             json,
         } => {
-            let report = probe::run(probe_options(port, timeout_ms, stun_servers))
+            let report = probe::run(probe_options(port, timeout_ms, stun_servers, !no_ipv6))
                 .await
                 .context("probe network")?;
             if json {
@@ -260,10 +276,16 @@ async fn run(cli: Cli) -> Result<()> {
     }
 }
 
-fn probe_options(port: u16, timeout_ms: u64, stun_servers: Vec<String>) -> ProbeOptions {
+fn probe_options(
+    port: u16,
+    timeout_ms: u64,
+    stun_servers: Vec<String>,
+    ipv6: bool,
+) -> ProbeOptions {
     let mut options = ProbeOptions {
         port,
         timeout: Duration::from_millis(timeout_ms),
+        ipv6,
         ..ProbeOptions::default()
     };
     if !stun_servers.is_empty() {
@@ -291,12 +313,24 @@ where
 fn print_session_event(event: SessionEvent) {
     match event {
         SessionEvent::IdentityReady { node_id } => println!("Node ID          {node_id}"),
-        SessionEvent::NetworkReady { listen_addr, nat } => println!(
-            "Network          UDP {} · NAT {:?} · IPv6 {}",
-            listen_addr.port(),
-            nat.class,
-            yes_no(nat.ip6),
-        ),
+        SessionEvent::NetworkReady {
+            listen_addr,
+            nat,
+            port_taken,
+        } => {
+            println!(
+                "Network          UDP {} · NAT {:?} · IPv6 {}",
+                listen_addr.port(),
+                nat.class,
+                yes_no(nat.ip6),
+            );
+            if let Some(port) = port_taken {
+                println!("                 port {port} was already in use, so this is another one");
+                println!(
+                    "                 a router forward or firewall rule for {port} does nothing"
+                );
+            }
+        }
         SessionEvent::RoomCreated { code, invite } => {
             println!("Room code        {code}");
             println!("Invitation       {}", invite.spoken());
@@ -395,6 +429,9 @@ fn path_name(path: PathKind) -> &'static str {
 
 fn print_report(report: &probe::ProbeReport) {
     println!("UDP socket       {}", report.listen_addr);
+    if let Some(port) = report.port_taken {
+        println!("                 port {port} was already in use, so this is another one");
+    }
     println!("NAT class        {:?}", report.nat.class);
     println!("Global IPv6      {}", yes_no(report.nat.ip6));
     println!("UDP blocked      {}", yes_no(report.nat.udp_blocked));

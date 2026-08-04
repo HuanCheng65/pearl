@@ -103,6 +103,9 @@ pub enum SessionEvent {
     NetworkReady {
         listen_addr: SocketAddr,
         nat: NatProfile,
+        /// The preferred port, when something else already held it and an
+        /// ephemeral one was used instead.
+        port_taken: Option<u16>,
     },
     RoomCreated {
         code: String,
@@ -643,6 +646,7 @@ where
                     emit(SessionEvent::NetworkReady {
                         listen_addr: report.listen_addr,
                         nat: report.nat.clone(),
+                        port_taken: report.port_taken,
                     });
                     session.report = report;
                 }
@@ -1397,6 +1401,7 @@ where
     emit(SessionEvent::NetworkReady {
         listen_addr: bound.report.listen_addr,
         nat: bound.report.nat.clone(),
+        port_taken: bound.report.port_taken,
     });
     let socket = MagicSocket::new(bound.sockets).context("build the session socket")?;
     Ok((identity, bound.report, socket))

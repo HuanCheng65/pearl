@@ -20,18 +20,34 @@ pub const DEFAULT_STUN_SERVERS: &[&str] = &[
     "stun.cloudflare.com:3478",
 ];
 
+/// The UDP port Pearl asks for before falling back to an ephemeral one.
+///
+/// Two things pin this number down. It has to sit below 32768, underneath
+/// every ephemeral range the three desktop platforms hand out, or the kernel
+/// may give it away to an unrelated program and the one reason to have a
+/// fixed port — a router forward that keeps working — is gone. And it has to
+/// stay clear of what popular VPNs claim: Pearl used 41641 for a while, which
+/// is both inside Linux's ephemeral range and Tailscale's default, so no
+/// machine running Tailscale ever got it. The value sits near Minecraft's
+/// 25565 to be memorable, avoiding 25575, which the game uses for RCON.
+pub const DEFAULT_UDP_PORT: u16 = 25_585;
+
 #[derive(Debug, Clone)]
 pub struct ProbeOptions {
     pub port: u16,
     pub timeout: Duration,
     pub stun_servers: Vec<String>,
     pub success_target: Option<usize>,
+    /// Whether to use IPv6 at all. Clearing this is how a test forces the
+    /// hole punching to run on a network where a direct v6 path would win.
+    pub ipv6: bool,
 }
 
 impl Default for ProbeOptions {
     fn default() -> Self {
         Self {
-            port: 41_641,
+            port: DEFAULT_UDP_PORT,
+            ipv6: true,
             timeout: Duration::from_millis(1_500),
             stun_servers: DEFAULT_STUN_SERVERS
                 .iter()
@@ -87,6 +103,9 @@ pub struct ProbeReport {
     pub candidates: Vec<Candidate>,
     pub nat: NatProfile,
     pub observations: Vec<StunObservation>,
+    /// The preferred port, when something else already held it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port_taken: Option<u16>,
 }
 
 #[derive(Debug)]
@@ -117,32 +136,48 @@ struct CacheKey {
     port: u16,
     addresses: Vec<IpAddr>,
     stun_servers: Vec<String>,
+    /// A dual-stack report claims global IPv6 and carries v6 candidates. Hand
+    /// it to an IPv4-only socket and it describes addresses that socket cannot
+    /// send from, so the two are not interchangeable.
+    ipv6: bool,
 }
 
 static PROBE_CACHE: Mutex<Option<(CacheKey, Instant, ProbeReport)>> = Mutex::new(None);
 
 pub async fn run_bound(options: ProbeOptions) -> io::Result<BoundProbe> {
-    let sockets = SocketSet::bind(options.port).await?;
+    let sockets = match options.ipv6 {
+        true => SocketSet::bind(options.port).await?,
+        false => SocketSet::bind_ipv4_only(options.port).await?,
+    };
     let listen_addr = sockets.ipv4().local_addr()?;
     let key = CacheKey {
         port: listen_addr.port(),
         addresses: interface_addresses()?,
         stun_servers: options.stun_servers.clone(),
+        ipv6: sockets.supports_ipv6(),
     };
 
-    if let Some(report) = cached(&key) {
-        tracing::debug!(port = key.port, "reusing the recent network probe");
-        return Ok(BoundProbe { report, sockets });
-    }
+    let mut report = match cached(&key) {
+        Some(report) => {
+            tracing::debug!(port = key.port, "reusing the recent network probe");
+            report
+        }
+        None => {
+            let report = observe(
+                &mut sockets.ipv4(),
+                &options,
+                listen_addr,
+                sockets.supports_ipv6(),
+            )
+            .await?;
+            remember(key, report.clone());
+            report
+        }
+    };
 
-    let report = observe(
-        &mut sockets.ipv4(),
-        &options,
-        listen_addr,
-        sockets.supports_ipv6(),
-    )
-    .await?;
-    remember(key, report.clone());
+    // Which port was wanted is a fact about this bind, not about the network,
+    // so it is filled in after the cache rather than stored in it.
+    report.port_taken = sockets.port_taken();
     Ok(BoundProbe { report, sockets })
 }
 
@@ -179,7 +214,9 @@ pub async fn run_on_socket(
         socket: socket.clone(),
         stream: socket.subscribe_stun(),
     };
-    observe(&mut stun, options, listen_addr, socket.supports_ipv6()).await
+    let mut report = observe(&mut stun, options, listen_addr, socket.supports_ipv6()).await?;
+    report.port_taken = socket.port_taken();
+    Ok(report)
 }
 
 /// Drives STUN over the shared session socket.
@@ -256,7 +293,12 @@ async fn observe<S: stun::StunSocket>(
     let nat_class = classify_nat(&interface_ips, listen_addr.port(), &mapped_addresses);
     let udp_blocked =
         mapped_addresses.is_empty() && timeout_count > 0 && timeout_count == observations.len();
-    let candidates = collect_candidates(&interface_ips, listen_addr.port(), &mapped_addresses);
+    let candidates = collect_candidates(
+        &interface_ips,
+        listen_addr.port(),
+        &mapped_addresses,
+        has_global_ipv6,
+    );
 
     Ok(ProbeReport {
         listen_addr,
@@ -267,6 +309,7 @@ async fn observe<S: stun::StunSocket>(
             udp_blocked,
         },
         observations,
+        port_taken: None,
     })
 }
 
@@ -294,19 +337,29 @@ fn interface_addresses() -> io::Result<Vec<IpAddr>> {
     Ok(addresses.into_iter().collect())
 }
 
+/// Turns the machine's addresses into the candidate list peers are told about.
+///
+/// `has_global_ipv6` is not the same question as "does this machine hold a
+/// global v6 address": the socket may have no v6 half at all, either because
+/// binding it failed or because IPv6 was switched off deliberately. Offering
+/// v6 candidates a peer cannot be answered on costs it a full probe timeout
+/// per address before it falls back, so they are left out.
 fn collect_candidates(
     interface_ips: &[IpAddr],
     port: u16,
     mapped_addresses: &[SocketAddr],
+    has_global_ipv6: bool,
 ) -> Vec<Candidate> {
     let mut lan_candidates = BTreeSet::new();
     let mut ipv6_candidates = BTreeSet::new();
     for ip in interface_ips {
         let candidate = match ip {
-            IpAddr::V6(address) if is_global_ipv6_address(*address) => Candidate {
-                kind: CandidateKind::Ip6,
-                addr: SocketAddr::new(*ip, port),
-            },
+            IpAddr::V6(address) if has_global_ipv6 && is_global_ipv6_address(*address) => {
+                Candidate {
+                    kind: CandidateKind::Ip6,
+                    addr: SocketAddr::new(*ip, port),
+                }
+            }
             IpAddr::V4(_) => Candidate {
                 kind: CandidateKind::Lan,
                 addr: SocketAddr::new(*ip, port),
@@ -628,7 +681,7 @@ mod tests {
         let mapped: Vec<_> = (1..=10)
             .map(|last| SocketAddr::from(([203, 0, 113, last], 40_000 + u16::from(last))))
             .collect();
-        let candidates = collect_candidates(&interfaces, 41_641, &mapped);
+        let candidates = collect_candidates(&interfaces, DEFAULT_UDP_PORT, &mapped, true);
         assert_eq!(candidates.len(), 12);
         assert_eq!(
             candidates
@@ -643,6 +696,35 @@ mod tests {
                 .filter(|candidate| candidate.kind == CandidateKind::Stun)
                 .count(),
             4
+        );
+    }
+
+    #[test]
+    fn withholds_ipv6_candidates_when_the_socket_has_no_ipv6() {
+        let interfaces = vec![
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)),
+            IpAddr::V6("2408:8207::1".parse().unwrap()),
+        ];
+
+        let offered = collect_candidates(&interfaces, DEFAULT_UDP_PORT, &[], true);
+        assert!(
+            offered
+                .iter()
+                .any(|candidate| candidate.kind == CandidateKind::Ip6)
+        );
+
+        // A peer that tries an address this socket cannot answer on pays a
+        // full probe timeout for it, so it must not be advertised at all.
+        let withheld = collect_candidates(&interfaces, DEFAULT_UDP_PORT, &[], false);
+        assert!(
+            !withheld
+                .iter()
+                .any(|candidate| candidate.kind == CandidateKind::Ip6)
+        );
+        assert!(
+            withheld
+                .iter()
+                .any(|candidate| candidate.kind == CandidateKind::Lan)
         );
     }
 }

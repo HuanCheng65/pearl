@@ -250,6 +250,8 @@ pub struct MagicSocket {
     next_subscription: AtomicU64,
     next_relay: AtomicU32,
     driven: AtomicBool,
+    /// Carried over from the bind so a later re-probe still reports it.
+    port_taken: Option<u16>,
 }
 
 #[derive(Debug)]
@@ -260,6 +262,7 @@ struct Subscription {
 
 impl MagicSocket {
     pub fn new(sockets: SocketSet) -> io::Result<Arc<Self>> {
+        let port_taken = sockets.port_taken();
         let (ipv4, ipv6) = sockets.into_parts();
         let mut bound = vec![Bound {
             socket: wrap(ipv4)?,
@@ -306,6 +309,7 @@ impl MagicSocket {
             next_subscription: AtomicU64::new(0),
             next_relay: AtomicU32::new(0),
             driven: AtomicBool::new(false),
+            port_taken,
         }))
     }
 
@@ -561,6 +565,11 @@ impl MagicSocket {
     /// waiting out its window against a silent socket.
     pub fn is_driven(&self) -> bool {
         self.driven.load(Ordering::Acquire)
+    }
+
+    /// The preferred port, when this socket had to settle for another one.
+    pub fn port_taken(&self) -> Option<u16> {
+        self.port_taken
     }
 
     /// Whether an IPv6 candidate can be probed at all.

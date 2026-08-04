@@ -15,6 +15,8 @@ Record these fields from `pearl probe --json` on both machines:
 
 Allow the Pearl binary through each operating system firewall for private and public UDP networks.
 
+Where both machines have working IPv6 the direct v6 path wins every time, and the hole punching that most players depend on never runs. Run each network pair twice: once as the machines are, and once with `--no-ipv6` on **both** ends to force the punch. The `Path ready` line says which path was actually taken, so use it to confirm the run tested what it was meant to. Do not read anything into the time to connect on runs where only one end passed the flag: the other end still advertises v6 candidates and pays a probe timeout for each.
+
 Run both sides with diagnostics enabled and keep the stderr output with the result record:
 
 ```bash

@@ -466,10 +466,18 @@ fn session_event_json(event: &SessionEvent) -> Value {
         SessionEvent::IdentityReady { node_id } => json!({
             "event": "identity", "node_id": node_id.to_string(),
         }),
-        SessionEvent::NetworkReady { listen_addr, nat } => json!({
+        SessionEvent::NetworkReady {
+            listen_addr,
+            nat,
+            port_taken,
+        } => json!({
             "event": "network",
             "listen_addr": listen_addr.to_string(),
             "nat": nat,
+            // Null whenever the preferred port was free, which is the normal
+            // case. A launcher shows this to explain why a port forward the
+            // player set up is not being used.
+            "port_taken": port_taken,
         }),
         SessionEvent::RoomCreated { code, invite } => json!({
             "event": "room_created",
