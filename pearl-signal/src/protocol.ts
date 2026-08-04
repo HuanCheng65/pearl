@@ -54,11 +54,24 @@ export interface PingMessage {
   type: "ping";
 }
 
+/**
+ * Asks the service to start a hole punch with another member of the room.
+ *
+ * The service pairs the host with every guest by itself; this is for the pairs
+ * it would never think of. A guest that cannot reach the host needs a
+ * connection to a guest that can, so that the second one can carry its packets.
+ */
+export interface PairRequestMessage {
+  type: "pair_request";
+  peer: string;
+}
+
 export type ClientMessage =
   | HelloMessage
   | EndpointMessage
   | PathReportMessage
   | ForwardCapableMessage
+  | PairRequestMessage
   | PingMessage;
 
 export type ParseResult =
@@ -99,6 +112,10 @@ export function parseClientMessage(raw: string): ParseResult {
       return typeof value.capable === "boolean"
         ? { ok: true, value: { type: "forward_capable", capable: value.capable } }
         : invalid("bad_message", "capable must be a boolean");
+    case "pair_request":
+      return isNodeId(value.peer)
+        ? { ok: true, value: { type: "pair_request", peer: value.peer } }
+        : invalid("bad_node_id", "peer must be a node ID");
     case "ping":
       return { ok: true, value: { type: "ping" } };
     default:

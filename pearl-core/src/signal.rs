@@ -112,6 +112,13 @@ struct ForwardCapableMessage {
 }
 
 #[derive(Debug, Serialize)]
+struct PairRequestMessage {
+    #[serde(rename = "type")]
+    message_type: &'static str,
+    peer: NodeId,
+}
+
+#[derive(Debug, Serialize)]
 struct PingMessage {
     #[serde(rename = "type")]
     message_type: &'static str,
@@ -205,6 +212,14 @@ impl SignalClient {
     pub async fn ping(&mut self) -> Result<()> {
         self.send(&PingMessage {
             message_type: "ping",
+        })
+        .await
+    }
+
+    pub async fn pair_request(&mut self, peer: NodeId) -> Result<()> {
+        self.send(&PairRequestMessage {
+            message_type: "pair_request",
+            peer,
         })
         .await
     }
@@ -425,6 +440,19 @@ impl SignalSession {
             return Ok(());
         };
         let result = client.ping().await;
+        self.recover(result)
+    }
+
+    /// Asks the service to start a hole punch with another member of the room.
+    ///
+    /// The service pairs the host with every guest by itself. This is for the
+    /// pair it would never think of: a guest that cannot reach the host needs a
+    /// connection to a guest that can, so that one can carry its packets.
+    pub async fn pair_request(&mut self, peer: NodeId) -> Result<()> {
+        let Some(client) = self.client.as_mut() else {
+            bail!("signaling is offline, so no peer can be paired with");
+        };
+        let result = client.pair_request(peer).await;
         self.recover(result)
     }
 

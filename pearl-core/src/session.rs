@@ -20,7 +20,7 @@ use crate::probe::{NatProfile, ProbeOptions, ProbeReport};
 use crate::punch::{PathKind, PunchConfig, PunchOutcome, SessionId};
 use crate::relay::{PeerServices, Relay, RelayClient};
 use crate::signal::{Peer, ServerMessage, SignalRole, SignalSession, create_room, signal_error};
-use crate::{lan, path, probe, punch, transport, tunnel};
+use crate::{lan, path, probe, punch, relay, transport, tunnel};
 
 const QUIC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const CHANNEL_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -47,6 +47,11 @@ const SWITCH_MEASUREMENT: Duration = Duration::from_secs(2);
 const PATH_UPDATE_QUEUE: usize = 32;
 /// A peer learns of a handful of forwarded paths at most.
 const PATH_DISCOVERY_QUEUE: usize = 8;
+/// How long to wait for the signaling service to pair this node with another
+/// player it wants to be carried by.
+const RELAY_PAIR_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a player gets to answer a request to carry packets.
+const RELAY_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
 pub struct SessionOptions {
@@ -54,6 +59,13 @@ pub struct SessionOptions {
     pub identity_path: Option<PathBuf>,
     pub display_name: String,
     pub probe: ProbeOptions,
+    /// Skip direct paths and insist on being carried by another player.
+    ///
+    /// Nobody wants this for playing — it is slower and spends someone else's
+    /// bandwidth. It exists so the forwarding path can be exercised on a
+    /// network where the direct one would always win, which is every network a
+    /// developer tests on.
+    pub relay_only: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -895,7 +907,9 @@ where
     let host_name = host.display_name.clone();
     // Built before punching, not after: the endpoint is what drives the magic
     // socket's receive path, so without it no probe frame is ever seen.
-    let endpoint = transport::client_endpoint(socket.clone(), &identity)
+    // Answers as well as dials: another player may need this machine to carry
+    // their packets, and the only way in is a connection they open here.
+    let endpoint = transport::peer_endpoint(socket.clone(), &identity)
         .context("configure guest QUIC endpoint")?;
 
     signal
@@ -905,9 +919,6 @@ where
     emit(SessionEvent::WaitingForPeer);
 
     let command = wait_for_punch(&mut signal, Some(host.node_id)).await?;
-    // From here on signaling is optional: it can drop without disturbing a
-    // path that is already up.
-    let mut signal = Some(signal);
     let peer = command.peer;
     emit(SessionEvent::Punching {
         peer,
@@ -917,14 +928,36 @@ where
     // The address QUIC will use for the host for the rest of the session, no
     // matter which path carries it.
     let host_addr = socket.attach_peer(peer);
-    let punched = punch_peer(
-        &socket,
-        identity.node_id(),
-        report.nat.clone(),
-        command,
-        &mut probes,
-    )
-    .await;
+
+    let (path_updates, path_reports) = tokio::sync::mpsc::channel(PATH_UPDATE_QUEUE);
+    let (relay_paths, relayed) = tokio::sync::mpsc::channel(PATH_UPDATE_QUEUE);
+    let (found, discovered) = tokio::sync::mpsc::channel(PATH_DISCOVERY_QUEUE);
+    let relay = Relay::new(identity.node_id());
+    let mut links = JoinSet::new();
+    let mut legs = JoinSet::new();
+    let serving = tokio::spawn(serve_relay_peers(
+        endpoint.clone(),
+        identity.clone(),
+        options.invite.password(),
+        relay.clone(),
+        socket.clone(),
+        relay_paths.clone(),
+    ));
+
+    let punched = if options.session.relay_only {
+        tracing::warn!("skipping direct paths: this session was told to insist on being carried");
+        Err(anyhow!("direct paths were skipped"))
+    } else {
+        punch_peer(
+            &socket,
+            identity.node_id(),
+            report.nat.clone(),
+            command,
+            &mut probes,
+        )
+        .await
+    };
+    let mut signal = Some(signal);
     let punched = match punched {
         Ok(punched) => {
             emit(SessionEvent::PathReady {
@@ -935,19 +968,40 @@ where
             report_path(&mut signal, peer, Some(&punched), None).await;
             punched
         }
-        Err(error) => {
-            let detail = format!("{error:#}");
+        Err(direct) => {
+            let detail = format!("{direct:#}");
             emit(SessionEvent::PathFailed {
                 peer,
                 detail: detail.clone(),
             });
             report_path(&mut signal, peer, None, Some(&detail)).await;
-            return Err(error);
+            // Nothing direct works. Someone else in the room may be able to
+            // reach both ends, which is slower but is the difference between
+            // playing and not.
+            let carried = search_for_relay(
+                RelaySearch {
+                    socket: &socket,
+                    endpoint: &endpoint,
+                    identity: &identity,
+                    password: options.invite.password(),
+                    local_nat: report.nat.clone(),
+                    host: peer,
+                    relay: &relay,
+                    discovered: &relay_paths,
+                    updates: &path_updates,
+                },
+                signal.as_mut().expect("signaling is still attached"),
+                &peers,
+                &mut links,
+                &mut legs,
+            )
+            .await
+            .context(direct)?;
+            emit(SessionEvent::RelayedPath { peer });
+            report_path(&mut signal, peer, Some(&carried), None).await;
+            carried
         }
     };
-    let (path_updates, path_reports) = tokio::sync::mpsc::channel(PATH_UPDATE_QUEUE);
-    let (relay_paths, relayed) = tokio::sync::mpsc::channel(PATH_UPDATE_QUEUE);
-    let (found, discovered) = tokio::sync::mpsc::channel(PATH_DISCOVERY_QUEUE);
     let path_task = tokio::spawn(path::maintain(path::PathTask {
         socket: socket.clone(),
         probes,
@@ -991,10 +1045,10 @@ where
     // reach the host except through this machine.
     let services = PeerServices {
         peer,
-        relay: Relay::new(identity.node_id()),
+        relay: relay.clone(),
         client: RelayClient::new(connection.clone(), socket.clone(), relay_paths),
     };
-    services.relay.add_peer(peer, connection.clone());
+    relay.add_peer(peer, connection.clone());
     let proxy = tunnel::run_guest_proxy(connection.clone(), listener, Some(services.clone()));
     let result = run_established(
         Established {
@@ -1002,6 +1056,7 @@ where
             socket: socket.clone(),
             probe: options.session.probe.clone(),
             local: identity.node_id(),
+            nat: report.nat.clone(),
             peer,
             connection,
             paths: path_reports,
@@ -1015,8 +1070,209 @@ where
     .await;
     path_task.abort();
     announcer.abort();
+    serving.abort();
+    links.abort_all();
+    legs.abort_all();
     endpoint.close(quinn::VarInt::from_u32(0), b"Pearl guest stopped");
     result
+}
+
+/// Serves the players who need this machine to carry their packets.
+///
+/// A guest is not only a client. Another player in the room may have no way to
+/// reach the host except through this machine, and the only way in is a
+/// connection they open here — which is authenticated with the room's own
+/// password, so a stranger who finds the address cannot make this machine
+/// forward for them.
+async fn serve_relay_peers(
+    endpoint: quinn::Endpoint,
+    identity: Identity,
+    password: RoomPassword,
+    relay: Arc<Relay>,
+    socket: Arc<MagicSocket>,
+    discovered: tokio::sync::mpsc::Sender<(NodeId, SocketAddr)>,
+) {
+    let mut handshakes = JoinSet::new();
+    let mut links = JoinSet::new();
+    loop {
+        tokio::select! {
+            incoming = endpoint.accept() => {
+                let Some(incoming) = incoming else { return };
+                handshakes.spawn(handshake_task(incoming, identity.clone(), password, false));
+            }
+            Some(joined) = handshakes.join_next() => {
+                let Ok(handshake) = joined else { continue };
+                match handshake.outcome {
+                    Ok((connection, authenticated)) => {
+                        tracing::info!(
+                            peer = %authenticated.node_id,
+                            "carrying packets for another player in the room",
+                        );
+                        relay.add_peer(authenticated.node_id, connection.clone());
+                        let services = PeerServices {
+                            peer: authenticated.node_id,
+                            relay: relay.clone(),
+                            client: RelayClient::new(
+                                connection.clone(),
+                                socket.clone(),
+                                discovered.clone(),
+                            ),
+                        };
+                        links.spawn(relay::serve_link(connection, services));
+                    }
+                    Err(error) => tracing::info!(
+                        remote = %handshake.remote,
+                        "turned away a peer asking to be carried: {error}",
+                    ),
+                }
+            }
+            Some(_) = links.join_next() => {}
+        }
+    }
+}
+
+/// What a guest needs to go looking for someone to carry its packets.
+struct RelaySearch<'a> {
+    socket: &'a Arc<MagicSocket>,
+    endpoint: &'a quinn::Endpoint,
+    identity: &'a Identity,
+    password: RoomPassword,
+    local_nat: NatProfile,
+    /// The peer that could not be reached directly.
+    host: NodeId,
+    relay: &'a Arc<Relay>,
+    discovered: &'a tokio::sync::mpsc::Sender<(NodeId, SocketAddr)>,
+    /// The relay leg is a path in its own right and is kept alive like any
+    /// other, so its news goes to the same place.
+    updates: &'a tokio::sync::mpsc::Sender<(NodeId, PathUpdate)>,
+}
+
+/// Finds a player in the room willing and able to carry packets to the host.
+///
+/// Each candidate costs a pairing, a punch and a handshake, so they are tried
+/// one at a time and the first that works wins. Anyone who has announced
+/// themselves as able to forward is worth asking; whether they can actually
+/// reach the host is settled by them, not guessed here.
+async fn search_for_relay(
+    search: RelaySearch<'_>,
+    signal: &mut SignalSession,
+    members: &[Peer],
+    links: &mut JoinSet<Result<()>>,
+    legs: &mut JoinSet<()>,
+) -> Result<PunchOutcome> {
+    let candidates: Vec<&Peer> = members
+        .iter()
+        .filter(|peer| {
+            peer.forward_capable
+                && peer.node_id != search.host
+                && peer.node_id != search.identity.node_id()
+        })
+        .collect();
+    if candidates.is_empty() {
+        bail!("no other player in the room offered to carry packets");
+    }
+
+    let mut refusals = Vec::new();
+    for candidate in candidates {
+        match try_relay_through(&search, signal, candidate, links, legs).await {
+            Ok(address) => {
+                tracing::info!(
+                    relay = %candidate.node_id,
+                    name = %candidate.display_name,
+                    "another player is carrying packets to the host",
+                );
+                return Ok(PunchOutcome {
+                    peer_addr: address,
+                    path: PathKind::Via,
+                    // Unmeasured; the path layer's first heartbeat replaces it.
+                    rtt: Duration::ZERO,
+                    candidates: Vec::new(),
+                });
+            }
+            Err(error) => {
+                tracing::info!(relay = %candidate.node_id, "could not be carried: {error:#}");
+                refusals.push(format!("{}: {error:#}", candidate.display_name));
+            }
+        }
+    }
+    bail!(
+        "nobody in the room could carry packets to the host ({})",
+        refusals.join("; ")
+    )
+}
+
+async fn try_relay_through(
+    search: &RelaySearch<'_>,
+    signal: &mut SignalSession,
+    candidate: &Peer,
+    links: &mut JoinSet<Result<()>>,
+    legs: &mut JoinSet<()>,
+) -> Result<SocketAddr> {
+    let peer = candidate.node_id;
+    signal.pair_request(peer).await?;
+    let command = timeout(RELAY_PAIR_TIMEOUT, wait_for_punch(signal, Some(peer)))
+        .await
+        .context("wait to be paired with another player")??;
+
+    let mut probes = search.socket.subscribe(peer);
+    let address = search.socket.attach_peer(peer);
+    let punched = punch_peer(
+        search.socket,
+        search.identity.node_id(),
+        search.local_nat.clone(),
+        command,
+        &mut probes,
+    )
+    .await
+    .context("reach the player who would carry")?;
+
+    // The leg to the carrying player is a path like any other: it needs
+    // pointing at, and it needs keeping alive, or the route it holds dies with
+    // the first network change.
+    let (_found, discovered) = tokio::sync::mpsc::channel(PATH_DISCOVERY_QUEUE);
+    legs.spawn(path::maintain(path::PathTask {
+        socket: search.socket.clone(),
+        probes,
+        local: search.identity.node_id(),
+        peer,
+        established: punched,
+        config: PathConfig::default(),
+        updates: search.updates.clone(),
+        discovered,
+    }));
+
+    let connection = timeout(
+        QUIC_HANDSHAKE_TIMEOUT,
+        transport::connect_one(search.endpoint, address),
+    )
+    .await
+    .context("wait for the carrying player's QUIC handshake")??;
+    // The same room password: a player who cannot prove they belong here is not
+    // one this machine will trust to carry, nor one that will carry for it.
+    timeout(
+        CHANNEL_AUTH_TIMEOUT,
+        crate::auth::authenticate_guest(&connection, search.identity, search.password),
+    )
+    .await
+    .context("wait for the carrying player's authentication")??;
+
+    search.relay.add_peer(peer, connection.clone());
+    let client = RelayClient::new(
+        connection.clone(),
+        search.socket.clone(),
+        search.discovered.clone(),
+    );
+    let services = PeerServices {
+        peer,
+        relay: search.relay.clone(),
+        client: client.clone(),
+    };
+    // The link has to be running before the route is asked for: the answer and
+    // every packet after it arrive on this connection.
+    links.spawn(relay::serve_link(connection, services));
+    timeout(RELAY_OPEN_TIMEOUT, client.open(search.host))
+        .await
+        .context("wait for a route to the host")?
 }
 
 /// What the room is called in the game's server list.
@@ -1154,6 +1410,7 @@ struct Established {
     socket: Arc<MagicSocket>,
     probe: ProbeOptions,
     local: NodeId,
+    nat: NatProfile,
     peer: NodeId,
     connection: quinn::Connection,
     paths: tokio::sync::mpsc::Receiver<(NodeId, PathUpdate)>,
@@ -1177,7 +1434,15 @@ where
     // from polling a future that has already finished.
     let maintenance = async {
         if let Some(signal) = established.signal {
-            maintain_signal(signal, established.socket.clone(), established.probe).await;
+            maintain_signal(
+                signal,
+                established.socket.clone(),
+                established.probe,
+                established.local,
+                established.nat,
+                established.path_updates.clone(),
+            )
+            .await;
         }
         std::future::pending::<()>().await
     };
@@ -1226,23 +1491,78 @@ where
 }
 
 /// Keeps the guest's room membership alive and its addresses current.
+///
+/// It also answers pairings. A player who cannot reach the host asks the
+/// service to pair them with this machine, and both sides have to punch: one
+/// side sending alone opens no mapping the other can use.
 async fn maintain_signal(
     signal: SignalSession,
     socket: Arc<MagicSocket>,
     probe_options: ProbeOptions,
+    local: NodeId,
+    nat: NatProfile,
+    updates: tokio::sync::mpsc::Sender<(NodeId, PathUpdate)>,
 ) {
     let mut signal = Some(signal);
-    let mut addresses = AddressWatch::new(socket, probe_options);
+    let mut addresses = AddressWatch::new(socket.clone(), probe_options);
     let mut heartbeat = Instant::now() + SIGNAL_IDLE_HEARTBEAT;
+    let mut punches = JoinSet::new();
+    let mut legs = JoinSet::new();
     loop {
         tokio::select! {
             message = next_signal_message(&mut signal) => {
                 heartbeat = Instant::now() + SIGNAL_IDLE_HEARTBEAT;
-                if let Err(error) = message {
-                    tracing::warn!("the room is no longer reachable through signaling: {error:#}");
-                    signal = None;
+                match message {
+                    Ok(ServerMessage::PunchGo { session, peer, peer_endpoint, start_at }) => {
+                        tracing::info!(%peer, "another player wants to be carried; punching back");
+                        socket.attach_peer(peer);
+                        punches.spawn(punch_task(
+                            socket.clone(),
+                            local,
+                            nat.clone(),
+                            PunchCommand {
+                                session,
+                                peer,
+                                candidates: peer_endpoint.candidates,
+                                peer_nat: peer_endpoint.nat,
+                                start_at,
+                            },
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::warn!("the room is no longer reachable through signaling: {error:#}");
+                        signal = None;
+                    }
                 }
             }
+            Some(joined) = punches.join_next() => {
+                let Ok(report) = joined else { continue };
+                match report.outcome {
+                    // The punch found the way back. Without a path layer on it
+                    // nothing would point this side's traffic at the peer, and
+                    // the connection it is about to open would go unanswered.
+                    Ok(outcome) => {
+                        let (_found, discovered) =
+                            tokio::sync::mpsc::channel(PATH_DISCOVERY_QUEUE);
+                        legs.spawn(path::maintain(path::PathTask {
+                            socket: socket.clone(),
+                            probes: report.probes,
+                            local,
+                            peer: report.peer,
+                            established: outcome,
+                            config: PathConfig::default(),
+                            updates: updates.clone(),
+                            discovered,
+                        }));
+                    }
+                    Err(error) => tracing::info!(
+                        peer = %report.peer,
+                        "could not reach a player asking to be carried: {error:#}",
+                    ),
+                }
+            }
+            Some(_) = legs.join_next() => {}
             _ = sleep_until(heartbeat) => {
                 heartbeat = Instant::now() + SIGNAL_IDLE_HEARTBEAT;
                 if let Some(client) = signal.as_mut() {

@@ -632,6 +632,43 @@ pub struct PeerServices {
     pub client: Arc<RelayClient>,
 }
 
+/// Runs a connection that exists only to carry forwarded packets.
+///
+/// A relay leg has no game traffic on it: the two players it serves are talking
+/// to each other, not to the node in the middle. All it does is answer control
+/// streams and pass datagrams along.
+pub async fn serve_link(connection: Connection, services: PeerServices) -> Result<()> {
+    let mut streams = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            stream = connection.accept_bi() => {
+                let (send, recv) = stream.context("accept a forwarding stream")?;
+                let services = services.clone();
+                streams.spawn(async move {
+                    let mut recv = recv;
+                    let mut tag = [0_u8; 1];
+                    recv.read_exact(&mut tag)
+                        .await
+                        .context("read what a stream is for")?;
+                    if tag[0] != STREAM_RELAY {
+                        bail!("a peer opened a stream tagged {} on a forwarding link", tag[0]);
+                    }
+                    handle_control_stream(&services, send, recv).await
+                });
+            }
+            datagram = connection.read_datagram() => {
+                let datagram = datagram.context("read a forwarded datagram")?;
+                handle_datagram(&services, &datagram);
+            }
+            Some(joined) = streams.join_next(), if !streams.is_empty() => {
+                if let Ok(Err(error)) = joined {
+                    tracing::warn!(peer = %services.peer, "a forwarding stream failed: {error:#}");
+                }
+            }
+        }
+    }
+}
+
 /// Routes one datagram to whichever role it belongs to.
 pub fn handle_datagram(services: &PeerServices, datagram: &[u8]) {
     match decode_header(datagram) {

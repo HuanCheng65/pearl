@@ -129,6 +129,12 @@ struct SessionArgs {
     /// STUN server in host:port form. Repeat the flag to replace the default pool.
     #[arg(long = "stun", action = clap::ArgAction::Append)]
     stun_servers: Vec<String>,
+
+    /// Skip direct paths and insist on being carried by another player in the
+    /// room. Slower, and it spends someone else's bandwidth; this exists to
+    /// exercise forwarding on a network where a direct path would always win.
+    #[arg(long, hide = true)]
+    relay_only: bool,
 }
 
 impl SessionArgs {
@@ -147,6 +153,7 @@ impl SessionArgs {
             identity_path: self.identity,
             display_name,
             probe: probe_options(self.udp_port, self.stun_timeout_ms, self.stun_servers),
+            relay_only: self.relay_only,
         })
     }
 }

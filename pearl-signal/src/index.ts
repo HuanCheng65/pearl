@@ -215,10 +215,66 @@ export class Room implements DurableObject {
           webSocket,
         );
         break;
+      case "pair_request":
+        this.pairMembers(webSocket, parsed.value.peer);
+        break;
       case "ping":
         this.send(webSocket, { type: "pong", ts: Date.now() });
         break;
     }
+  }
+
+  /**
+   * Starts a hole punch between two members that the host/guest pairing would
+   * never have brought together.
+   *
+   * The service still decides nothing about paths: it only tells two members
+   * that already share a room where to aim, exactly as it does for the host and
+   * a guest. Both must have published an endpoint, or there is nothing to send.
+   */
+  private pairMembers(webSocket: WebSocket, peerId: string): void {
+    const asking = this.attachment(webSocket);
+    if (!asking.nodeId || !asking.endpoint) {
+      this.sendError(webSocket, "no_endpoint", "publish an endpoint before asking to be paired");
+      return;
+    }
+    if (peerId === asking.nodeId) {
+      this.sendError(webSocket, "bad_node_id", "a member cannot be paired with itself");
+      return;
+    }
+    const peer = this.socketFor(peerId);
+    if (!peer) {
+      this.sendError(webSocket, "peer_unavailable", "that member is not in this room");
+      return;
+    }
+    const peerAttachment = this.attachment(peer);
+    if (!peerAttachment.endpoint) {
+      this.sendError(webSocket, "no_endpoint", "that member has not published an endpoint");
+      return;
+    }
+
+    const session = `s-${randomHex(8)}`;
+    const startAt = Date.now() + 500;
+    this.send(webSocket, {
+      type: "punch_go",
+      session,
+      peer: peerId,
+      peer_endpoint: peerAttachment.endpoint,
+      start_at: startAt,
+    });
+    this.send(peer, {
+      type: "punch_go",
+      session,
+      peer: asking.nodeId,
+      peer_endpoint: asking.endpoint,
+      start_at: startAt,
+    });
+  }
+
+  private socketFor(nodeId: string): WebSocket | undefined {
+    return this.authenticatedSockets().find(
+      (socket) => this.attachment(socket).nodeId === nodeId,
+    );
   }
 
   async webSocketClose(

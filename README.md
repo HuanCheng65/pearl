@@ -23,11 +23,21 @@ candidates when the machine changes network. The host can read its LAN port out
 of the game's log, guests see the room in Minecraft's own multiplayer list, and
 a launcher can drive the whole thing over JSON-RPC.
 
-Still to come: M2b keeps probing after a connection is up so a better path can
-take over and a failed one can be replaced — today a path is chosen once and
-kept for the session. M2b also brings authenticated `via` forwarding for peers
-that cannot reach each other directly. M4 covers field tuning of the
-birthday-paradox punching already implemented, and failure diagnostics.
+Probing carries on after a connection is up. Every peer gets one stable address
+that QUIC uses for the whole session, and the path underneath it can change
+without the connection, its streams or the game's TCP sockets noticing — so a
+player whose network changes is not thrown out of the world. A better path has
+to answer three consecutive probes before traffic moves to it; a failed one is
+replaced at once.
+
+When nothing direct works, another player in the room can carry the packets.
+Routes are opened over connections that already proved the room password, the
+data travels as QUIC datagrams on them, and the player in the middle only ever
+sees ciphertext. Forwarded paths rank last, so they are used only when they are
+the only thing that works.
+
+Still to come: M4 covers field tuning of the birthday-paradox punching already
+implemented, and failure diagnostics.
 
 ## Probe The Network
 

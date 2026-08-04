@@ -590,6 +590,7 @@ mod tests {
             identity_path: None,
             display_name: "Tester".to_owned(),
             probe: crate::probe::ProbeOptions::default(),
+            relay_only: false,
         }
     }
 

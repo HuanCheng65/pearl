@@ -155,6 +155,16 @@ pub fn host_endpoint(socket: Arc<MagicSocket>, identity: &Identity) -> Result<En
     endpoint(socket, Some(server_config(identity)?))
 }
 
+/// An endpoint that both answers and dials.
+///
+/// A guest needs both. It dials the host, and it answers the other players in
+/// the room who have no way to reach the host except through this machine.
+pub fn peer_endpoint(socket: Arc<MagicSocket>, identity: &Identity) -> Result<Endpoint> {
+    let mut endpoint = endpoint(socket, Some(server_config(identity)?))?;
+    endpoint.set_default_client_config(client_config(identity)?);
+    Ok(endpoint)
+}
+
 pub fn client_endpoint(socket: Arc<MagicSocket>, identity: &Identity) -> Result<Endpoint> {
     let mut endpoint = endpoint(socket, None)?;
     endpoint.set_default_client_config(client_config(identity)?);
