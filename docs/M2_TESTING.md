@@ -61,6 +61,7 @@ Join `127.0.0.1:25566` from Minecraft Direct Connection and play for at least te
 
 - The secure invitation connects successfully.
 - The host and guest each show a selected path and a plausible RTT.
+- On a machine that has both a local network route to the peer and working IPv6, the selected path is `LAN` on repeated runs rather than alternating with `direct IPv6`.
 - Minecraft login, chunk loading, movement, chat, and inventory actions work in both directions.
 - The connection stays active across at least three 20-second keepalive intervals.
 - A single wrong digit in the password is refused, and the guest is told the password did not match rather than seeing a bare connection error.

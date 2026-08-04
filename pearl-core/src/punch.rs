@@ -75,7 +75,7 @@ pub enum PathKind {
 }
 
 impl PathKind {
-    fn priority(self) -> u8 {
+    pub(crate) fn priority(self) -> u8 {
         match self {
             Self::Lan => 4,
             Self::DirectIpv6 => 3,
@@ -108,7 +108,18 @@ pub struct PunchConfig {
     pub fast_phase: Duration,
     pub fast_interval: Duration,
     pub slow_interval: Duration,
+    /// How long to keep looking after the best path a peer could possibly
+    /// offer has answered. Nothing better can arrive, so this only exists to
+    /// let a second answer of the same class improve the round trip.
     pub selection_grace: Duration,
+    /// How long to keep looking after a *worse* path has answered.
+    ///
+    /// Paths do not answer in order of quality: a local network reply can
+    /// easily arrive after an IPv6 one, because the two travel different
+    /// stacks. Settling on the first answer therefore picks by luck rather
+    /// than by quality. This window is what a better class of path gets to
+    /// show up in.
+    pub selection_settle: Duration,
     pub birthday_socket_count: usize,
     pub birthday_guess_count: usize,
     pub birthday_guess_rounds: usize,
@@ -126,6 +137,7 @@ impl Default for PunchConfig {
             fast_interval: Duration::from_millis(50),
             slow_interval: Duration::from_millis(200),
             selection_grace: Duration::from_millis(150),
+            selection_settle: Duration::from_millis(1_200),
             birthday_socket_count: 256,
             birthday_guess_count: 256,
             // The two birthday windows only overlap as well as `punch_go`
@@ -222,6 +234,71 @@ struct BestPath {
     path: PathKind,
     rtt: Duration,
     source: ProbeSource,
+}
+
+/// Decides when there is nothing left worth waiting for.
+///
+/// The window depends on what has already answered. Once the best class a
+/// peer could possibly offer has replied, waiting longer cannot improve the
+/// choice and only delays the game; until then, a worse path that answered
+/// first must not be allowed to win by being early.
+#[derive(Debug)]
+struct Selection {
+    best: Option<BestPath>,
+    /// The highest priority any announced candidate could reach.
+    ceiling: u8,
+    deadline: Option<Instant>,
+    grace: Duration,
+    settle: Duration,
+}
+
+impl Selection {
+    fn new(candidates: &[Candidate], config: &PunchConfig) -> Self {
+        Self {
+            best: None,
+            ceiling: candidate_ceiling(candidates),
+            deadline: None,
+            grace: config.selection_grace,
+            settle: config.selection_settle,
+        }
+    }
+
+    /// Widens the ceiling when a peer turns out to have a path it never
+    /// announced, so a learned local address is still worth waiting for.
+    fn note_candidate(&mut self, candidate: &Candidate) {
+        self.ceiling = self.ceiling.max(path_for_candidate(candidate).priority());
+    }
+
+    fn record(&mut self, candidate: BestPath) {
+        let improved = self
+            .best
+            .is_none_or(|current| candidate.path.priority() > current.path.priority());
+        if improved {
+            self.best = Some(candidate);
+        }
+        let settled = self
+            .best
+            .is_some_and(|best| best.path.priority() >= self.ceiling);
+        let window = if settled { self.grace } else { self.settle };
+        let deadline = Instant::now() + window;
+        // A better answer can shorten the wait but never lengthen it.
+        self.deadline = Some(match self.deadline {
+            Some(current) => current.min(deadline),
+            None => deadline,
+        });
+    }
+
+    fn expired(&self, now: Instant) -> bool {
+        self.deadline.is_some_and(|deadline| now >= deadline)
+    }
+}
+
+fn candidate_ceiling(candidates: &[Candidate]) -> u8 {
+    candidates
+        .iter()
+        .map(|candidate| path_for_candidate(candidate).priority())
+        .max()
+        .unwrap_or(0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -348,18 +425,17 @@ async fn direct_window(
     // on to absorb the two sides' `punch_go` delivery difference.
     let deadline = started + config.duration;
     let mut next_send = started;
-    let mut selection_deadline = None;
     let mut sent = HashMap::<u64, SentProbe>::new();
-    let mut best = None;
+    let mut selection = Selection::new(candidates, config);
     let mut peer_reflexive_count = 0;
 
     loop {
-        let wake_at = selection_deadline.unwrap_or(deadline).min(next_send);
+        let wake_at = selection.deadline.unwrap_or(deadline).min(next_send);
         tokio::select! {
             _ = sleep_until(wake_at) => {
                 let now = Instant::now();
-                if selection_deadline.is_some_and(|selection| now >= selection) || now >= deadline {
-                    return best;
+                if selection.expired(now) || now >= deadline {
+                    return selection.best;
                 }
                 if now >= next_send {
                     for candidate in candidates.iter() {
@@ -381,14 +457,12 @@ async fn direct_window(
                 }
             }
             inbound = puncher.probes.recv() => {
-                let Some(inbound) = inbound else { return best };
+                let Some(inbound) = inbound else { return selection.best };
                 handle_probe(
                     puncher,
                     inbound,
                     &mut sent,
-                    &mut best,
-                    &mut selection_deadline,
-                    config.selection_grace,
+                    &mut selection,
                     candidates,
                     &mut peer_reflexive_count,
                     diagnostics,
@@ -461,19 +535,18 @@ async fn birthday_edm_with_sockets(
     let deadline = started + config.birthday_duration;
     let mut next_round = started;
     let mut sent = HashMap::<u64, SentProbe>::new();
-    let mut selection_deadline = None;
-    let mut best: Option<BestPath> = None;
     let mut reciprocal_sources = HashSet::new();
     let mut receive = RoundRobinReceive::default();
     let mut candidates = Vec::new();
+    let mut selection = Selection::new(&candidates, config);
     let mut peer_reflexive_count = 0;
 
     loop {
-        let wake_at = selection_deadline.unwrap_or(deadline).min(next_round);
+        let wake_at = selection.deadline.unwrap_or(deadline).min(next_round);
         tokio::select! {
             _ = sleep_until(wake_at) => {
                 let now = Instant::now();
-                if selection_deadline.is_some_and(|selection| now >= selection) || now >= deadline {
+                if selection.expired(now) || now >= deadline {
                     break;
                 }
                 // Re-send on every round: the mappings stay warm, and the peer
@@ -495,9 +568,7 @@ async fn birthday_edm_with_sockets(
                     puncher,
                     inbound,
                     &mut sent,
-                    &mut best,
-                    &mut selection_deadline,
-                    config.selection_grace,
+                    &mut selection,
                     &mut candidates,
                     &mut peer_reflexive_count,
                     diagnostics,
@@ -533,24 +604,19 @@ async fn birthday_edm_with_sockets(
                         let Some(probe) = sent.remove(&frame.transaction_id) else {
                             continue;
                         };
-                        record_best(
-                            &mut best,
-                            BestPath {
-                                address: source,
-                                path: PathKind::Punched,
-                                rtt: probe.sent_at.elapsed(),
-                                source: probe.source,
-                            },
-                        );
-                        selection_deadline
-                            .get_or_insert_with(|| Instant::now() + config.selection_grace);
+                        selection.record(BestPath {
+                            address: source,
+                            path: PathKind::Punched,
+                            rtt: probe.sent_at.elapsed(),
+                            source: probe.source,
+                        });
                     }
                 }
             }
         }
     }
 
-    let Some(best) = best else {
+    let Some(best) = selection.best else {
         return Err(PunchError::Timeout(*diagnostics));
     };
     if let ProbeSource::Birthday(index) = best.source {
@@ -674,8 +740,7 @@ async fn birthday_eim_with_rounds(
     let mut next_round = started + config.birthday_initial_delay;
     let mut rounds_sent = 0;
     let mut sent = HashMap::<u64, SentProbe>::new();
-    let mut best = None;
-    let mut selection_deadline = None;
+    let mut selection = Selection::new(candidates, config);
     let mut peer_reflexive_count = 0;
 
     loop {
@@ -684,16 +749,15 @@ async fn birthday_eim_with_rounds(
         } else {
             deadline
         };
-        let wake_at = selection_deadline
+        let wake_at = selection
+            .deadline
             .unwrap_or(deadline)
             .min(round_deadline)
             .min(deadline);
         tokio::select! {
             _ = sleep_until(wake_at) => {
                 let now = Instant::now();
-                if selection_deadline.is_some_and(|selection| now >= selection)
-                    || now >= deadline
-                {
+                if selection.expired(now) || now >= deadline {
                     break;
                 }
                 if rounds_sent < guess_rounds.len() && now >= next_round {
@@ -718,9 +782,7 @@ async fn birthday_eim_with_rounds(
                     puncher,
                     inbound,
                     &mut sent,
-                    &mut best,
-                    &mut selection_deadline,
-                    config.selection_grace,
+                    &mut selection,
                     candidates,
                     &mut peer_reflexive_count,
                     diagnostics,
@@ -730,7 +792,7 @@ async fn birthday_eim_with_rounds(
         }
     }
 
-    match best {
+    match selection.best {
         Some(best) => Ok(outcome(best)),
         None => Err(PunchError::Timeout(*diagnostics)),
     }
@@ -815,14 +877,11 @@ async fn send_probe(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_probe(
     puncher: &Puncher<'_>,
     inbound: InboundProbe,
     sent: &mut HashMap<u64, SentProbe>,
-    best: &mut Option<BestPath>,
-    selection_deadline: &mut Option<Instant>,
-    selection_grace: Duration,
+    selection: &mut Selection,
     candidates: &mut Vec<Candidate>,
     peer_reflexive_count: &mut usize,
     diagnostics: &mut PunchDiagnostics,
@@ -871,6 +930,7 @@ async fn handle_probe(
                 )
                 .await;
                 tracing::debug!(%source, "learned a peer-reflexive candidate");
+                selection.note_candidate(&candidate);
                 candidates.push(candidate);
                 *peer_reflexive_count += 1;
                 diagnostics.learned_reflexive += 1;
@@ -893,15 +953,8 @@ async fn handle_probe(
                 rtt_ms = candidate.rtt.as_millis(),
                 "candidate path answered"
             );
-            record_best(best, candidate);
-            selection_deadline.get_or_insert_with(|| Instant::now() + selection_grace);
+            selection.record(candidate);
         }
-    }
-}
-
-fn record_best(best: &mut Option<BestPath>, candidate: BestPath) {
-    if best.is_none_or(|current| candidate.path.priority() > current.path.priority()) {
-        *best = Some(candidate);
     }
 }
 
@@ -936,6 +989,81 @@ mod tests {
         let session = SessionId([0x12, 0x34, 0xab, 0xcd, 1, 2, 3, 4]);
         assert_eq!(session.to_string().parse(), Ok(session));
         assert!("s-short".parse::<SessionId>().is_err());
+    }
+
+    fn candidate(kind: CandidateKind, port: u16) -> Candidate {
+        Candidate {
+            kind,
+            addr: SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+        }
+    }
+
+    fn best(kind: CandidateKind, rtt_ms: u64) -> BestPath {
+        BestPath {
+            address: SocketAddr::from((Ipv4Addr::LOCALHOST, 1)),
+            path: path_for_candidate(&candidate(kind, 1)),
+            rtt: Duration::from_millis(rtt_ms),
+            source: ProbeSource::Magic,
+        }
+    }
+
+    /// The bug this replaced: whichever path answered first won, so a local
+    /// network path that replied a moment after an IPv6 one lost by luck.
+    #[test]
+    fn a_worse_path_answering_first_does_not_win() {
+        let config = PunchConfig::default();
+        let candidates = [
+            candidate(CandidateKind::Ip6, 1),
+            candidate(CandidateKind::Lan, 2),
+        ];
+        let mut selection = Selection::new(&candidates, &config);
+
+        selection.record(best(CandidateKind::Ip6, 20));
+        let after_worse = selection
+            .deadline
+            .expect("a window opens on the first answer");
+        assert!(
+            after_worse >= Instant::now() + config.selection_settle - Duration::from_millis(50),
+            "a path that is not the best on offer gets the longer window",
+        );
+        assert!(!selection.expired(Instant::now()));
+
+        selection.record(best(CandidateKind::Lan, 40));
+        assert_eq!(
+            selection.best.unwrap().path,
+            PathKind::Lan,
+            "the better class wins even though it answered later and slower",
+        );
+        assert!(
+            selection.deadline.unwrap() <= after_worse,
+            "reaching the best possible path shortens the wait, never extends it",
+        );
+    }
+
+    /// Nothing better can arrive once the best class on offer has answered, so
+    /// the game should not be kept waiting.
+    #[test]
+    fn the_best_path_on_offer_settles_quickly() {
+        let config = PunchConfig::default();
+        let candidates = [candidate(CandidateKind::Stun, 1)];
+        let mut selection = Selection::new(&candidates, &config);
+        selection.record(best(CandidateKind::Stun, 30));
+        assert!(
+            selection.deadline.unwrap() < Instant::now() + config.selection_settle,
+            "a punched path is the ceiling when it is all the peer announced",
+        );
+    }
+
+    /// A peer can answer from an address it never announced. That address may
+    /// be better than anything on the list, so the ceiling has to follow.
+    #[test]
+    fn a_learned_local_path_raises_what_is_worth_waiting_for() {
+        let config = PunchConfig::default();
+        let announced = [candidate(CandidateKind::Stun, 1)];
+        let mut selection = Selection::new(&announced, &config);
+        assert_eq!(selection.ceiling, PathKind::Punched.priority());
+        selection.note_candidate(&candidate(CandidateKind::Lan, 2));
+        assert_eq!(selection.ceiling, PathKind::Lan.priority());
     }
 
     #[test]

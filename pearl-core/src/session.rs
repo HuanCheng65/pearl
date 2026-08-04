@@ -257,6 +257,10 @@ impl AddressWatch {
             "local addresses changed; re-probing",
         );
         self.known = addresses;
+        // A cached probe describes the network that just went away, and an
+        // interface that flaps back to its old addresses would otherwise match
+        // the cache key while sitting behind a different mapping.
+        probe::forget_cached_probe();
         // One at a time: a flapping interface must not stack up STUN queries.
         if self.refresh.is_empty() {
             let socket = self.socket.clone();

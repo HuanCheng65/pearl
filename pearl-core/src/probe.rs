@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
 use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use if_addrs::get_if_addrs;
 use quinn::AsyncUdpSocket;
@@ -99,9 +99,42 @@ pub async fn run(options: ProbeOptions) -> io::Result<ProbeReport> {
     Ok(run_bound(options).await?.report)
 }
 
+/// How long a probe stays usable (DESIGN §5.1).
+///
+/// A launcher starting and stopping sessions would otherwise pay two STUN
+/// round trips every time, which is most of the delay before a room code
+/// appears. Five minutes is short enough that a network change is caught by
+/// the next probe even if the address list happens to look unchanged.
+const CACHE_LIFETIME: Duration = Duration::from_secs(300);
+
+/// What a cached report is only valid for.
+///
+/// A public mapping describes one local port behind one set of local
+/// addresses. Change either and the cached mapping describes a socket that no
+/// longer exists, so both are part of the key rather than assumed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CacheKey {
+    port: u16,
+    addresses: Vec<IpAddr>,
+    stun_servers: Vec<String>,
+}
+
+static PROBE_CACHE: Mutex<Option<(CacheKey, Instant, ProbeReport)>> = Mutex::new(None);
+
 pub async fn run_bound(options: ProbeOptions) -> io::Result<BoundProbe> {
     let sockets = SocketSet::bind(options.port).await?;
     let listen_addr = sockets.ipv4().local_addr()?;
+    let key = CacheKey {
+        port: listen_addr.port(),
+        addresses: interface_addresses()?,
+        stun_servers: options.stun_servers.clone(),
+    };
+
+    if let Some(report) = cached(&key) {
+        tracing::debug!(port = key.port, "reusing the recent network probe");
+        return Ok(BoundProbe { report, sockets });
+    }
+
     let report = observe(
         &mut sockets.ipv4(),
         &options,
@@ -109,7 +142,27 @@ pub async fn run_bound(options: ProbeOptions) -> io::Result<BoundProbe> {
         sockets.supports_ipv6(),
     )
     .await?;
+    remember(key, report.clone());
     Ok(BoundProbe { report, sockets })
+}
+
+fn cached(key: &CacheKey) -> Option<ProbeReport> {
+    let cache = PROBE_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    let (cached_key, stored_at, report) = cache.as_ref()?;
+    (cached_key == key && stored_at.elapsed() < CACHE_LIFETIME).then(|| report.clone())
+}
+
+fn remember(key: CacheKey, report: ProbeReport) {
+    *PROBE_CACHE.lock().unwrap_or_else(PoisonError::into_inner) =
+        Some((key, Instant::now(), report));
+}
+
+/// Drops the cached probe, so the next one measures the network again.
+///
+/// A re-probe triggered by an address change must not be answered from a
+/// cache that predates the change.
+pub fn forget_cached_probe() {
+    *PROBE_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = None;
 }
 
 /// Re-runs the probe on a session's own socket.
@@ -405,6 +458,77 @@ mod tests {
         assert!(is_global_ipv6_address("2408:8207::1".parse().unwrap()));
         assert!(!is_global_ipv6_address("fe80::1".parse().unwrap()));
         assert!(!is_global_ipv6_address("fd00::1".parse().unwrap()));
+    }
+
+    /// Two sessions in a row on an unchanged network should not pay for two
+    /// more STUN round trips.
+    #[tokio::test]
+    async fn a_second_probe_on_the_same_network_reuses_the_first() {
+        let server = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = queries.clone();
+        let responder = tokio::spawn(async move {
+            let mut packet = [0_u8; 256];
+            loop {
+                let Ok((_, source)) = server.recv_from(&mut packet).await else {
+                    return;
+                };
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let transaction_id: [u8; 12] = packet[8..20].try_into().unwrap();
+                let _ = server
+                    .send_to(&binding_response(transaction_id, source), source)
+                    .await;
+            }
+        });
+
+        forget_cached_probe();
+        let options = ProbeOptions {
+            // A fixed port keeps the cache key stable across the two runs, the
+            // way a real session's preferred port does.
+            port: 0,
+            stun_servers: vec![server_addr.to_string()],
+            success_target: Some(1),
+            ..ProbeOptions::default()
+        };
+
+        let first = run_bound(options.clone()).await.unwrap();
+        let port = first.report.listen_addr.port();
+        assert_eq!(queries.load(std::sync::atomic::Ordering::Relaxed), 1);
+        drop(first);
+
+        // Rebinding the same port is what a repeat session does.
+        let second = run_bound(ProbeOptions {
+            port,
+            ..options.clone()
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            queries.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "the second probe was answered from the cache",
+        );
+        assert_eq!(second.report.nat, first_nat(&second));
+        drop(second);
+
+        // A different port describes a different mapping, so it must measure.
+        forget_cached_probe();
+        let third = run_bound(options).await.unwrap();
+        assert_eq!(
+            queries.load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "forgetting the cache forces a fresh measurement",
+        );
+        drop(third);
+        responder.abort();
+        forget_cached_probe();
+    }
+
+    fn first_nat(probe: &BoundProbe) -> NatProfile {
+        probe.report.nat.clone()
     }
 
     /// Re-probing has to work while QUIC owns the socket, which means the
