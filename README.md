@@ -16,7 +16,7 @@ Pearl provides P2P connectivity for Minecraft launchers. The current implementat
 - CLI workflow: `pearl host --mc-port <PORT>` and `pearl join '<INVITE>'` complete a host/guest session.
 - Abuse controls: Cloudflare rate-limit binding, room size limit, message validation, and host-auth backoff.
 
-M2a is ready for two-machine testing and serves several guests at once, each with its own path and tunnel. M2b adds connection rebuild, per-path virtual-address migration, and authenticated `via` forwarding. M3 adds LAN discovery, the launcher JSON-RPC surface, and reconnect orchestration. M4 adds birthday-paradox punching and field-tuned diagnostics.
+M2a is ready for two-machine testing and serves several guests at once, each with its own path and tunnel. The host can read its LAN port out of the game's log, and guests see the room in Minecraft's own multiplayer list. M2b adds connection rebuild, per-path virtual-address migration, and authenticated `via` forwarding. M3 adds the launcher JSON-RPC surface and short-password authentication. M4 adds birthday-paradox punching and field-tuned diagnostics.
 
 ## Probe The Network
 
@@ -92,6 +92,17 @@ cargo run -p pearl-cli -- host \
   --name Steve
 ```
 
+Or point Pearl at the game's log and skip reading the port off the chat line — it
+picks up the port when the world is opened to LAN, and follows it if the world is
+closed and reopened:
+
+```bash
+cargo run -p pearl-cli -- host \
+  --mc-log ~/.minecraft/logs/latest.log \
+  --signal http://127.0.0.1:8787 \
+  --name Steve
+```
+
 Pearl prints a six-digit room code and a secure invitation:
 
 ```bash
@@ -106,7 +117,7 @@ cargo run -p pearl-cli -- join 'pearl://483920#<base32-secret-and-fingerprint>' 
   --name Alex
 ```
 
-The guest command prints a loopback address such as `127.0.0.1:25566`. Enter that address in Minecraft's Direct Connection screen. Use `--local-port 25566` to request a stable guest port. Both commands accept repeated `--stun host:port` flags, `--udp-port`, `--stun-timeout-ms`, and `--identity <PATH>` for development and network testing.
+The guest command prints a loopback address such as `127.0.0.1:25566`, and announces the room on the local network so it appears in Minecraft's multiplayer screen by itself. Direct Connection with that address works too, for machines where multicast is blocked. Use `--local-port 25566` to request a stable guest port. Both commands accept repeated `--stun host:port` flags, `--udp-port`, `--stun-timeout-ms`, and `--identity <PATH>` for development and network testing.
 
 ### Diagnostics
 

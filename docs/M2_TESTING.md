@@ -68,6 +68,8 @@ Join `127.0.0.1:25566` from Minecraft Direct Connection and play for at least te
 - A second guest joining while the first is playing gets its own `Path ready` and `Connected` lines on the host, and both guests can play at the same time.
 - Closing one guest prints `Disconnected` on the host and leaves the other guest's game untouched.
 - A guest turned away for a bad invitation reports the reason it was given, not a bare connection error.
+- `pearl host --mc-log <path to latest.log>` connects without `--mc-port`: open the world to LAN after Pearl has started and the tunnel picks up the printed port. Closing and reopening the world moves to the new port without restarting Pearl.
+- The room appears in Minecraft's multiplayer screen on the guest's machine, named after the host, without using Direct Connection.
 - Interrupting the network between the host and the signaling service leaves connected guests playing, and the host prints `Signaling connected` once it is back. A guest that joins afterwards still connects, which is what proves the host re-published its candidates.
 - Stopping the Minecraft server while the tunnel is up produces a `tunnel stream failed` warning naming the unreachable port rather than silence.
 - `--allow-code-only` enables the explicitly marked signaling-trust compatibility flow.

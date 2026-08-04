@@ -8,7 +8,9 @@ use clap::{Args, Parser, Subcommand};
 use pearl_core::invite::JoinTarget;
 use pearl_core::probe::{self, ProbeOptions};
 use pearl_core::punch::PathKind;
-use pearl_core::session::{self, HostOptions, JoinOptions, SessionEvent, SessionOptions};
+use pearl_core::session::{
+    self, HostOptions, JoinOptions, MinecraftSource, SessionEvent, SessionOptions,
+};
 use tracing_subscriber::EnvFilter;
 
 /// Diagnostics go to stderr so the status lines on stdout stay pipeable.
@@ -51,8 +53,14 @@ enum Command {
     /// Create a room and forward guest traffic to a local Minecraft server.
     Host {
         /// Port printed by Minecraft after opening the world to LAN.
-        #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
-        mc_port: u16,
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..), conflicts_with = "mc_log", required_unless_present = "mc_log")]
+        mc_port: Option<u16>,
+
+        /// Minecraft log to watch instead, usually .minecraft/logs/latest.log.
+        /// Pearl picks up the port the game prints, including after the world
+        /// is closed and reopened.
+        #[arg(long)]
+        mc_log: Option<PathBuf>,
 
         /// Permit guests who only have the six-digit code. This mode trusts signaling identities.
         #[arg(long)]
@@ -169,12 +177,18 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Host {
             mc_port,
+            mc_log,
             allow_code_only,
             session,
         } => {
+            let minecraft = match (mc_port, mc_log) {
+                (Some(port), _) => MinecraftSource::Port(port),
+                (None, Some(path)) => MinecraftSource::Log(path),
+                (None, None) => bail!("pass either --mc-port or --mc-log"),
+            };
             let options = HostOptions {
                 session: session.into_options("Host")?,
-                minecraft_port: mc_port,
+                minecraft,
                 allow_code_only,
             };
             run_until_interrupt(session::run_host(options, print_session_event)).await
@@ -274,6 +288,13 @@ fn print_session_event(event: SessionEvent) {
         }
         SessionEvent::GuestProxyReady { local_addr } => {
             println!("Minecraft        connect to {local_addr}")
+        }
+        SessionEvent::WatchingGameLog { path } => {
+            println!("Game log         watching {}", path.display());
+            println!("                 open your world to LAN and Pearl picks up the port")
+        }
+        SessionEvent::AnnouncedToLan { motd } => {
+            println!("LAN discovery    listed as \"{motd}\" in the multiplayer screen")
         }
     }
 }

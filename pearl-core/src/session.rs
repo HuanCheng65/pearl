@@ -11,13 +11,14 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until, timeout};
 
 use crate::auth::{AuthenticationMode, GuestAuthentication};
+use crate::gamelog::{self, MinecraftTarget};
 use crate::identity::{Identity, NodeId};
 use crate::invite::{Invite, JoinTarget};
 use crate::magicsock::MagicSocket;
 use crate::probe::{NatProfile, ProbeOptions, ProbeReport};
 use crate::punch::{PathKind, PunchConfig, PunchOutcome, SessionId};
 use crate::signal::{Peer, ServerMessage, SignalRole, SignalSession, create_room, signal_error};
-use crate::{probe, punch, transport, tunnel};
+use crate::{lan, probe, punch, transport, tunnel};
 
 const QUIC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const CHANNEL_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -40,8 +41,19 @@ pub struct SessionOptions {
 #[derive(Debug, Clone)]
 pub struct HostOptions {
     pub session: SessionOptions,
-    pub minecraft_port: u16,
+    /// Where the world is. A fixed port when the player read it off the game's
+    /// chat line, or a log to watch when they would rather not.
+    pub minecraft: MinecraftSource,
     pub allow_code_only: bool,
+}
+
+/// How the host learns which port to forward to.
+#[derive(Debug, Clone)]
+pub enum MinecraftSource {
+    Port(u16),
+    /// The game's log file, followed for the line it prints when a world is
+    /// opened to LAN.
+    Log(PathBuf),
 }
 
 #[derive(Debug, Clone)]
@@ -100,6 +112,15 @@ pub enum SessionEvent {
     GuestProxyReady {
         local_addr: SocketAddr,
     },
+    /// The host is reading the game's log to learn its LAN port.
+    WatchingGameLog {
+        path: PathBuf,
+    },
+    /// The guest's tunnel is being announced to the local network, so the
+    /// room appears in the game's own multiplayer list.
+    AnnouncedToLan {
+        motd: String,
+    },
 }
 
 #[derive(Debug)]
@@ -118,6 +139,17 @@ where
     let (identity, report, socket) = prepare(&options.session, &mut emit).await?;
     let endpoint = transport::host_endpoint(socket.clone(), &identity)
         .context("configure host QUIC endpoint")?;
+    let (minecraft, _log_watcher) = match &options.minecraft {
+        MinecraftSource::Port(port) => (
+            MinecraftTarget::fixed(SocketAddr::from((Ipv4Addr::LOCALHOST, *port))),
+            None,
+        ),
+        MinecraftSource::Log(path) => {
+            let (target, handle) = gamelog::watch_log(path.clone());
+            emit(SessionEvent::WatchingGameLog { path: path.clone() });
+            (target, Some(handle))
+        }
+    };
     let credentials = create_room(&options.session.signal_base, identity.node_id())
         .await
         .context("create signaling room")?;
@@ -157,7 +189,7 @@ where
             report,
             probe: options.session.probe.clone(),
             room_secret: invite.room_secret(),
-            minecraft: SocketAddr::from((Ipv4Addr::LOCALHOST, options.minecraft_port)),
+            minecraft,
             allow_code_only: options.allow_code_only,
         },
         signal,
@@ -175,7 +207,7 @@ struct HostSession<'a> {
     report: ProbeReport,
     probe: ProbeOptions,
     room_secret: crate::invite::RoomSecret,
-    minecraft: SocketAddr,
+    minecraft: MinecraftTarget,
     allow_code_only: bool,
 }
 
@@ -371,7 +403,7 @@ where
                         tunnels.spawn(tunnel_task(
                             authenticated.node_id,
                             connection,
-                            session.minecraft,
+                            session.minecraft.clone(),
                         ));
                     }
                     Err(error) => {
@@ -522,7 +554,7 @@ struct TunnelExit {
 async fn tunnel_task(
     peer: NodeId,
     connection: quinn::Connection,
-    minecraft: SocketAddr,
+    minecraft: MinecraftTarget,
 ) -> TunnelExit {
     TunnelExit {
         peer,
@@ -550,6 +582,7 @@ where
         bail!("signaling welcome identified a different room or local node");
     }
     let host = room_host(&peers)?;
+    let host_name = host.display_name.clone();
     let (expected_host, authentication) = match options.target.invite() {
         Some(invite) => (
             transport::HostIdentity::Fingerprint(invite.host_fingerprint()),
@@ -622,15 +655,31 @@ where
     let listener =
         tunnel::bind_guest_listener(SocketAddr::from((Ipv4Addr::LOCALHOST, options.local_port)))
             .await?;
-    emit(SessionEvent::GuestProxyReady {
-        local_addr: listener.local_addr().context("read guest proxy address")?,
-    });
+    let local_addr = listener.local_addr().context("read guest proxy address")?;
+    emit(SessionEvent::GuestProxyReady { local_addr });
+
+    // The room now looks like a LAN world to the game, so it shows up in the
+    // multiplayer list instead of having to be typed into Direct Connection.
+    let motd = lan_room_name(&host_name);
+    let announcer = tokio::spawn(lan::announce(motd.clone(), local_addr.port()));
+    emit(SessionEvent::AnnouncedToLan { motd });
 
     let proxy = tunnel::run_guest_proxy(connection, listener);
     let result =
         run_established(signal, socket.clone(), options.session.probe.clone(), proxy).await;
+    announcer.abort();
     endpoint.close(quinn::VarInt::from_u32(0), b"Pearl guest stopped");
     result
+}
+
+/// What the room is called in the game's server list.
+fn lan_room_name(host_name: &str) -> String {
+    let host_name = host_name.trim();
+    if host_name.is_empty() {
+        "Pearl room".to_owned()
+    } else {
+        format!("{host_name} · Pearl")
+    }
 }
 
 /// Binds the session socket and reports what the network looks like from it.

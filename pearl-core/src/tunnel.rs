@@ -2,6 +2,8 @@ use std::net::SocketAddr;
 
 use anyhow::{Context, Result};
 use quinn::{Connection, RecvStream, SendStream, VarInt};
+
+use crate::gamelog::MinecraftTarget;
 use tokio::io::{AsyncWriteExt, copy};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
@@ -14,7 +16,7 @@ pub async fn bind_guest_listener(address: SocketAddr) -> Result<TcpListener> {
         .with_context(|| format!("bind local TCP proxy at {address}"))
 }
 
-pub async fn run_host_proxy(connection: Connection, minecraft: SocketAddr) -> Result<()> {
+pub async fn run_host_proxy(connection: Connection, minecraft: MinecraftTarget) -> Result<()> {
     let mut streams = JoinSet::new();
     loop {
         tokio::select! {
@@ -25,18 +27,23 @@ pub async fn run_host_proxy(connection: Connection, minecraft: SocketAddr) -> Re
                     Ok(stream) => stream,
                     Err(error) => return connection_close_result(error),
                 };
+                let mut minecraft = minecraft.clone();
                 streams.spawn(async move {
-                    let tcp = match TcpStream::connect(minecraft).await {
+                    // A guest can be in the room before the world is opened, so
+                    // the stream waits for a port rather than failing on one
+                    // that is not known yet.
+                    let address = minecraft.resolve().await?;
+                    let tcp = match TcpStream::connect(address).await {
                         Ok(tcp) => tcp,
                         Err(error) => {
                             let mut send = send;
                             let mut recv = recv;
                             let _ = send.reset(STREAM_ERROR);
                             let _ = recv.stop(STREAM_ERROR);
-                            return Err(error).with_context(|| format!("connect Minecraft at {minecraft}. Check that the world is still open to LAN and that --mc-port matches the port the game printed"));
+                            return Err(error).with_context(|| format!("connect Minecraft at {address}. Check that the world is still open to LAN and that the port matches the one the game printed"));
                         }
                     };
-                    tracing::debug!(%minecraft, "bridging a guest stream to Minecraft");
+                    tracing::debug!(%address, "bridging a guest stream to Minecraft");
                     bridge(tcp, send, recv).await
                 });
             }
@@ -212,7 +219,10 @@ mod tests {
             .await
             .unwrap();
         let guest_addr = guest_listener.local_addr().unwrap();
-        let host_proxy = tokio::spawn(run_host_proxy(host_connection.clone(), echo_addr));
+        let host_proxy = tokio::spawn(run_host_proxy(
+            host_connection.clone(),
+            MinecraftTarget::fixed(echo_addr),
+        ));
         let guest_proxy = tokio::spawn(run_guest_proxy(guest_connection.clone(), guest_listener));
 
         timeout(Duration::from_secs(2), async {
@@ -251,7 +261,10 @@ mod tests {
             .await
             .unwrap();
         let guest_addr = guest_listener.local_addr().unwrap();
-        let host_proxy = tokio::spawn(run_host_proxy(host_connection.clone(), minecraft_addr));
+        let host_proxy = tokio::spawn(run_host_proxy(
+            host_connection.clone(),
+            MinecraftTarget::fixed(minecraft_addr),
+        ));
         let guest_proxy = tokio::spawn(run_guest_proxy(guest_connection.clone(), guest_listener));
 
         let mut early_client = TcpStream::connect(guest_addr).await.unwrap();

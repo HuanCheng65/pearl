@@ -1,7 +1,9 @@
 pub mod auth;
 pub mod frame;
+pub mod gamelog;
 pub mod identity;
 pub mod invite;
+pub mod lan;
 pub mod magicsock;
 pub mod network;
 pub mod probe;
