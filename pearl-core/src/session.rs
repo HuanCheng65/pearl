@@ -1608,6 +1608,12 @@ async fn punch_peer(
                 "the other player published no address this machine can reach".to_owned()
             }
             PunchError::Io(_) => "the local UDP socket failed".to_owned(),
+            // Not a network problem and not worth explaining a NAT for: the
+            // machine was busy connecting somebody else and will come back to
+            // this one. Everything about the pair is still unknown.
+            PunchError::Busy(_) => "this machine was still connecting another player, \
+                 and only one of those can run at a time. It will try again shortly."
+                .to_owned(),
             PunchError::Timeout(_) => no_direct_path_reason(&local_nat, &peer_nat),
         };
         anyhow::Error::from(error).context(reason)

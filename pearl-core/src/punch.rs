@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
+use tokio::sync::Semaphore;
 use tokio::time::{Instant, sleep_until};
 
 use crate::frame::{FRAME_LEN, FrameKind, ProbeFrame};
@@ -26,6 +27,22 @@ const MIN_GUESSED_PORT: u16 = 1_024;
 /// timer's own resolution — and small enough that the traffic never looks like
 /// the burst that started this.
 const MAX_PACED_BATCH: usize = 8;
+
+/// Only one birthday phase runs at a time in this process.
+///
+/// Two of them at once is the fault the console makers hit at scale: on a NAT
+/// that allocates sequentially, opening a batch of mappings towards one peer
+/// moves the counter out from under a window being worked for another. Nothing
+/// here predicts ports yet, so what bites first is simpler — this is the phase
+/// that floods, and the one direction of a punch that a field run has ever
+/// seen deliver was passing about one packet in a thousand, which reads as
+/// policing rather than loss. Two phases at once double the rate exactly where
+/// it is least affordable.
+///
+/// Waiting is bounded rather than open-ended, which is also what keeps a room
+/// of symmetric peers from queueing into a ring: a turn that does not come in
+/// time is given up, not held.
+static BIRTHDAY_TURN: Semaphore = Semaphore::const_new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SessionId([u8; 8]);
@@ -160,6 +177,14 @@ pub struct PunchConfig {
     pub birthday_initial_delay: Duration,
     pub birthday_round_interval: Duration,
     pub birthday_duration: Duration,
+    /// How long to wait for another peer's birthday phase to finish.
+    ///
+    /// The peer on the other end of *this* punch is working to its own clock
+    /// and stops when its window closes, so a turn that arrives late is a turn
+    /// spent probing something that has already given up. Short enough that
+    /// most of the two windows still overlap, and past it the attempt is
+    /// abandoned to the next one rather than queued behind everything.
+    pub birthday_queue_wait: Duration,
 }
 
 impl Default for PunchConfig {
@@ -181,6 +206,7 @@ impl Default for PunchConfig {
             birthday_initial_delay: Duration::from_millis(200),
             birthday_round_interval: Duration::from_millis(500),
             birthday_duration: Duration::from_secs(8),
+            birthday_queue_wait: Duration::from_secs(2),
         }
     }
 }
@@ -224,6 +250,10 @@ impl fmt::Display for PunchDiagnostics {
 pub enum PunchError {
     NoCandidates,
     Timeout(PunchDiagnostics),
+    /// Another peer's birthday phase was still running. Waiting for it would
+    /// have put this one's window past where the peer stops listening, so it
+    /// gives way to the next attempt instead.
+    Busy(PunchDiagnostics),
     Io(io::Error),
 }
 
@@ -233,6 +263,9 @@ impl fmt::Display for PunchError {
             Self::NoCandidates => f.write_str("peer has no candidate for an available socket"),
             Self::Timeout(diagnostics) => {
                 write!(f, "UDP hole-punch window expired; {diagnostics}")
+            }
+            Self::Busy(diagnostics) => {
+                write!(f, "another punch held the birthday phase; {diagnostics}")
             }
             Self::Io(error) => write!(f, "UDP hole-punch I/O error: {error}"),
         }
@@ -434,14 +467,28 @@ pub async fn punch_with_nat(
     }
 
     tracing::warn!(%peer, %diagnostics, "direct paths did not answer");
-    match birthday_role {
-        Some(BirthdayRole::Edm) => {
+    let Some(role) = birthday_role else {
+        return Err(PunchError::Timeout(diagnostics));
+    };
+
+    // One birthday phase at a time, and only the phase — the direct window
+    // above sends a handful of packets a round and costs nothing to overlap.
+    let turn = tokio::time::timeout(config.birthday_queue_wait, BIRTHDAY_TURN.acquire()).await;
+    let Ok(Ok(_turn)) = turn else {
+        tracing::info!(
+            %peer,
+            "another peer's birthday phase is still running; leaving this one to the next attempt",
+        );
+        return Err(PunchError::Busy(diagnostics));
+    };
+
+    match role {
+        BirthdayRole::Edm => {
             birthday_edm(&mut puncher, &candidates, &config, &mut diagnostics).await
         }
-        Some(BirthdayRole::Eim) => {
+        BirthdayRole::Eim => {
             birthday_eim(&mut puncher, &mut candidates, &config, &mut diagnostics).await
         }
-        None => Err(PunchError::Timeout(diagnostics)),
     }
 }
 
@@ -1472,6 +1519,74 @@ mod tests {
 
         assert_eq!(outcome.peer_addr, deaf_addr);
         assert_eq!(outcome.path, PathKind::Lan);
+    }
+
+    /// Two birthday phases at once double the send rate on the one link a
+    /// field run has ever seen deliver. The second gives way rather than
+    /// queueing behind the first, because a turn taken eight seconds late is
+    /// spent probing a peer that has already stopped listening.
+    #[tokio::test]
+    async fn a_second_birthday_phase_gives_way_rather_than_queueing() {
+        // Held across the first punch. No other test reaches this phase —
+        // `punch` passes an unknown mapping class on both sides, which has no
+        // birthday role — so holding the process-wide turn starves nothing.
+        let held = BIRTHDAY_TURN.acquire().await.unwrap();
+
+        let config = PunchConfig {
+            start_delay: Duration::ZERO,
+            duration: Duration::from_millis(200),
+            birthday_queue_wait: Duration::from_millis(150),
+            birthday_duration: Duration::from_millis(200),
+            birthday_initial_delay: Duration::from_millis(20),
+            birthday_round_interval: Duration::from_millis(50),
+            birthday_guess_count: 4,
+            birthday_guess_rounds: 1,
+            ..PunchConfig::default()
+        };
+
+        let started = Instant::now();
+        let error = punch_into_the_void(&config).await;
+        assert!(matches!(error, PunchError::Busy(_)), "{error}");
+        assert!(
+            started.elapsed() >= config.duration + config.birthday_queue_wait,
+            "gave up without waiting for its turn",
+        );
+
+        // With the turn free the same punch gets as far as the phase itself,
+        // so the gate is what made the difference and not the setup.
+        drop(held);
+        let error = punch_into_the_void(&config).await;
+        assert!(matches!(error, PunchError::Timeout(_)), "{error}");
+    }
+
+    /// Punches as the guessing side against an address that never answers.
+    async fn punch_into_the_void(config: &PunchConfig) -> PunchError {
+        let local = Identity::generate().unwrap();
+        let peer = Identity::generate().unwrap();
+        let socket = MagicSocket::new(SocketSet::bind(0).await.unwrap()).unwrap();
+        let _endpoint = crate::transport::host_endpoint(socket.clone(), &local).unwrap();
+        let mut probes = socket.subscribe(peer.node_id());
+        let deaf = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let deaf_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, deaf.local_addr().unwrap().port()));
+
+        punch_with_nat(
+            socket.clone(),
+            &mut probes,
+            local.node_id(),
+            peer.node_id(),
+            &[Candidate {
+                kind: CandidateKind::Stun,
+                addr: deaf_addr,
+            }],
+            0,
+            NatClass::Eim,
+            NatClass::Edm,
+            config.clone(),
+        )
+        .await
+        .expect_err("nothing answers, so no path can be found")
     }
 
     /// Two magic sockets on loopback must find each other through their own
