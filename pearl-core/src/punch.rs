@@ -19,13 +19,13 @@ use crate::probe::{Candidate, CandidateKind, NatClass};
 const RECV_BUFFER_LEN: usize = 1_200;
 const MAX_PEER_REFLEXIVE_CANDIDATES: usize = 16;
 const MIN_GUESSED_PORT: u16 = 1_024;
-/// How many paced guesses one wake-up may release at once.
+/// How many paced probes one wake-up may release at once, on either side.
 ///
 /// Large enough that timer granularity cannot starve the schedule — the gap
-/// between guesses is a couple of milliseconds, which is the same order as the
+/// between probes is a couple of milliseconds, which is the same order as the
 /// timer's own resolution — and small enough that the traffic never looks like
 /// the burst that started this.
-const MAX_GUESS_BATCH: usize = 8;
+const MAX_PACED_BATCH: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SessionId([u8; 8]);
@@ -530,6 +530,20 @@ fn birthday_role(local: NatClass, peer: NatClass) -> Option<BirthdayRole> {
     }
 }
 
+/// How many times the whole set of mappings is refreshed inside the window.
+///
+/// The two are configured separately, so this recovers the round count the
+/// window implies rather than adding a third setting that could disagree with
+/// them.
+fn rounds_in(window: Duration, interval: Duration) -> usize {
+    if interval.is_zero() {
+        return 1;
+    }
+    usize::try_from(window.as_nanos() / interval.as_nanos())
+        .unwrap_or(usize::MAX)
+        .max(1)
+}
+
 async fn birthday_edm(
     puncher: &mut Puncher<'_>,
     candidates: &[Candidate],
@@ -568,9 +582,12 @@ async fn birthday_edm_with_sockets(
     config: &PunchConfig,
     diagnostics: &mut PunchDiagnostics,
 ) -> Result<PunchOutcome, PunchError> {
+    if sockets.is_empty() || targets.is_empty() {
+        return Err(PunchError::Timeout(*diagnostics));
+    }
+
     let started = Instant::now();
     let deadline = started + config.birthday_duration;
-    let mut next_round = started;
     let mut sent = HashMap::<u64, SentProbe>::new();
     let mut reciprocal_sources = HashSet::new();
     let mut receive = RoundRobinReceive::default();
@@ -578,24 +595,56 @@ async fn birthday_edm_with_sockets(
     let mut selection = Selection::new(&candidates, config);
     let mut peer_reflexive_count = 0;
 
+    // Every probe of the phase owns an instant, the same shape the guessing
+    // side uses. Firing all the sockets back to back once a round put a few
+    // hundred packets on the wire from one address in an instant, sixteen
+    // times over. That is the direction of this pair that actually delivers —
+    // a field run had the peer answer a probe of ours and declare the path
+    // ready, while not one of its own guesses ever landed here — and it
+    // delivered four packets in roughly four thousand. Pacing the side that
+    // works was the half of this fix that got left out.
+    //
+    // The volume is unchanged, and the sockets are walked in order, so a full
+    // sweep still finishes inside the first round and every mapping exists as
+    // early as it did before.
+    let socket_count = sockets.len();
+    let rounds = rounds_in(config.birthday_duration, config.birthday_round_interval);
+    let total = socket_count
+        .saturating_mul(targets.len())
+        .saturating_mul(rounds);
+    let pace = config
+        .birthday_duration
+        .checked_div(u32::try_from(total).unwrap_or(u32::MAX).max(1))
+        .unwrap_or(config.birthday_duration);
+    let due_at = |index: usize| started + pace * u32::try_from(index).unwrap_or(u32::MAX);
+    let mut fired = 0;
+
     loop {
-        let wake_at = selection.deadline.unwrap_or(deadline).min(next_round);
+        let pending = if fired < total {
+            due_at(fired)
+        } else {
+            deadline
+        };
+        let wake_at = selection.deadline.unwrap_or(deadline).min(pending);
         tokio::select! {
             _ = sleep_until(wake_at) => {
                 let now = Instant::now();
                 if selection.expired(now) || now >= deadline {
                     break;
                 }
-                // Re-send on every round: the mappings stay warm, and the peer
-                // still finds them if its guessing window started late.
-                for (index, socket) in sockets.iter().enumerate() {
-                    for target in targets {
-                        send_birthday_probe(
-                            puncher, socket, index, *target, &mut sent, diagnostics,
-                        ).await;
-                    }
+                // Whatever is due goes out, but never more than a batch at a
+                // time: paying a long debt all at once would put back the very
+                // burst this schedule exists to avoid.
+                let mut released = 0;
+                while fired < total && now >= due_at(fired) && released < MAX_PACED_BATCH {
+                    let index = fired % socket_count;
+                    let target = targets[(fired / socket_count) % targets.len()];
+                    send_birthday_probe(
+                        puncher, &sockets[index], index, target, &mut sent, diagnostics,
+                    ).await;
+                    fired += 1;
+                    released += 1;
                 }
-                next_round = now + config.birthday_round_interval;
             }
             // The peer may still complete an ordinary path while this side
             // works the mapping problem, so the shared socket stays in play.
@@ -856,7 +905,7 @@ async fn birthday_eim_paced(
                 // time: paying a long debt all at once would put back the
                 // burst this pacing exists to avoid.
                 let mut released = 0;
-                while fired < guesses.len() && now >= due_at(fired) && released < MAX_GUESS_BATCH {
+                while fired < guesses.len() && now >= due_at(fired) && released < MAX_PACED_BATCH {
                     send_probe(
                         puncher,
                         guesses[fired],
@@ -1235,6 +1284,112 @@ mod tests {
         assert!(
             pace >= Duration::from_micros(500),
             "{pace:?} between guesses is still a burst"
+        );
+    }
+
+    #[test]
+    fn the_mapping_side_spreads_its_probes_too() {
+        let config = PunchConfig::default();
+        let rounds = rounds_in(config.birthday_duration, config.birthday_round_interval);
+        let total = config.birthday_socket_count * rounds;
+        let pace = config.birthday_duration / total as u32;
+
+        // A whole round of mappings used to leave inside a millisecond. This is
+        // the direction of the pair that actually delivers, so it is the one
+        // that most needs not to look like a flood.
+        assert!(
+            pace >= Duration::from_micros(500),
+            "{pace:?} between probes is still a burst"
+        );
+        // And the sockets are walked in order, so every mapping still exists
+        // within the first round rather than trickling in over the window.
+        assert!(config.birthday_socket_count as u32 * pace <= config.birthday_round_interval);
+    }
+
+    #[test]
+    fn counts_the_rounds_a_window_holds() {
+        assert_eq!(
+            rounds_in(Duration::from_secs(8), Duration::from_millis(500)),
+            16
+        );
+        // A window shorter than one round still gets a round.
+        assert_eq!(
+            rounds_in(Duration::from_millis(100), Duration::from_secs(1)),
+            1
+        );
+        assert_eq!(rounds_in(Duration::from_secs(8), Duration::ZERO), 1);
+    }
+
+    /// The mappings this side opens are what the peer answers, and they used to
+    /// leave in one burst per round. Spreading them must not cost any of them.
+    #[tokio::test]
+    async fn the_mapping_side_pays_its_whole_schedule() {
+        let local = Identity::generate().unwrap();
+        let peer = Identity::generate().unwrap();
+        let socket = MagicSocket::new(SocketSet::bind(0).await.unwrap()).unwrap();
+        let _endpoint = crate::transport::host_endpoint(socket.clone(), &local).unwrap();
+        let mut probes = socket.subscribe(peer.node_id());
+
+        // Counts what arrives and never answers, so the phase runs to its end.
+        let deaf = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let target = SocketAddr::from((Ipv4Addr::LOCALHOST, deaf.local_addr().unwrap().port()));
+        let arrivals = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let counting = tokio::spawn({
+            let arrivals = arrivals.clone();
+            async move {
+                let mut buffer = [0_u8; RECV_BUFFER_LEN];
+                while let Ok((_, source)) = deaf.recv_from(&mut buffer).await {
+                    arrivals.lock().unwrap().push(source);
+                }
+            }
+        });
+
+        const SOCKETS: usize = 16;
+        let mut sockets = Vec::with_capacity(SOCKETS);
+        for _ in 0..SOCKETS {
+            sockets.push(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
+        }
+        let config = PunchConfig {
+            birthday_duration: Duration::from_millis(800),
+            birthday_round_interval: Duration::from_millis(200),
+            ..PunchConfig::default()
+        };
+        let mut diagnostics = PunchDiagnostics::default();
+        let mut puncher = Puncher {
+            socket: &socket,
+            probes: &mut probes,
+            local: local.node_id(),
+            peer: peer.node_id(),
+        };
+        let outcome = birthday_edm_with_sockets(
+            &mut puncher,
+            sockets,
+            &[],
+            &[target],
+            &config,
+            &mut diagnostics,
+        )
+        .await;
+        assert!(outcome.is_err(), "nothing answered, so no path was found");
+        counting.abort();
+
+        let arrivals = arrivals.lock().unwrap();
+        let distinct: HashSet<_> = arrivals.iter().map(SocketAddr::port).collect();
+        assert_eq!(
+            distinct.len(),
+            SOCKETS,
+            "every mapping has to be opened, or the peer's guesses aim at nothing"
+        );
+        // Four rounds of sixteen. A wake-up landing on the deadline can owe the
+        // last batch, which is the schedule ending rather than a probe lost.
+        let expected =
+            SOCKETS * rounds_in(config.birthday_duration, config.birthday_round_interval);
+        assert!(
+            arrivals.len() + MAX_PACED_BATCH >= expected && arrivals.len() <= expected,
+            "{} of {expected} probes arrived",
+            arrivals.len(),
         );
     }
 
