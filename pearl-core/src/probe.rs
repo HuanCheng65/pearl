@@ -1,11 +1,14 @@
 use std::collections::BTreeSet;
 use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use if_addrs::get_if_addrs;
+use quinn::AsyncUdpSocket;
 use serde::{Deserialize, Serialize};
 
+use crate::magicsock::{MagicSocket, StunStream};
 use crate::network::SocketSet;
 use crate::stun;
 
@@ -99,19 +102,83 @@ pub async fn run(options: ProbeOptions) -> io::Result<ProbeReport> {
 pub async fn run_bound(options: ProbeOptions) -> io::Result<BoundProbe> {
     let sockets = SocketSet::bind(options.port).await?;
     let listen_addr = sockets.ipv4().local_addr()?;
+    let report = observe(
+        &mut sockets.ipv4(),
+        &options,
+        listen_addr,
+        sockets.supports_ipv6(),
+    )
+    .await?;
+    Ok(BoundProbe { report, sockets })
+}
+
+/// Re-runs the probe on a session's own socket.
+///
+/// Everything the report claims — the LAN addresses, the public mapping, the
+/// NAT class — is a statement about that socket, so a refresh has to observe
+/// it rather than a scratch socket that would have its own mapping.
+pub async fn run_on_socket(
+    socket: &Arc<MagicSocket>,
+    options: &ProbeOptions,
+) -> io::Result<ProbeReport> {
+    let listen_addr = socket.local_addr()?;
+    let mut stun = MagicStun {
+        socket: socket.clone(),
+        stream: socket.subscribe_stun(),
+    };
+    observe(&mut stun, options, listen_addr, socket.supports_ipv6()).await
+}
+
+/// Drives STUN over the shared session socket.
+struct MagicStun {
+    socket: Arc<MagicSocket>,
+    stream: StunStream,
+}
+
+impl stun::StunSocket for MagicStun {
+    fn is_ipv4(&self) -> bool {
+        // STUN only ever runs over IPv4 here: the mapping being measured is an
+        // IPv4 NAT mapping, and IPv6 candidates come from the interface list.
+        true
+    }
+
+    async fn send(&mut self, payload: &[u8], target: SocketAddr) -> io::Result<()> {
+        self.socket.send_to(target, payload).await
+    }
+
+    async fn recv(&mut self) -> io::Result<(Vec<u8>, SocketAddr)> {
+        self.stream
+            .recv()
+            .await
+            .map(|response| (response.packet, response.source))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "the session socket stopped routing STUN responses",
+                )
+            })
+    }
+}
+
+async fn observe<S: stun::StunSocket>(
+    socket: &mut S,
+    options: &ProbeOptions,
+    listen_addr: SocketAddr,
+    supports_ipv6: bool,
+) -> io::Result<ProbeReport> {
     let interface_ips = interface_addresses()?;
-    let has_global_ipv6 = sockets.supports_ipv6() && interface_ips.iter().any(is_global_ipv6);
+    let has_global_ipv6 = supports_ipv6 && interface_ips.iter().any(is_global_ipv6);
 
     let mut observations = Vec::with_capacity(options.stun_servers.len());
     let mut mapped_addresses = Vec::new();
     let mut timeout_count = 0;
 
-    for server in options.stun_servers {
-        match stun::query(sockets.ipv4(), &server, options.timeout).await {
+    for server in &options.stun_servers {
+        match stun::query(socket, server, options.timeout).await {
             Ok(mapped_addr) => {
                 mapped_addresses.push(mapped_addr);
                 observations.push(StunObservation {
-                    server,
+                    server: server.clone(),
                     mapped_addr: Some(mapped_addr),
                     error: None,
                 });
@@ -125,7 +192,7 @@ pub async fn run_bound(options: ProbeOptions) -> io::Result<BoundProbe> {
             Err(error) => {
                 timeout_count += usize::from(error.is_timeout());
                 observations.push(StunObservation {
-                    server,
+                    server: server.clone(),
                     mapped_addr: None,
                     error: Some(error.to_string()),
                 });
@@ -138,19 +205,25 @@ pub async fn run_bound(options: ProbeOptions) -> io::Result<BoundProbe> {
         mapped_addresses.is_empty() && timeout_count > 0 && timeout_count == observations.len();
     let candidates = collect_candidates(&interface_ips, listen_addr.port(), &mapped_addresses);
 
-    Ok(BoundProbe {
-        report: ProbeReport {
-            listen_addr,
-            candidates,
-            nat: NatProfile {
-                class: nat_class,
-                ip6: has_global_ipv6,
-                udp_blocked,
-            },
-            observations,
+    Ok(ProbeReport {
+        listen_addr,
+        candidates,
+        nat: NatProfile {
+            class: nat_class,
+            ip6: has_global_ipv6,
+            udp_blocked,
         },
-        sockets,
+        observations,
     })
+}
+
+/// Every non-loopback, non-virtual address the machine currently holds.
+///
+/// A session watches this for changes: switching from Wi-Fi to a phone
+/// hotspot, or a VPN coming up, replaces the addresses peers were told about,
+/// and the room has to be told again.
+pub fn local_addresses() -> io::Result<Vec<IpAddr>> {
+    interface_addresses()
 }
 
 fn interface_addresses() -> io::Result<Vec<IpAddr>> {
@@ -332,6 +405,86 @@ mod tests {
         assert!(is_global_ipv6_address("2408:8207::1".parse().unwrap()));
         assert!(!is_global_ipv6_address("fe80::1".parse().unwrap()));
         assert!(!is_global_ipv6_address("fd00::1".parse().unwrap()));
+    }
+
+    /// Re-probing has to work while QUIC owns the socket, which means the
+    /// magic socket must recognise a STUN response and route it aside instead
+    /// of handing it to quinn as a malformed packet.
+    #[tokio::test]
+    async fn reprobes_through_the_socket_quic_is_using() {
+        let server = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let responder = tokio::spawn(async move {
+            let mut packet = [0_u8; 256];
+            let (len, source) = server.recv_from(&mut packet).await.unwrap();
+            assert!(len >= 20, "a binding request is at least a header");
+            let transaction_id: [u8; 12] = packet[8..20].try_into().unwrap();
+            server
+                .send_to(&binding_response(transaction_id, source), source)
+                .await
+                .unwrap();
+        });
+
+        let identity = crate::identity::Identity::generate().unwrap();
+        let socket = MagicSocket::new(SocketSet::bind(0).await.unwrap()).unwrap();
+        let _endpoint = crate::transport::host_endpoint(socket.clone(), &identity).unwrap();
+        let local_port = socket.local_addr().unwrap().port();
+
+        let report = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_on_socket(
+                &socket,
+                &ProbeOptions {
+                    stun_servers: vec![server_addr.to_string()],
+                    success_target: Some(1),
+                    ..ProbeOptions::default()
+                },
+            ),
+        )
+        .await
+        .expect("the response reaches the probe rather than quinn")
+        .unwrap();
+
+        responder.await.unwrap();
+        let mapped = report
+            .observations
+            .first()
+            .and_then(|observation| observation.mapped_addr)
+            .expect("the binding response was parsed");
+        assert_eq!(
+            mapped.port(),
+            local_port,
+            "the mapping belongs to the session's own port",
+        );
+    }
+
+    /// A binding success carrying the source as XOR-MAPPED-ADDRESS.
+    fn binding_response(transaction_id: [u8; 12], source: SocketAddr) -> Vec<u8> {
+        let SocketAddr::V4(source) = source else {
+            panic!("the test server only speaks IPv4");
+        };
+        let cookie = 0x2112_A442_u32;
+        let mut response = vec![0_u8; 32];
+        response[0..2].copy_from_slice(&0x0101_u16.to_be_bytes());
+        response[2..4].copy_from_slice(&12_u16.to_be_bytes());
+        response[4..8].copy_from_slice(&cookie.to_be_bytes());
+        response[8..20].copy_from_slice(&transaction_id);
+        response[20..22].copy_from_slice(&0x0020_u16.to_be_bytes());
+        response[22..24].copy_from_slice(&8_u16.to_be_bytes());
+        response[25] = 0x01;
+        response[26..28].copy_from_slice(&(source.port() ^ (cookie >> 16) as u16).to_be_bytes());
+        for (index, (octet, mask)) in source
+            .ip()
+            .octets()
+            .iter()
+            .zip(cookie.to_be_bytes())
+            .enumerate()
+        {
+            response[28 + index] = octet ^ mask;
+        }
+        response
     }
 
     #[test]

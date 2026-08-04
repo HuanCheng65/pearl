@@ -50,12 +50,26 @@ use crate::network::SocketSet;
 /// limit; overflow drops frames, which the punch protocol already tolerates.
 const PROBE_QUEUE_DEPTH: usize = 256;
 
+/// STUN's magic cookie (RFC 5389 §6). Together with the two zero high bits
+/// that begin every STUN message it separates responses from QUIC cleanly:
+/// a QUIC packet always has one of those bits set.
+const STUN_COOKIE: [u8; 4] = 0x2112_A442_u32.to_be_bytes();
+const STUN_HEADER_LEN: usize = 20;
+const STUN_QUEUE_DEPTH: usize = 16;
+
 /// A probe frame that arrived for a subscribed peer.
 #[derive(Debug, Clone, Copy)]
 pub struct InboundProbe {
     /// Where it came from, in the address family it actually used.
     pub source: SocketAddr,
     pub frame: ProbeFrame,
+}
+
+/// A STUN response that arrived on the session socket.
+#[derive(Debug, Clone)]
+pub struct InboundStun {
+    pub source: SocketAddr,
+    pub packet: Vec<u8>,
 }
 
 #[derive(Debug)]
@@ -92,6 +106,8 @@ impl SocketTable {
 pub struct MagicSocket {
     table: RwLock<SocketTable>,
     subscriptions: Mutex<HashMap<NodeId, Subscription>>,
+    /// At most one STUN reader: only the periodic re-probe uses it.
+    stun: Mutex<Option<mpsc::Sender<InboundStun>>>,
     local_addr: SocketAddr,
     next_receive: AtomicUsize,
     next_subscription: AtomicU64,
@@ -140,6 +156,7 @@ impl MagicSocket {
                 routes: HashMap::new(),
             }),
             subscriptions: Mutex::new(HashMap::new()),
+            stun: Mutex::new(None),
             local_addr,
             next_receive: AtomicUsize::new(0),
             next_subscription: AtomicU64::new(0),
@@ -168,8 +185,52 @@ impl MagicSocket {
         }
     }
 
-    /// Sends a probe frame to `destination` in its native address family.
-    pub fn send_probe(&self, destination: SocketAddr, payload: &[u8]) -> io::Result<()> {
+    /// Routes STUN responses to the returned stream until it drops.
+    ///
+    /// Re-probing has to use this socket rather than a scratch one: a mapping
+    /// observed from a different port says nothing about the port peers
+    /// actually reach.
+    pub fn subscribe_stun(self: &Arc<Self>) -> StunStream {
+        let (sender, receiver) = mpsc::channel(STUN_QUEUE_DEPTH);
+        *self.stun.lock().unwrap_or_else(PoisonError::into_inner) = Some(sender);
+        StunStream {
+            socket: self.clone(),
+            receiver,
+        }
+    }
+
+    /// Sends a datagram to `destination` in its native address family.
+    ///
+    /// A socket reports `WouldBlock` until the runtime has actually observed it
+    /// as writable, which is the normal state for the first moments after
+    /// binding — so a plain `try_send` here would silently drop the opening
+    /// probes of a punch and every packet of a re-probe. Waiting for
+    /// writability costs nothing once the socket is warm, because the poller is
+    /// only built when a send is refused.
+    pub async fn send_to(&self, destination: SocketAddr, payload: &[u8]) -> io::Result<()> {
+        let (socket, destination) = self.route(destination)?;
+        let mut poller: Option<Pin<Box<dyn UdpPoller>>> = None;
+        loop {
+            let result = socket.try_send(&Transmit {
+                destination,
+                ecn: None,
+                contents: payload,
+                segment_size: None,
+                src_ip: None,
+            });
+            match result {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    let poller = poller.get_or_insert_with(|| socket.clone().create_io_poller());
+                    std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx)).await?;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    /// Picks the socket that reaches `destination`, without holding the table
+    /// lock across the send.
+    fn route(&self, destination: SocketAddr) -> io::Result<(Arc<dyn AsyncUdpSocket>, SocketAddr)> {
         let table = self.table.read().unwrap_or_else(PoisonError::into_inner);
         let destination = to_native(destination);
         let index = table.index_for(destination).ok_or_else(|| {
@@ -178,13 +239,7 @@ impl MagicSocket {
                 format!("no socket can reach {destination}"),
             )
         })?;
-        table.sockets[index].socket.try_send(&Transmit {
-            destination,
-            ecn: None,
-            contents: payload,
-            segment_size: None,
-            src_ip: None,
-        })
+        Ok((table.sockets[index].socket.clone(), destination))
     }
 
     /// Takes over a socket that punching opened outside the table and pins
@@ -252,7 +307,9 @@ impl MagicSocket {
     ) -> usize {
         let mut kept = 0;
         for index in 0..received {
-            if self.take_probes(&bufs[index], &meta[index]) {
+            if self.take_probes(&bufs[index], &meta[index])
+                || self.take_stun(&bufs[index], &meta[index])
+            {
                 continue;
             }
             if !ipv6 {
@@ -295,6 +352,25 @@ impl MagicSocket {
         true
     }
 
+    /// Reports whether the datagram was a STUN response, delivering it if so.
+    fn take_stun(&self, buffer: &IoSliceMut<'_>, meta: &RecvMeta) -> bool {
+        if meta.len < STUN_HEADER_LEN || buffer[0] & 0xC0 != 0 || buffer[4..8] != STUN_COOKIE {
+            return false;
+        }
+        let stun = self.stun.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(sender) = stun.as_ref() else {
+            tracing::trace!(source = %meta.addr, "dropped an unexpected STUN response");
+            // Consumed either way: quinn has no use for it and would only log
+            // it as a malformed packet.
+            return true;
+        };
+        let _ = sender.try_send(InboundStun {
+            source: meta.addr,
+            packet: buffer[..meta.len].to_vec(),
+        });
+        true
+    }
+
     fn deliver(&self, source: SocketAddr, frame: ProbeFrame) {
         let subscriptions = self
             .subscriptions
@@ -333,6 +409,29 @@ impl ProbeStream {
 impl Drop for ProbeStream {
     fn drop(&mut self) {
         self.socket.unsubscribe(self.peer, self.id);
+    }
+}
+
+/// STUN responses arriving on the session socket.
+#[derive(Debug)]
+pub struct StunStream {
+    socket: Arc<MagicSocket>,
+    receiver: mpsc::Receiver<InboundStun>,
+}
+
+impl StunStream {
+    pub async fn recv(&mut self) -> Option<InboundStun> {
+        self.receiver.recv().await
+    }
+}
+
+impl Drop for StunStream {
+    fn drop(&mut self) {
+        *self
+            .socket
+            .stun
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
     }
 }
 

@@ -1,4 +1,5 @@
 use std::fmt;
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
@@ -184,8 +185,41 @@ fn parse_address(
     }
 }
 
-pub async fn query(
-    socket: &UdpSocket,
+/// Somewhere a binding request can be sent from and its answer read back.
+///
+/// A mapping is only meaningful for the port it was observed from, so
+/// re-probing an established session has to reuse that session's socket rather
+/// than open a scratch one. That socket is shared with QUIC, which means its
+/// responses arrive through a demultiplexer rather than a plain `recv_from`;
+/// this is what lets both spellings drive the same query code.
+pub trait StunSocket {
+    fn is_ipv4(&self) -> bool;
+    fn send(
+        &mut self,
+        payload: &[u8],
+        target: SocketAddr,
+    ) -> impl Future<Output = io::Result<()>> + Send;
+    fn recv(&mut self) -> impl Future<Output = io::Result<(Vec<u8>, SocketAddr)>> + Send;
+}
+
+impl StunSocket for &UdpSocket {
+    fn is_ipv4(&self) -> bool {
+        self.local_addr().is_ok_and(|address| address.is_ipv4())
+    }
+
+    async fn send(&mut self, payload: &[u8], target: SocketAddr) -> io::Result<()> {
+        UdpSocket::send_to(self, payload, target).await.map(drop)
+    }
+
+    async fn recv(&mut self) -> io::Result<(Vec<u8>, SocketAddr)> {
+        let mut packet = [0_u8; 2048];
+        let (len, source) = self.recv_from(&mut packet).await?;
+        Ok((packet[..len].to_vec(), source))
+    }
+}
+
+pub async fn query<S: StunSocket>(
+    socket: &mut S,
     server: &str,
     request_timeout: Duration,
 ) -> Result<SocketAddr, StunError> {
@@ -194,8 +228,11 @@ pub async fn query(
         .map_err(|_| StunError::Timeout)?
 }
 
-async fn query_within_deadline(socket: &UdpSocket, server: &str) -> Result<SocketAddr, StunError> {
-    let socket_is_ipv4 = socket.local_addr()?.is_ipv4();
+async fn query_within_deadline<S: StunSocket>(
+    socket: &mut S,
+    server: &str,
+) -> Result<SocketAddr, StunError> {
+    let socket_is_ipv4 = socket.is_ipv4();
     let address = lookup_host(server)
         .await
         .map_err(StunError::Io)?
@@ -204,19 +241,21 @@ async fn query_within_deadline(socket: &UdpSocket, server: &str) -> Result<Socke
     query_address(socket, address).await
 }
 
-async fn query_address(socket: &UdpSocket, server: SocketAddr) -> Result<SocketAddr, StunError> {
+async fn query_address<S: StunSocket>(
+    socket: &mut S,
+    server: SocketAddr,
+) -> Result<SocketAddr, StunError> {
     let transaction_id = rand::random::<[u8; 12]>();
     socket
-        .send_to(&binding_request(transaction_id), server)
+        .send(&binding_request(transaction_id), server)
         .await?;
 
-    let mut packet = [0_u8; 2048];
     loop {
-        let (len, source) = socket.recv_from(&mut packet).await?;
+        let (packet, source) = socket.recv().await?;
         if source != server {
             continue;
         }
-        match parse_binding_response(&packet[..len], transaction_id) {
+        match parse_binding_response(&packet, transaction_id) {
             Err(StunError::TransactionMismatch) => continue,
             result => return result,
         }

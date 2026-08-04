@@ -369,7 +369,8 @@ async fn direct_window(
                             path_for_candidate(candidate),
                             &mut sent,
                             diagnostics,
-                        );
+                        )
+                        .await;
                     }
                     let interval = if now.duration_since(started) < config.fast_phase {
                         config.fast_interval
@@ -391,7 +392,8 @@ async fn direct_window(
                     candidates,
                     &mut peer_reflexive_count,
                     diagnostics,
-                );
+                )
+                .await;
             }
         }
     }
@@ -499,7 +501,8 @@ async fn birthday_edm_with_sockets(
                     &mut candidates,
                     &mut peer_reflexive_count,
                     diagnostics,
-                );
+                )
+                .await;
             }
             received = receive.next(&sockets) => {
                 let (index, length, source) = received?;
@@ -701,7 +704,8 @@ async fn birthday_eim_with_rounds(
                             PathKind::Punched,
                             &mut sent,
                             diagnostics,
-                        );
+                        )
+                        .await;
                         diagnostics.birthday_guesses += 1;
                     }
                     rounds_sent += 1;
@@ -720,7 +724,8 @@ async fn birthday_eim_with_rounds(
                     candidates,
                     &mut peer_reflexive_count,
                     diagnostics,
-                );
+                )
+                .await;
             }
         }
     }
@@ -783,7 +788,7 @@ fn server_clock_delta_ms(start_at_unix_ms: u64) -> i64 {
     }
 }
 
-fn send_probe(
+async fn send_probe(
     puncher: &Puncher<'_>,
     address: SocketAddr,
     path: PathKind,
@@ -792,7 +797,12 @@ fn send_probe(
 ) {
     let transaction_id = rand::random::<u64>();
     let frame = ProbeFrame::ping(puncher.local, puncher.peer, transaction_id);
-    if puncher.socket.send_probe(address, &frame.encode()).is_ok() {
+    if puncher
+        .socket
+        .send_to(address, &frame.encode())
+        .await
+        .is_ok()
+    {
         count_sent(diagnostics, address);
         sent.insert(
             transaction_id,
@@ -806,7 +816,7 @@ fn send_probe(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn handle_probe(
+async fn handle_probe(
     puncher: &Puncher<'_>,
     inbound: InboundProbe,
     sent: &mut HashMap<u64, SentProbe>,
@@ -834,7 +844,8 @@ fn handle_probe(
             diagnostics.valid_ping += 1;
             if puncher
                 .socket
-                .send_probe(source, &frame.pong(puncher.local).encode())
+                .send_to(source, &frame.pong(puncher.local).encode())
+                .await
                 .is_ok()
             {
                 count_sent(diagnostics, source);
@@ -857,7 +868,8 @@ fn handle_probe(
                     path_for_candidate(&candidate),
                     sent,
                     diagnostics,
-                );
+                )
+                .await;
                 tracing::debug!(%source, "learned a peer-reflexive candidate");
                 candidates.push(candidate);
                 *peer_reflexive_count += 1;

@@ -1,13 +1,14 @@
 use std::collections::HashSet;
 use std::future::Future;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use tokio::task::JoinSet;
-use tokio::time::{Instant, sleep_until, timeout, timeout_at};
+use tokio::time::{Instant, sleep_until, timeout};
 
 use crate::auth::{AuthenticationMode, GuestAuthentication};
 use crate::identity::{Identity, NodeId};
@@ -24,6 +25,9 @@ const SIGNAL_IDLE_HEARTBEAT: Duration = Duration::from_secs(30);
 const REJECTED_GUEST_CLOSE_CODE: u32 = 1;
 /// How long a rejected guest gets to read why before its connection goes away.
 const REJECTION_GRACE: Duration = Duration::from_secs(1);
+/// How often the machine's addresses are compared against what the room was
+/// told. Cheap enough to run often, since it is one syscall.
+const ADDRESS_CHECK_INTERVAL: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone)]
 pub struct SessionOptions {
@@ -151,6 +155,7 @@ where
             socket,
             endpoint: &endpoint,
             report,
+            probe: options.session.probe.clone(),
             room_secret: invite.room_secret(),
             minecraft: SocketAddr::from((Ipv4Addr::LOCALHOST, options.minecraft_port)),
             allow_code_only: options.allow_code_only,
@@ -168,9 +173,84 @@ struct HostSession<'a> {
     socket: Arc<MagicSocket>,
     endpoint: &'a quinn::Endpoint,
     report: ProbeReport,
+    probe: ProbeOptions,
     room_secret: crate::invite::RoomSecret,
     minecraft: SocketAddr,
     allow_code_only: bool,
+}
+
+/// Notices the machine's addresses changing and re-probes when they do.
+///
+/// Switching networks — Wi-Fi to a hotspot, a VPN coming up, a lease
+/// changing — invalidates every candidate the room was told about. Nothing
+/// announces that, so it has to be observed, and the fresh probe has to run on
+/// the session's own socket: a mapping measured from any other port is a
+/// mapping no peer can use.
+struct AddressWatch {
+    socket: Arc<MagicSocket>,
+    options: ProbeOptions,
+    known: Vec<IpAddr>,
+    next_check: Instant,
+    refresh: JoinSet<io::Result<ProbeReport>>,
+}
+
+impl AddressWatch {
+    fn new(socket: Arc<MagicSocket>, options: ProbeOptions) -> Self {
+        Self {
+            socket,
+            options,
+            known: probe::local_addresses().unwrap_or_default(),
+            next_check: Instant::now() + ADDRESS_CHECK_INTERVAL,
+            refresh: JoinSet::new(),
+        }
+    }
+
+    /// Starts a re-probe if the addresses moved since the last look.
+    fn tick(&mut self) {
+        self.next_check = Instant::now() + ADDRESS_CHECK_INTERVAL;
+        let Ok(addresses) = probe::local_addresses() else {
+            return;
+        };
+        if addresses == self.known {
+            return;
+        }
+        tracing::info!(
+            before = self.known.len(),
+            after = addresses.len(),
+            "local addresses changed; re-probing",
+        );
+        self.known = addresses;
+        // One at a time: a flapping interface must not stack up STUN queries.
+        if self.refresh.is_empty() {
+            let socket = self.socket.clone();
+            let options = self.options.clone();
+            self.refresh
+                .spawn(async move { probe::run_on_socket(&socket, &options).await });
+        }
+    }
+}
+
+/// Publishes a refreshed probe and hands it back to the caller.
+async fn publish_refresh(
+    joined: std::result::Result<io::Result<ProbeReport>, tokio::task::JoinError>,
+    signal: &mut Option<SignalSession>,
+) -> Option<ProbeReport> {
+    match joined {
+        Ok(Ok(report)) => {
+            if let Some(client) = signal.as_mut() {
+                let _ = client.publish(&report.candidates, &report.nat).await;
+            }
+            Some(report)
+        }
+        Ok(Err(error)) => {
+            tracing::warn!("could not re-probe after an address change: {error}");
+            None
+        }
+        Err(error) => {
+            tracing::warn!("the re-probe task panicked: {error}");
+            None
+        }
+    }
 }
 
 /// Runs the room until the QUIC endpoint fails.
@@ -180,7 +260,7 @@ struct HostSession<'a> {
 /// guest that fails to punch, presents the wrong secret, or drops out is
 /// reported and forgotten while the rest keep playing.
 async fn serve_guests<F>(
-    session: HostSession<'_>,
+    mut session: HostSession<'_>,
     signal: SignalSession,
     emit: &mut F,
 ) -> Result<()>
@@ -196,6 +276,7 @@ where
     let mut handshakes = JoinSet::new();
     let mut tunnels = JoinSet::new();
     let mut heartbeat = Instant::now() + SIGNAL_IDLE_HEARTBEAT;
+    let mut addresses = AddressWatch::new(session.socket.clone(), session.probe.clone());
 
     loop {
         tokio::select! {
@@ -312,6 +393,16 @@ where
                 heartbeat = Instant::now() + SIGNAL_IDLE_HEARTBEAT;
                 if let Some(client) = signal.as_mut() {
                     let _ = client.ping().await;
+                }
+            }
+            _ = sleep_until(addresses.next_check) => addresses.tick(),
+            Some(joined) = addresses.refresh.join_next() => {
+                if let Some(report) = publish_refresh(joined, &mut signal).await {
+                    emit(SessionEvent::NetworkReady {
+                        listen_addr: report.listen_addr,
+                        nat: report.nat.clone(),
+                    });
+                    session.report = report;
                 }
             }
         }
@@ -536,7 +627,8 @@ where
     });
 
     let proxy = tunnel::run_guest_proxy(connection, listener);
-    let result = run_established(signal, proxy).await;
+    let result =
+        run_established(signal, socket.clone(), options.session.probe.clone(), proxy).await;
     endpoint.close(quinn::VarInt::from_u32(0), b"Pearl guest stopped");
     result
 }
@@ -660,14 +752,19 @@ async fn punch_peer(
     })
 }
 
-async fn run_established<F>(signal: Option<SignalSession>, tunnel: F) -> Result<()>
+async fn run_established<F>(
+    signal: Option<SignalSession>,
+    socket: Arc<MagicSocket>,
+    probe_options: ProbeOptions,
+    tunnel: F,
+) -> Result<()>
 where
     F: Future<Output = Result<()>>,
 {
     let Some(signal) = signal else {
         return tunnel.await;
     };
-    let maintenance = maintain_signal(signal);
+    let maintenance = maintain_signal(signal, socket, probe_options);
     tokio::pin!(maintenance);
     tokio::pin!(tunnel);
 
@@ -677,16 +774,33 @@ where
     }
 }
 
-async fn maintain_signal(mut signal: SignalSession) {
+/// Keeps the guest's room membership alive and its addresses current.
+async fn maintain_signal(
+    signal: SignalSession,
+    socket: Arc<MagicSocket>,
+    probe_options: ProbeOptions,
+) {
+    let mut signal = Some(signal);
+    let mut addresses = AddressWatch::new(socket, probe_options);
+    let mut heartbeat = Instant::now() + SIGNAL_IDLE_HEARTBEAT;
     loop {
-        let deadline = Instant::now() + SIGNAL_IDLE_HEARTBEAT;
-        match timeout_at(deadline, signal.next()).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(_)) => return,
-            Err(_) => {
-                if signal.ping().await.is_err() {
-                    return;
+        tokio::select! {
+            message = next_signal_message(&mut signal) => {
+                heartbeat = Instant::now() + SIGNAL_IDLE_HEARTBEAT;
+                if let Err(error) = message {
+                    tracing::warn!("the room is no longer reachable through signaling: {error:#}");
+                    signal = None;
                 }
+            }
+            _ = sleep_until(heartbeat) => {
+                heartbeat = Instant::now() + SIGNAL_IDLE_HEARTBEAT;
+                if let Some(client) = signal.as_mut() {
+                    let _ = client.ping().await;
+                }
+            }
+            _ = sleep_until(addresses.next_check) => addresses.tick(),
+            Some(joined) = addresses.refresh.join_next() => {
+                publish_refresh(joined, &mut signal).await;
             }
         }
     }
