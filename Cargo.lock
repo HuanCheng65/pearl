@@ -921,6 +921,7 @@ name = "pearl-core"
 version = "0.1.3"
 dependencies = [
  "anyhow",
+ "bytes",
  "data-encoding",
  "directories",
  "futures-util",

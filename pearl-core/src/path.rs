@@ -78,6 +78,17 @@ impl Default for PathConfig {
     }
 }
 
+/// A path the session learned about after the punch was over.
+///
+/// Forwarded paths arrive this way: a third node reports that it is willing to
+/// carry packets to this peer, which can happen long after direct probing gave
+/// up.
+#[derive(Debug, Clone, Copy)]
+pub struct Discovered {
+    pub addr: SocketAddr,
+    pub kind: PathKind,
+}
+
 /// What the path layer tells the session about.
 #[derive(Debug, Clone)]
 pub enum PathUpdate {
@@ -180,20 +191,38 @@ struct Prober<'a> {
     config: &'a PathConfig,
 }
 
+/// One peer's half of the path layer: who it is, how it reaches the network,
+/// and where its news goes.
+pub struct PathTask {
+    pub socket: Arc<MagicSocket>,
+    pub probes: ProbeStream,
+    pub local: NodeId,
+    pub peer: NodeId,
+    /// The path the punch settled on, or the only one a forwarding node
+    /// offered. Whatever it is, traffic starts there.
+    pub established: PunchOutcome,
+    pub config: PathConfig,
+    pub updates: mpsc::Sender<(NodeId, PathUpdate)>,
+    /// Paths found after the punch was over, such as a forwarded one.
+    pub discovered: mpsc::Receiver<Discovered>,
+}
+
 /// Keeps one peer's paths healthy until it becomes unreachable or the session
 /// drops its probe stream.
 ///
 /// Updates carry the peer they belong to, so a host running one of these per
 /// guest can feed them all into a single loop.
-pub async fn maintain(
-    socket: Arc<MagicSocket>,
-    mut probes: ProbeStream,
-    local: NodeId,
-    peer: NodeId,
-    established: PunchOutcome,
-    config: PathConfig,
-    updates: mpsc::Sender<(NodeId, PathUpdate)>,
-) {
+pub async fn maintain(task: PathTask) {
+    let PathTask {
+        socket,
+        mut probes,
+        local,
+        peer,
+        established,
+        config,
+        updates,
+        mut discovered,
+    } = task;
     let established = &established;
     let started = Instant::now();
     let mut paths = initial_paths(established, started, &config);
@@ -258,6 +287,15 @@ pub async fn maintain(
             inbound = probes.recv() => {
                 let Some(inbound) = inbound else { return };
                 receive(&prober, inbound, &mut paths, &mut sent, &mut learned).await;
+            }
+            Some(found) = discovered.recv() => {
+                if !paths.iter().any(|path| path.addr == found.addr) {
+                    tracing::info!(%peer, addr = %found.addr, kind = ?found.kind, "a new path to try");
+                    paths.push(Path::new(found.addr, found.kind, Instant::now()));
+                    // Something changed about the network, so look again at
+                    // everything rather than only at the newcomer.
+                    explore_until = Instant::now() + config.explore_for;
+                }
             }
         }
     }

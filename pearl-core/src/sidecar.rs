@@ -509,6 +509,7 @@ fn session_event_json(event: &SessionEvent) -> Value {
             }),
         ),
         SessionEvent::PathLost { peer } => peer_state(peer, "path_lost", json!({})),
+        SessionEvent::RelayedPath { peer } => peer_state(peer, "via", json!({})),
         SessionEvent::PathSwitchCost {
             peer,
             lost_packets,

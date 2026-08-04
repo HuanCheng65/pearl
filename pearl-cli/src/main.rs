@@ -320,6 +320,9 @@ fn print_session_event(event: SessionEvent) {
         SessionEvent::PathLost { peer } => {
             println!("Path lost        {peer} · looking for another way through")
         }
+        SessionEvent::RelayedPath { peer } => {
+            println!("Relayed path     {peer} · carried by another player in the room")
+        }
         SessionEvent::PathSwitchCost {
             peer,
             lost_packets,

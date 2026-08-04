@@ -47,7 +47,7 @@ use std::collections::HashMap;
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::task::{Context, Poll};
 
@@ -84,6 +84,13 @@ const VIRTUAL_PORT: u16 = 41_641;
 /// legitimately uses a handful; the bound stops anyone who can forge a probe
 /// frame from growing the table without limit.
 const MAX_PEER_ADDRESSES: usize = 16;
+/// Forwarded paths get addresses too, out of an adjacent reserved block, so
+/// that a path carried by a third node is still just an address to everything
+/// above this layer.
+const RELAY_PREFIX: u8 = 241;
+/// Packets waiting to come in through a forwarding link. Overflow drops, which
+/// is what a UDP socket would do with the same burst.
+const INJECT_QUEUE_DEPTH: usize = 256;
 
 /// A probe frame that arrived for a subscribed peer.
 #[derive(Debug, Clone, Copy)]
@@ -203,19 +210,45 @@ impl PeerTable {
     }
 }
 
+/// Somewhere to hand a datagram that is not a UDP socket.
+///
+/// A forwarding path reaches its peer through a third node's QUIC connection
+/// rather than through a socket of ours. Giving it this shape means the rest of
+/// Pearl — probing, path ranking, QUIC itself — never has to know the
+/// difference: a forwarded path is an address like any other.
+pub trait RelayLink: std::fmt::Debug + Send + Sync {
+    /// Sends one packet. Non-blocking, and free to drop under backpressure —
+    /// exactly what a UDP socket does, and what the layers above already expect.
+    fn send(&self, payload: &[u8]) -> io::Result<()>;
+}
+
+/// A packet that arrived through something other than a socket.
+#[derive(Debug)]
+struct Injected {
+    source: SocketAddr,
+    packet: Vec<u8>,
+}
+
 #[derive(Debug)]
 pub struct MagicSocket {
     table: RwLock<SocketTable>,
     peers: RwLock<PeerTable>,
+    /// Synthetic address to the forwarding link that serves it.
+    relays: RwLock<HashMap<SocketAddr, Arc<dyn RelayLink>>>,
     subscriptions: Mutex<HashMap<NodeId, Subscription>>,
     /// At most one STUN reader: only the periodic re-probe uses it.
     stun: Mutex<Option<mpsc::Sender<InboundStun>>>,
+    /// Packets arriving through a forwarding link, waiting to be handed to the
+    /// same receive path as everything else.
+    injected: mpsc::Sender<Injected>,
+    inbox: Mutex<mpsc::Receiver<Injected>>,
     local_addr: SocketAddr,
     /// Whether quinn was handed an IPv6 local address, and therefore expects
     /// every address it sees from this socket in IPv6 form.
     ipv6_view: bool,
     next_receive: AtomicUsize,
     next_subscription: AtomicU64,
+    next_relay: AtomicU32,
     driven: AtomicBool,
 }
 
@@ -254,6 +287,7 @@ impl MagicSocket {
             dual_stack = ipv6_primary.is_some(),
             "magic socket ready"
         );
+        let (injected, inbox) = mpsc::channel(INJECT_QUEUE_DEPTH);
         Ok(Arc::new(Self {
             table: RwLock::new(SocketTable {
                 sockets: bound,
@@ -261,14 +295,87 @@ impl MagicSocket {
                 routes: HashMap::new(),
             }),
             peers: RwLock::new(PeerTable::default()),
+            relays: RwLock::new(HashMap::new()),
             subscriptions: Mutex::new(HashMap::new()),
             stun: Mutex::new(None),
+            injected,
+            inbox: Mutex::new(inbox),
             ipv6_view: local_addr.is_ipv6(),
             local_addr,
             next_receive: AtomicUsize::new(0),
             next_subscription: AtomicU64::new(0),
+            next_relay: AtomicU32::new(0),
             driven: AtomicBool::new(false),
         }))
+    }
+
+    /// Registers a forwarding link and returns the address that now stands for
+    /// it. Probing, ranking and QUIC all address it like any other path.
+    pub fn add_relay(&self, link: Arc<dyn RelayLink>) -> SocketAddr {
+        let index = self.next_relay.fetch_add(1, Ordering::Relaxed) + 1;
+        let octets = index.to_be_bytes();
+        let address = SocketAddr::from((
+            [RELAY_PREFIX, octets[1], octets[2], octets[3]],
+            VIRTUAL_PORT,
+        ));
+        self.relays
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(address, link);
+        address
+    }
+
+    /// Retires a forwarding link. Sends to its address are dropped afterwards,
+    /// which the path layer sees as a path that stopped answering.
+    pub fn remove_relay(&self, address: SocketAddr) {
+        self.relays
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&address);
+    }
+
+    /// Feeds a packet that arrived through a forwarding link into the ordinary
+    /// receive path, so it is demultiplexed exactly like one off a socket.
+    pub fn inject(&self, source: SocketAddr, packet: &[u8]) {
+        if self
+            .injected
+            .try_send(Injected {
+                source,
+                packet: packet.to_vec(),
+            })
+            .is_err()
+        {
+            tracing::debug!(%source, "dropped a forwarded packet: the receive path is behind");
+        }
+    }
+
+    fn relay_link(&self, destination: SocketAddr) -> Option<Arc<dyn RelayLink>> {
+        if !is_relay(destination) {
+            return None;
+        }
+        self.relays
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&destination)
+            .cloned()
+    }
+
+    /// Hands a datagram to a forwarding link, splitting a batched send back
+    /// into the packets it was made of.
+    fn send_relayed(
+        link: &Arc<dyn RelayLink>,
+        contents: &[u8],
+        segment_size: Option<usize>,
+    ) -> io::Result<()> {
+        match segment_size {
+            Some(size) if size > 0 && size < contents.len() => {
+                for segment in contents.chunks(size) {
+                    link.send(segment)?;
+                }
+                Ok(())
+            }
+            _ => link.send(contents),
+        }
     }
 
     /// Reserves the address QUIC will use for `peer` for the whole session.
@@ -387,6 +494,9 @@ impl MagicSocket {
     /// writability costs nothing once the socket is warm, because the poller is
     /// only built when a send is refused.
     pub async fn send_to(&self, destination: SocketAddr, payload: &[u8]) -> io::Result<()> {
+        if let Some(link) = self.relay_link(to_native(destination)) {
+            return link.send(payload);
+        }
         let (socket, destination) = self.route(destination)?;
         let mut poller: Option<Pin<Box<dyn UdpPoller>>> = None;
         loop {
@@ -508,6 +618,37 @@ impl MagicSocket {
                 to_native_ip(ip)
             }
         });
+    }
+
+    /// Takes one packet out of the forwarding inbox, if there is one.
+    ///
+    /// Pending here has to leave a waker registered, which `poll_recv` does:
+    /// the channel registers one before it reports pending, so a forwarded
+    /// packet still wakes the endpoint driver even while every socket is quiet.
+    fn poll_injected(
+        &self,
+        cx: &mut Context,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+    ) -> Poll<usize> {
+        if bufs.is_empty() || meta.is_empty() {
+            return Poll::Pending;
+        }
+        let mut inbox = self.inbox.lock().unwrap_or_else(PoisonError::into_inner);
+        let Poll::Ready(Some(packet)) = inbox.poll_recv(cx) else {
+            return Poll::Pending;
+        };
+        drop(inbox);
+        let length = packet.packet.len().min(bufs[0].len());
+        bufs[0][..length].copy_from_slice(&packet.packet[..length]);
+        meta[0] = RecvMeta {
+            addr: packet.source,
+            len: length,
+            stride: length,
+            ecn: None,
+            dst_ip: None,
+        };
+        Poll::Ready(self.demultiplex(bufs, meta, 1))
     }
 
     /// Splits a received batch into probe frames, which are routed to the path
@@ -681,9 +822,14 @@ fn map_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
-/// Whether an address belongs to the reserved range this layer hands out.
+/// Whether an address is the stable one this layer gave a peer.
 fn is_virtual(address: SocketAddr) -> bool {
     matches!(address.ip(), IpAddr::V4(ip) if ip.octets()[0] == VIRTUAL_PREFIX)
+}
+
+/// Whether an address stands for a forwarding link rather than a socket.
+fn is_relay(address: SocketAddr) -> bool {
+    matches!(address.ip(), IpAddr::V4(ip) if ip.octets()[0] == RELAY_PREFIX)
 }
 
 impl AsyncUdpSocket for MagicSocket {
@@ -704,6 +850,9 @@ impl AsyncUdpSocket for MagicSocket {
             tracing::trace!(destination = %transmit.destination, "dropped a datagram: no path");
             return Ok(());
         };
+        if let Some(link) = self.relay_link(destination) {
+            return Self::send_relayed(&link, transmit.contents, transmit.segment_size);
+        }
         let table = self.table.read().unwrap_or_else(PoisonError::into_inner);
         let index = table.index_for(destination).ok_or_else(|| {
             io::Error::new(
@@ -733,6 +882,11 @@ impl AsyncUdpSocket for MagicSocket {
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
+        // Forwarded packets first: they are rare, and taking them here means
+        // they go through exactly the same demultiplexing as everything else.
+        if let Poll::Ready(received) = self.poll_injected(cx, bufs, meta) {
+            return Poll::Ready(Ok(received));
+        }
         let table = self.table.read().unwrap_or_else(PoisonError::into_inner);
         let count = table.sockets.len();
         // Rotate which socket gets the first look so a busy path cannot starve

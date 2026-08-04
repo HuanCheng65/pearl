@@ -15,9 +15,10 @@ use crate::gamelog::{self, MinecraftTarget};
 use crate::identity::{Identity, NodeId};
 use crate::invite::{Invite, RoomPassword};
 use crate::magicsock::{MagicSocket, ProbeStream};
-use crate::path::{PathConfig, PathUpdate};
+use crate::path::{Discovered, PathConfig, PathUpdate};
 use crate::probe::{NatProfile, ProbeOptions, ProbeReport};
 use crate::punch::{PathKind, PunchConfig, PunchOutcome, SessionId};
+use crate::relay::{PeerServices, Relay, RelayClient};
 use crate::signal::{Peer, ServerMessage, SignalRole, SignalSession, create_room, signal_error};
 use crate::{lan, path, probe, punch, transport, tunnel};
 
@@ -44,6 +45,8 @@ const ADDRESS_CHECK_INTERVAL: Duration = Duration::from_secs(15);
 const SWITCH_MEASUREMENT: Duration = Duration::from_secs(2);
 /// Room for a path update per peer plus the churn of a network change.
 const PATH_UPDATE_QUEUE: usize = 32;
+/// A peer learns of a handful of forwarded paths at most.
+const PATH_DISCOVERY_QUEUE: usize = 8;
 
 #[derive(Debug, Clone)]
 pub struct SessionOptions {
@@ -162,6 +165,12 @@ pub enum SessionEvent {
     WatchingGameLog {
         path: PathBuf,
     },
+    /// A third node in the room is carrying this peer's packets, because no
+    /// direct path could be found. It works, but it spends that node's
+    /// bandwidth and adds its round trip.
+    RelayedPath {
+        peer: NodeId,
+    },
     /// The guest's tunnel is being announced to the local network, so the
     /// room appears in the game's own multiplayer list.
     AnnouncedToLan {
@@ -228,6 +237,7 @@ where
 
     let result = serve_guests(
         HostSession {
+            relay: Relay::new(identity.node_id()),
             identity,
             socket,
             endpoint: &endpoint,
@@ -247,6 +257,10 @@ where
 struct HostSession<'a> {
     identity: Identity,
     socket: Arc<MagicSocket>,
+    /// The forwarding this node does for others. A room's guests reach each
+    /// other through the host, so the host is the node best placed to carry a
+    /// path for a guest that cannot punch to another one.
+    relay: Arc<Relay>,
     endpoint: &'a quinn::Endpoint,
     report: ProbeReport,
     probe: ProbeOptions,
@@ -361,6 +375,11 @@ where
     let (path_updates, mut path_reports) = tokio::sync::mpsc::channel(PATH_UPDATE_QUEUE);
     let mut connections: std::collections::HashMap<NodeId, quinn::Connection> =
         std::collections::HashMap::new();
+    let mut clients: std::collections::HashMap<NodeId, Arc<RelayClient>> =
+        std::collections::HashMap::new();
+    let (relay_paths, mut relayed) = tokio::sync::mpsc::channel(PATH_UPDATE_QUEUE);
+    let mut discoveries: std::collections::HashMap<NodeId, tokio::sync::mpsc::Sender<Discovered>> =
+        std::collections::HashMap::new();
     let mut costs = JoinSet::new();
     let mut heartbeat = Instant::now() + SIGNAL_IDLE_HEARTBEAT;
     let mut addresses = AddressWatch::new(session.socket.clone(), session.probe.clone());
@@ -436,15 +455,18 @@ where
                         report_path(&mut signal, report.peer, Some(&outcome), None).await;
                         // The punch found a path; from here the path layer
                         // keeps it, and keeps looking for a better one.
-                        paths.spawn(path::maintain(
-                            session.socket.clone(),
-                            report.probes,
-                            session.identity.node_id(),
-                            report.peer,
-                            outcome,
-                            PathConfig::default(),
-                            path_updates.clone(),
-                        ));
+                        let (found, discovered) = tokio::sync::mpsc::channel(PATH_DISCOVERY_QUEUE);
+                        discoveries.insert(report.peer, found);
+                        paths.spawn(path::maintain(path::PathTask {
+                            socket: session.socket.clone(),
+                            probes: report.probes,
+                            local: session.identity.node_id(),
+                            peer: report.peer,
+                            established: outcome,
+                            config: PathConfig::default(),
+                            updates: path_updates.clone(),
+                            discovered,
+                        }));
                     }
                     Err(error) => {
                         let detail = format!("{error:#}");
@@ -463,6 +485,26 @@ where
                     update,
                     emit,
                 );
+            }
+            Some((peer, address)) = relayed.recv() => {
+                // A third node is now carrying packets to a peer this side
+                // could not reach directly. Treat it as any other path: probe
+                // it, and let the path layer decide whether it works.
+                let adopted = adopt_relayed_path(
+                    RelayedPath {
+                        socket: &session.socket,
+                        local: session.identity.node_id(),
+                        peer,
+                        address,
+                    },
+                    &mut discoveries,
+                    &mut paths,
+                    &path_updates,
+                )
+                .await;
+                if adopted {
+                    emit(SessionEvent::RelayedPath { peer });
+                }
             }
             Some(joined) = costs.join_next() => {
                 if let Ok(cost) = joined {
@@ -483,10 +525,24 @@ where
                             peer: authenticated.node_id,
                         });
                         connections.insert(authenticated.node_id, connection.clone());
+                        // The guest can now be one end of a forwarded path, and
+                        // can carry one for someone else.
+                        session.relay.add_peer(authenticated.node_id, connection.clone());
+                        let services = PeerServices {
+                            peer: authenticated.node_id,
+                            relay: session.relay.clone(),
+                            client: RelayClient::new(
+                                connection.clone(),
+                                session.socket.clone(),
+                                relay_paths.clone(),
+                            ),
+                        };
+                        clients.insert(authenticated.node_id, services.client.clone());
                         tunnels.spawn(tunnel_task(
                             authenticated.node_id,
                             connection,
                             session.minecraft.clone(),
+                            services,
                         ));
                     }
                     Err(error) => {
@@ -513,6 +569,12 @@ where
             Some(joined) = tunnels.join_next() => {
                 let exit = joined.context("guest tunnel task panicked")?;
                 connections.remove(&exit.peer);
+                // A route through a peer that has gone is a route to nowhere.
+                session.relay.remove_peer(exit.peer);
+                if let Some(client) = clients.remove(&exit.peer) {
+                    client.close();
+                }
+                discoveries.remove(&exit.peer);
                 // The peer keeps its virtual address: a guest that comes back
                 // punches again, and holding the address costs nothing.
                 session.socket.clear_path(exit.peer);
@@ -526,6 +588,9 @@ where
                 if let Some(client) = signal.as_mut() {
                     let _ = client.ping().await;
                 }
+                // More often than a route's idle lifetime, so nothing this node
+                // carries outlives its usefulness by more than one beat.
+                session.relay.sweep();
             }
             _ = sleep_until(addresses.next_check) => addresses.tick(),
             Some(joined) = addresses.refresh.join_next() => {
@@ -539,6 +604,64 @@ where
             }
         }
     }
+}
+
+/// A path a third node has offered to carry.
+struct RelayedPath<'a> {
+    socket: &'a Arc<MagicSocket>,
+    local: NodeId,
+    peer: NodeId,
+    address: SocketAddr,
+}
+
+/// Puts a forwarded path into service, and reports whether it was new.
+///
+/// Two cases, and both matter. A peer that already has paths simply gains one
+/// more to rank against the rest — a forwarded path ranks last, so it wins only
+/// when nothing direct works. A peer that has *no* paths is one the punch
+/// failed for: this is the only way to reach it, and it needs a path layer
+/// started from scratch, both to keep the path alive and to answer the probes
+/// the other end is already sending.
+async fn adopt_relayed_path(
+    found: RelayedPath<'_>,
+    discoveries: &mut std::collections::HashMap<NodeId, tokio::sync::mpsc::Sender<Discovered>>,
+    paths: &mut JoinSet<()>,
+    updates: &tokio::sync::mpsc::Sender<(NodeId, PathUpdate)>,
+) -> bool {
+    let discovered = Discovered {
+        addr: found.address,
+        kind: PathKind::Via,
+    };
+    if let Some(sender) = discoveries.get(&found.peer) {
+        if sender.send(discovered).await.is_ok() {
+            return true;
+        }
+        // The path task is gone; fall through and start a new one.
+        discoveries.remove(&found.peer);
+    }
+
+    found.socket.attach_peer(found.peer);
+    let probes = found.socket.subscribe(found.peer);
+    let (sender, receiver) = tokio::sync::mpsc::channel(PATH_DISCOVERY_QUEUE);
+    discoveries.insert(found.peer, sender);
+    paths.spawn(path::maintain(path::PathTask {
+        socket: found.socket.clone(),
+        probes,
+        local: found.local,
+        peer: found.peer,
+        established: PunchOutcome {
+            peer_addr: found.address,
+            path: PathKind::Via,
+            // Unmeasured: the first heartbeat replaces it, and there is nothing
+            // to rank it against anyway.
+            rtt: Duration::ZERO,
+            candidates: Vec::new(),
+        },
+        config: PathConfig::default(),
+        updates: updates.clone(),
+        discovered: receiver,
+    }));
+    true
 }
 
 /// Turns one path-layer update into session events.
@@ -741,10 +864,11 @@ async fn tunnel_task(
     peer: NodeId,
     connection: quinn::Connection,
     minecraft: MinecraftTarget,
+    services: PeerServices,
 ) -> TunnelExit {
     TunnelExit {
         peer,
-        result: tunnel::run_host_proxy(connection, minecraft).await,
+        result: tunnel::run_host_proxy(connection, minecraft, Some(services)).await,
     }
 }
 
@@ -822,15 +946,18 @@ where
         }
     };
     let (path_updates, path_reports) = tokio::sync::mpsc::channel(PATH_UPDATE_QUEUE);
-    let path_task = tokio::spawn(path::maintain(
-        socket.clone(),
+    let (relay_paths, relayed) = tokio::sync::mpsc::channel(PATH_UPDATE_QUEUE);
+    let (found, discovered) = tokio::sync::mpsc::channel(PATH_DISCOVERY_QUEUE);
+    let path_task = tokio::spawn(path::maintain(path::PathTask {
+        socket: socket.clone(),
         probes,
-        identity.node_id(),
+        local: identity.node_id(),
         peer,
-        punched,
-        PathConfig::default(),
-        path_updates,
-    ));
+        established: punched,
+        config: PathConfig::default(),
+        updates: path_updates.clone(),
+        discovered,
+    }));
     let connection = timeout(
         QUIC_HANDSHAKE_TIMEOUT,
         transport::connect_one(&endpoint, host_addr),
@@ -860,15 +987,27 @@ where
     let announcer = tokio::spawn(lan::announce(motd.clone(), local_addr.port()));
     emit(SessionEvent::AnnouncedToLan { motd });
 
-    let proxy = tunnel::run_guest_proxy(connection.clone(), listener);
+    // A guest forwards too: another player in the room may have no way to
+    // reach the host except through this machine.
+    let services = PeerServices {
+        peer,
+        relay: Relay::new(identity.node_id()),
+        client: RelayClient::new(connection.clone(), socket.clone(), relay_paths),
+    };
+    services.relay.add_peer(peer, connection.clone());
+    let proxy = tunnel::run_guest_proxy(connection.clone(), listener, Some(services.clone()));
     let result = run_established(
         Established {
             signal,
             socket: socket.clone(),
             probe: options.session.probe.clone(),
+            local: identity.node_id(),
             peer,
             connection,
             paths: path_reports,
+            path_updates,
+            relayed,
+            discoveries: std::iter::once((peer, found)).collect(),
         },
         proxy,
         &mut emit,
@@ -1014,9 +1153,13 @@ struct Established {
     signal: Option<SignalSession>,
     socket: Arc<MagicSocket>,
     probe: ProbeOptions,
+    local: NodeId,
     peer: NodeId,
     connection: quinn::Connection,
     paths: tokio::sync::mpsc::Receiver<(NodeId, PathUpdate)>,
+    path_updates: tokio::sync::mpsc::Sender<(NodeId, PathUpdate)>,
+    relayed: tokio::sync::mpsc::Receiver<(NodeId, SocketAddr)>,
+    discoveries: std::collections::HashMap<NodeId, tokio::sync::mpsc::Sender<Discovered>>,
 }
 
 /// Runs the tunnel until it ends, keeping signaling and the path layer alive
@@ -1029,6 +1172,7 @@ where
     let connections = std::iter::once((established.peer, established.connection.clone()))
         .collect::<std::collections::HashMap<_, _>>();
     let mut costs = JoinSet::new();
+    let mut paths = JoinSet::new();
     // Signaling maintenance runs forever; parking it afterwards keeps `select!`
     // from polling a future that has already finished.
     let maintenance = async {
@@ -1059,6 +1203,24 @@ where
                     emit(cost);
                 }
             }
+            Some((peer, address)) = established.relayed.recv() => {
+                let adopted = adopt_relayed_path(
+                    RelayedPath {
+                        socket: &established.socket,
+                        local: established.local,
+                        peer,
+                        address,
+                    },
+                    &mut established.discoveries,
+                    &mut paths,
+                    &established.path_updates,
+                )
+                .await;
+                if adopted {
+                    emit(SessionEvent::RelayedPath { peer });
+                }
+            }
+            Some(_) = paths.join_next() => {}
         }
     }
 }
