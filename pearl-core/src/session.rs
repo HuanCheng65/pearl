@@ -14,16 +14,20 @@ use crate::auth::{AuthenticationError, RejectionReason};
 use crate::gamelog::{self, MinecraftTarget};
 use crate::identity::{Identity, NodeId};
 use crate::invite::{Invite, RoomPassword};
-use crate::magicsock::MagicSocket;
+use crate::magicsock::{MagicSocket, ProbeStream};
+use crate::path::{PathConfig, PathUpdate};
 use crate::probe::{NatProfile, ProbeOptions, ProbeReport};
 use crate::punch::{PathKind, PunchConfig, PunchOutcome, SessionId};
 use crate::signal::{Peer, ServerMessage, SignalRole, SignalSession, create_room, signal_error};
-use crate::{lan, probe, punch, transport, tunnel};
+use crate::{lan, path, probe, punch, transport, tunnel};
 
 const QUIC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const CHANNEL_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const SIGNAL_IDLE_HEARTBEAT: Duration = Duration::from_secs(30);
 const REJECTED_GUEST_CLOSE_CODE: u32 = 1;
+/// Closing because every path to the peer is gone, which is not the peer's
+/// fault and says nothing about whether it was welcome.
+const UNREACHABLE_PEER_CLOSE_CODE: u32 = 2;
 /// Wrong-password attempts a room tolerates before it stops admitting guests
 /// (DESIGN §3.2). Six digits are only safe because guessing is online and
 /// bounded; this is that bound. It is also a denial-of-service surface —
@@ -35,6 +39,11 @@ const REJECTION_GRACE: Duration = Duration::from_secs(1);
 /// How often the machine's addresses are compared against what the room was
 /// told. Cheap enough to run often, since it is one syscall.
 const ADDRESS_CHECK_INTERVAL: Duration = Duration::from_secs(15);
+/// How long after a path switch the connection's own loss accounting is read
+/// again. Long enough for a few round trips on any path Pearl would pick.
+const SWITCH_MEASUREMENT: Duration = Duration::from_secs(2);
+/// Room for a path update per peer plus the churn of a network change.
+const PATH_UPDATE_QUEUE: usize = 32;
 
 #[derive(Debug, Clone)]
 pub struct SessionOptions {
@@ -97,6 +106,35 @@ pub enum SessionEvent {
     PathFailed {
         peer: NodeId,
         detail: String,
+    },
+    /// Traffic for a peer moved to a different path. The connection, its
+    /// streams and the game's TCP sockets all survive this: the switch happens
+    /// beneath QUIC, which never sees the peer's address change.
+    PathChanged {
+        peer: NodeId,
+        from: PathKind,
+        to: PathKind,
+        rtt: Duration,
+    },
+    /// Nothing reaches a peer at the moment. QUIC rides out far more than a
+    /// brief outage, so this is a warning rather than a disconnection.
+    PathLost {
+        peer: NodeId,
+    },
+    /// What carrying congestion state across a path switch actually cost.
+    ///
+    /// quinn resets a path's congestion window and RTT estimate only when it
+    /// observes the peer migrating, and a QUIC client never migrates its peer —
+    /// so after a switch the sender's estimates describe the path it just left.
+    /// These are the deltas over the seconds that follow. Small numbers mean
+    /// the carried state was harmless, which is the answer this measurement
+    /// exists to establish rather than assume.
+    PathSwitchCost {
+        peer: NodeId,
+        lost_packets: u64,
+        congestion_events: u64,
+        rtt_before: Duration,
+        rtt_after: Duration,
     },
     Connected {
         peer: NodeId,
@@ -316,6 +354,14 @@ where
     let mut punches = JoinSet::new();
     let mut handshakes = JoinSet::new();
     let mut tunnels = JoinSet::new();
+    // One path task per guest, all reporting into the same channel; and the
+    // connections they belong to, so a switch can be measured against the
+    // connection that just took it.
+    let mut paths = JoinSet::new();
+    let (path_updates, mut path_reports) = tokio::sync::mpsc::channel(PATH_UPDATE_QUEUE);
+    let mut connections: std::collections::HashMap<NodeId, quinn::Connection> =
+        std::collections::HashMap::new();
+    let mut costs = JoinSet::new();
     let mut heartbeat = Instant::now() + SIGNAL_IDLE_HEARTBEAT;
     let mut addresses = AddressWatch::new(session.socket.clone(), session.probe.clone());
     let mut wrong_passwords = 0;
@@ -388,14 +434,42 @@ where
                             rtt: outcome.rtt,
                         });
                         report_path(&mut signal, report.peer, Some(&outcome), None).await;
+                        // The punch found a path; from here the path layer
+                        // keeps it, and keeps looking for a better one.
+                        paths.spawn(path::maintain(
+                            session.socket.clone(),
+                            report.probes,
+                            session.identity.node_id(),
+                            report.peer,
+                            outcome,
+                            PathConfig::default(),
+                            path_updates.clone(),
+                        ));
                     }
                     Err(error) => {
                         let detail = format!("{error:#}");
+                        session.socket.detach_peer(report.peer);
                         emit(SessionEvent::PathFailed { peer: report.peer, detail: detail.clone() });
                         report_path(&mut signal, report.peer, None, Some(&detail)).await;
                     }
                 }
             }
+            Some((peer, update)) = path_reports.recv() => {
+                apply_path_update(
+                    &session.socket,
+                    &connections,
+                    &mut costs,
+                    peer,
+                    update,
+                    emit,
+                );
+            }
+            Some(joined) = costs.join_next() => {
+                if let Ok(cost) = joined {
+                    emit(cost);
+                }
+            }
+            Some(_) = paths.join_next() => {}
             Some(joined) = handshakes.join_next() => {
                 let handshake = joined.context("guest handshake task panicked")?;
                 match handshake.outcome {
@@ -408,6 +482,7 @@ where
                         emit(SessionEvent::Connected {
                             peer: authenticated.node_id,
                         });
+                        connections.insert(authenticated.node_id, connection.clone());
                         tunnels.spawn(tunnel_task(
                             authenticated.node_id,
                             connection,
@@ -437,6 +512,10 @@ where
             }
             Some(joined) = tunnels.join_next() => {
                 let exit = joined.context("guest tunnel task panicked")?;
+                connections.remove(&exit.peer);
+                // The peer keeps its virtual address: a guest that comes back
+                // punches again, and holding the address costs nothing.
+                session.socket.clear_path(exit.peer);
                 emit(SessionEvent::Disconnected {
                     peer: exit.peer,
                     detail: exit.result.err().map(|error| format!("{error:#}")),
@@ -459,6 +538,71 @@ where
                 }
             }
         }
+    }
+}
+
+/// Turns one path-layer update into session events.
+///
+/// A switch is where the cost of the per-peer virtual address falls due, so
+/// this is also where it gets measured: the connection's own loss accounting is
+/// read now and again a couple of seconds later, and the difference is
+/// reported. Guessing would be cheaper and worth nothing.
+fn apply_path_update<F>(
+    socket: &Arc<MagicSocket>,
+    connections: &std::collections::HashMap<NodeId, quinn::Connection>,
+    costs: &mut JoinSet<SessionEvent>,
+    peer: NodeId,
+    update: PathUpdate,
+    emit: &mut F,
+) where
+    F: FnMut(SessionEvent),
+{
+    match update {
+        PathUpdate::Active {
+            kind,
+            rtt,
+            previous: Some(previous),
+            ..
+        } => {
+            emit(SessionEvent::PathChanged {
+                peer,
+                from: previous,
+                to: kind,
+                rtt,
+            });
+            if let Some(connection) = connections.get(&peer) {
+                costs.spawn(measure_switch(peer, connection.clone()));
+            }
+        }
+        // The first path of a session is already reported as `PathReady`.
+        PathUpdate::Active { .. } => {}
+        PathUpdate::Lost => emit(SessionEvent::PathLost { peer }),
+        PathUpdate::Unreachable => {
+            socket.clear_path(peer);
+            if let Some(connection) = connections.get(&peer) {
+                connection.close(
+                    quinn::VarInt::from_u32(UNREACHABLE_PEER_CLOSE_CODE),
+                    b"no path to peer",
+                );
+            }
+        }
+    }
+}
+
+/// Reads the connection's loss accounting across a switch and reports the
+/// difference.
+async fn measure_switch(peer: NodeId, connection: quinn::Connection) -> SessionEvent {
+    let before = connection.stats().path;
+    tokio::time::sleep(SWITCH_MEASUREMENT).await;
+    let after = connection.stats().path;
+    SessionEvent::PathSwitchCost {
+        peer,
+        lost_packets: after.lost_packets.saturating_sub(before.lost_packets),
+        congestion_events: after
+            .congestion_events
+            .saturating_sub(before.congestion_events),
+        rtt_before: before.rtt,
+        rtt_after: after.rtt,
     }
 }
 
@@ -493,6 +637,10 @@ async fn report_path(
 struct PunchReport {
     peer: NodeId,
     outcome: Result<PunchOutcome>,
+    /// Handed back so the resident path layer inherits the very stream the
+    /// punch used. Re-subscribing instead would supersede it and leave a
+    /// window where the peer's probes reach nobody.
+    probes: ProbeStream,
 }
 
 async fn punch_task(
@@ -502,9 +650,16 @@ async fn punch_task(
     command: PunchCommand,
 ) -> PunchReport {
     let peer = command.peer;
+    let mut probes = socket.subscribe(peer);
+    // Reserving the peer's virtual address before any probe flies is what lets
+    // the socket recognise the addresses those probes come from, so the QUIC
+    // handshake that follows lands on the right connection.
+    socket.attach_peer(peer);
+    let outcome = punch_peer(&socket, local, local_nat, command, &mut probes).await;
     PunchReport {
         peer,
-        outcome: punch_peer(&socket, local, local_nat, command).await,
+        outcome,
+        probes,
     }
 }
 
@@ -634,7 +789,18 @@ where
         peer,
         session: command.session.clone(),
     });
-    let punched = punch_peer(&socket, identity.node_id(), report.nat.clone(), command).await;
+    let mut probes = socket.subscribe(peer);
+    // The address QUIC will use for the host for the rest of the session, no
+    // matter which path carries it.
+    let host_addr = socket.attach_peer(peer);
+    let punched = punch_peer(
+        &socket,
+        identity.node_id(),
+        report.nat.clone(),
+        command,
+        &mut probes,
+    )
+    .await;
     let punched = match punched {
         Ok(punched) => {
             emit(SessionEvent::PathReady {
@@ -655,9 +821,19 @@ where
             return Err(error);
         }
     };
+    let (path_updates, path_reports) = tokio::sync::mpsc::channel(PATH_UPDATE_QUEUE);
+    let path_task = tokio::spawn(path::maintain(
+        socket.clone(),
+        probes,
+        identity.node_id(),
+        peer,
+        punched,
+        PathConfig::default(),
+        path_updates,
+    ));
     let connection = timeout(
         QUIC_HANDSHAKE_TIMEOUT,
-        transport::connect_one(&endpoint, punched.peer_addr),
+        transport::connect_one(&endpoint, host_addr),
     )
     .await
     .context("wait for host QUIC handshake")??;
@@ -684,9 +860,21 @@ where
     let announcer = tokio::spawn(lan::announce(motd.clone(), local_addr.port()));
     emit(SessionEvent::AnnouncedToLan { motd });
 
-    let proxy = tunnel::run_guest_proxy(connection, listener);
-    let result =
-        run_established(signal, socket.clone(), options.session.probe.clone(), proxy).await;
+    let proxy = tunnel::run_guest_proxy(connection.clone(), listener);
+    let result = run_established(
+        Established {
+            signal,
+            socket: socket.clone(),
+            probe: options.session.probe.clone(),
+            peer,
+            connection,
+            paths: path_reports,
+        },
+        proxy,
+        &mut emit,
+    )
+    .await;
+    path_task.abort();
     announcer.abort();
     endpoint.close(quinn::VarInt::from_u32(0), b"Pearl guest stopped");
     result
@@ -791,17 +979,17 @@ async fn punch_peer(
     local: NodeId,
     local_nat: NatProfile,
     command: PunchCommand,
+    probes: &mut ProbeStream,
 ) -> Result<PunchOutcome> {
     let _session_id: SessionId = command
         .session
         .parse()
         .context("parse signaling punch session ID")?;
     let peer_nat = command.peer_nat.clone();
-    let mut probes = socket.subscribe(command.peer);
 
     punch::punch_with_nat(
         socket.clone(),
-        &mut probes,
+        probes,
         local,
         command.peer,
         &command.candidates,
@@ -821,25 +1009,57 @@ async fn punch_peer(
     })
 }
 
-async fn run_established<F>(
+/// Everything a guest keeps running alongside the tunnel.
+struct Established {
     signal: Option<SignalSession>,
     socket: Arc<MagicSocket>,
-    probe_options: ProbeOptions,
-    tunnel: F,
-) -> Result<()>
+    probe: ProbeOptions,
+    peer: NodeId,
+    connection: quinn::Connection,
+    paths: tokio::sync::mpsc::Receiver<(NodeId, PathUpdate)>,
+}
+
+/// Runs the tunnel until it ends, keeping signaling and the path layer alive
+/// underneath it.
+async fn run_established<T, F>(mut established: Established, tunnel: T, emit: &mut F) -> Result<()>
 where
-    F: Future<Output = Result<()>>,
+    T: Future<Output = Result<()>>,
+    F: FnMut(SessionEvent),
 {
-    let Some(signal) = signal else {
-        return tunnel.await;
+    let connections = std::iter::once((established.peer, established.connection.clone()))
+        .collect::<std::collections::HashMap<_, _>>();
+    let mut costs = JoinSet::new();
+    // Signaling maintenance runs forever; parking it afterwards keeps `select!`
+    // from polling a future that has already finished.
+    let maintenance = async {
+        if let Some(signal) = established.signal {
+            maintain_signal(signal, established.socket.clone(), established.probe).await;
+        }
+        std::future::pending::<()>().await
     };
-    let maintenance = maintain_signal(signal, socket, probe_options);
     tokio::pin!(maintenance);
     tokio::pin!(tunnel);
 
-    tokio::select! {
-        result = &mut tunnel => result,
-        _ = &mut maintenance => tunnel.await,
+    loop {
+        tokio::select! {
+            result = &mut tunnel => return result,
+            _ = &mut maintenance => {}
+            Some((peer, update)) = established.paths.recv() => {
+                apply_path_update(
+                    &established.socket,
+                    &connections,
+                    &mut costs,
+                    peer,
+                    update,
+                    emit,
+                );
+            }
+            Some(joined) = costs.join_next() => {
+                if let Ok(cost) = joined {
+                    emit(cost);
+                }
+            }
+        }
     }
 }
 

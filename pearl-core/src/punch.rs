@@ -72,6 +72,9 @@ pub enum PathKind {
     Lan,
     DirectIpv6,
     Punched,
+    /// Carried by a third node that can reach both ends. Ranked last: it costs
+    /// that node's bandwidth and adds its round trip to ours.
+    Via,
 }
 
 impl PathKind {
@@ -80,6 +83,7 @@ impl PathKind {
             Self::Lan => 4,
             Self::DirectIpv6 => 3,
             Self::Punched => 2,
+            Self::Via => 1,
         }
     }
 
@@ -88,17 +92,22 @@ impl PathKind {
             Self::Lan => "ip4",
             Self::DirectIpv6 => "ip6",
             Self::Punched => "punched",
+            Self::Via => "via",
         }
     }
 }
 
 /// Where the peer answered. The sockets themselves stay with the magic socket,
 /// which already knows how to reach this address.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct PunchOutcome {
     pub peer_addr: SocketAddr,
     pub path: PathKind,
     pub rtt: Duration,
+    /// Everything that was probed, including addresses the peer answered from
+    /// but never announced. The resident path layer carries on working this
+    /// set, so what the punch learned is not thrown away when it ends.
+    pub candidates: Vec<Candidate>,
 }
 
 #[derive(Debug, Clone)]
@@ -396,7 +405,7 @@ pub async fn punch_with_nat(
     if let Some(best) =
         direct_window(&mut puncher, &mut candidates, &config, &mut diagnostics).await
     {
-        return Ok(outcome(best));
+        return Ok(outcome(best, &candidates));
     }
 
     tracing::warn!(%peer, %diagnostics, "direct paths did not answer");
@@ -473,7 +482,7 @@ async fn direct_window(
     }
 }
 
-fn outcome(best: BestPath) -> PunchOutcome {
+fn outcome(best: BestPath, candidates: &[Candidate]) -> PunchOutcome {
     tracing::info!(
         peer_addr = %best.address,
         path = ?best.path,
@@ -484,6 +493,7 @@ fn outcome(best: BestPath) -> PunchOutcome {
         peer_addr: best.address,
         path: best.path,
         rtt: best.rtt,
+        candidates: candidates.to_vec(),
     }
 }
 
@@ -521,12 +531,14 @@ async fn birthday_edm(
         "opening birthday mappings as the EDM side"
     );
 
-    birthday_edm_with_sockets(puncher, sockets, &targets, config, diagnostics).await
+    birthday_edm_with_sockets(puncher, sockets, candidates, &targets, config, diagnostics).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn birthday_edm_with_sockets(
     puncher: &mut Puncher<'_>,
     mut sockets: Vec<UdpSocket>,
+    announced: &[Candidate],
     targets: &[SocketAddr],
     config: &PunchConfig,
     diagnostics: &mut PunchDiagnostics,
@@ -537,7 +549,7 @@ async fn birthday_edm_with_sockets(
     let mut sent = HashMap::<u64, SentProbe>::new();
     let mut reciprocal_sources = HashSet::new();
     let mut receive = RoundRobinReceive::default();
-    let mut candidates = Vec::new();
+    let mut candidates = announced.to_vec();
     let mut selection = Selection::new(&candidates, config);
     let mut peer_reflexive_count = 0;
 
@@ -631,7 +643,7 @@ async fn birthday_edm_with_sockets(
             .socket
             .adopt(sockets.swap_remove(index), best.address)?;
     }
-    Ok(outcome(best))
+    Ok(outcome(best, &candidates))
 }
 
 async fn send_birthday_probe(
@@ -793,7 +805,7 @@ async fn birthday_eim_with_rounds(
     }
 
     match selection.best {
-        Some(best) => Ok(outcome(best)),
+        Some(best) => Ok(outcome(best, candidates)),
         None => Err(PunchError::Timeout(*diagnostics)),
     }
 }
@@ -958,7 +970,7 @@ async fn handle_probe(
     }
 }
 
-fn path_for_candidate(candidate: &Candidate) -> PathKind {
+pub(crate) fn path_for_candidate(candidate: &Candidate) -> PathKind {
     match candidate.kind {
         CandidateKind::Lan => PathKind::Lan,
         CandidateKind::Ip6 => PathKind::DirectIpv6,

@@ -306,6 +306,31 @@ fn print_session_event(event: SessionEvent) {
         SessionEvent::PathFailed { peer, detail } => {
             println!("Path failed      {peer} · {detail}")
         }
+        SessionEvent::PathChanged {
+            peer,
+            from,
+            to,
+            rtt,
+        } => println!(
+            "Path switched    {peer} · {} → {} · {:.1} ms",
+            path_name(from),
+            path_name(to),
+            rtt.as_secs_f64() * 1_000.0,
+        ),
+        SessionEvent::PathLost { peer } => {
+            println!("Path lost        {peer} · looking for another way through")
+        }
+        SessionEvent::PathSwitchCost {
+            peer,
+            lost_packets,
+            congestion_events,
+            rtt_before,
+            rtt_after,
+        } => println!(
+            "Switch cost      {peer} · {lost_packets} lost · {congestion_events} congestion events · {:.1} → {:.1} ms",
+            rtt_before.as_secs_f64() * 1_000.0,
+            rtt_after.as_secs_f64() * 1_000.0,
+        ),
         SessionEvent::Connected { peer } => println!("Connected        {peer}"),
         SessionEvent::Disconnected { peer, detail } => match detail {
             Some(detail) => println!("Disconnected     {peer} · {detail}"),
@@ -338,6 +363,7 @@ fn path_name(path: PathKind) -> &'static str {
         PathKind::Lan => "LAN",
         PathKind::DirectIpv6 => "direct IPv6",
         PathKind::Punched => "UDP punched",
+        PathKind::Via => "relayed",
     }
 }
 

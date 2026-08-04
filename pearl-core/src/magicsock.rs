@@ -14,9 +14,12 @@
 //!   could punch exactly once and then never again. Probe frames are now
 //!   demultiplexed out of the receive path and routed to a per-peer stream, so
 //!   any number of punches can run while QUIC traffic flows.
-//! * **Path selection.** A datagram for a peer leaves through whichever socket
-//!   that peer was reached on, tracked in a route table. That is the seam
-//!   multi-path switching needs: a new path is a new entry, not a new endpoint.
+//! * **Path selection.** Every peer gets one stable *virtual* address that QUIC
+//!   uses forever. Outbound datagrams for it are rewritten to whichever real
+//!   address the path layer has chosen, and inbound datagrams from any of that
+//!   peer's real addresses are rewritten back. Switching paths is therefore
+//!   invisible above this layer: the connection, its streams and the game's TCP
+//!   sockets all survive.
 //!
 //! Addresses are normalized to IPv6 whenever a v6 socket exists, matching what
 //! quinn expects from a dual-stack socket, and unmapped again on the way out to
@@ -27,6 +30,18 @@
 //! built on this socket is what drives it: probe routing starts when that
 //! endpoint is created and stops when it closes. A session therefore builds its
 //! endpoint before it punches, not after.
+//!
+//! One virtual address per *peer*, not one per path. DESIGN §5.0 proposed the
+//! latter, so that a switch would look like ordinary address migration and QUIC
+//! would reset the path's congestion state by itself. quinn cannot do that: a
+//! QUIC client never migrates its peer (`remote_may_migrate()` is false for the
+//! client side), and packets arriving from an address it did not connect to are
+//! discarded as coming from an unrecognized peer. Per-path addressing would
+//! therefore work host-side and silently break every guest. The cost of the
+//! per-peer model is the one DESIGN wanted to avoid — congestion and RTT state
+//! carried across a switch — which lands on the guest's send direction, a few
+//! kilobytes per second of player input that is never limited by a congestion
+//! window. See `path` for how a switch is measured.
 
 use std::collections::HashMap;
 use std::io::{self, IoSliceMut};
@@ -56,6 +71,19 @@ const PROBE_QUEUE_DEPTH: usize = 256;
 const STUN_COOKIE: [u8; 4] = 0x2112_A442_u32.to_be_bytes();
 const STUN_HEADER_LEN: usize = 20;
 const STUN_QUEUE_DEPTH: usize = 16;
+
+/// Virtual addresses come out of 240.0.0.0/8, which IANA reserves and no stack
+/// routes. They never reach a socket — this layer rewrites them on the way out
+/// and back in — so the only thing that matters is that no real peer can ever
+/// collide with one.
+const VIRTUAL_PREFIX: u8 = 240;
+/// Not meaningful, but a recognizable port makes a virtual address obvious in a
+/// log line or a packet capture of quinn's own tracing.
+const VIRTUAL_PORT: u16 = 41_641;
+/// How many real addresses one peer may claim. A peer moving between paths
+/// legitimately uses a handful; the bound stops anyone who can forge a probe
+/// frame from growing the table without limit.
+const MAX_PEER_ADDRESSES: usize = 16;
 
 /// A probe frame that arrived for a subscribed peer.
 #[derive(Debug, Clone, Copy)]
@@ -102,13 +130,90 @@ impl SocketTable {
     }
 }
 
+/// One peer's stable address and the real addresses it is reached at.
+#[derive(Debug)]
+struct PeerRoute {
+    /// What QUIC sees, for the lifetime of the session.
+    virtual_addr: SocketAddr,
+    /// Where datagrams for it actually go. `None` while no path is up, which
+    /// is a transient state QUIC rides out as packet loss.
+    active: Option<SocketAddr>,
+    /// Every real address this peer has been seen at, so they can all be
+    /// rewritten back to `virtual_addr` on the way in.
+    seen: Vec<SocketAddr>,
+}
+
+/// Maps between the addresses QUIC uses and the ones the network uses.
+#[derive(Debug, Default)]
+struct PeerTable {
+    peers: HashMap<NodeId, PeerRoute>,
+    /// Virtual address to peer, for rewriting outbound datagrams.
+    by_virtual: HashMap<SocketAddr, NodeId>,
+    /// Real address to virtual, for rewriting inbound ones.
+    by_real: HashMap<SocketAddr, SocketAddr>,
+    next_index: u32,
+}
+
+impl PeerTable {
+    fn attach(&mut self, peer: NodeId) -> SocketAddr {
+        if let Some(route) = self.peers.get(&peer) {
+            return route.virtual_addr;
+        }
+        self.next_index += 1;
+        let index = self.next_index.to_be_bytes();
+        let virtual_addr =
+            SocketAddr::from(([VIRTUAL_PREFIX, index[1], index[2], index[3]], VIRTUAL_PORT));
+        self.peers.insert(
+            peer,
+            PeerRoute {
+                virtual_addr,
+                active: None,
+                seen: Vec::new(),
+            },
+        );
+        self.by_virtual.insert(virtual_addr, peer);
+        virtual_addr
+    }
+
+    fn detach(&mut self, peer: NodeId) {
+        let Some(route) = self.peers.remove(&peer) else {
+            return;
+        };
+        self.by_virtual.remove(&route.virtual_addr);
+        for address in route.seen {
+            self.by_real.remove(&address);
+        }
+    }
+
+    /// Records that `address` reaches `peer`, so packets arriving from it are
+    /// attributed to the right connection.
+    fn observe(&mut self, peer: NodeId, address: SocketAddr) {
+        let Some(route) = self.peers.get_mut(&peer) else {
+            return;
+        };
+        if route.seen.contains(&address) {
+            return;
+        }
+        if route.seen.len() >= MAX_PEER_ADDRESSES {
+            let oldest = route.seen.remove(0);
+            self.by_real.remove(&oldest);
+        }
+        route.seen.push(address);
+        self.by_real.insert(address, route.virtual_addr);
+    }
+}
+
 #[derive(Debug)]
 pub struct MagicSocket {
     table: RwLock<SocketTable>,
+    peers: RwLock<PeerTable>,
     subscriptions: Mutex<HashMap<NodeId, Subscription>>,
     /// At most one STUN reader: only the periodic re-probe uses it.
     stun: Mutex<Option<mpsc::Sender<InboundStun>>>,
     local_addr: SocketAddr,
+    /// Whether quinn was handed an IPv6 local address, and therefore expects
+    /// every address it sees from this socket in IPv6 form.
+    ipv6_view: bool,
     next_receive: AtomicUsize,
     next_subscription: AtomicU64,
     driven: AtomicBool,
@@ -155,13 +260,87 @@ impl MagicSocket {
                 ipv6_primary,
                 routes: HashMap::new(),
             }),
+            peers: RwLock::new(PeerTable::default()),
             subscriptions: Mutex::new(HashMap::new()),
             stun: Mutex::new(None),
+            ipv6_view: local_addr.is_ipv6(),
             local_addr,
             next_receive: AtomicUsize::new(0),
             next_subscription: AtomicU64::new(0),
             driven: AtomicBool::new(false),
         }))
+    }
+
+    /// Reserves the address QUIC will use for `peer` for the whole session.
+    ///
+    /// Calling it again returns the same address, so a guest that punches twice
+    /// keeps the connection it already has.
+    pub fn attach_peer(&self, peer: NodeId) -> SocketAddr {
+        let virtual_addr = self
+            .peers
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .attach(peer);
+        self.quic_view(virtual_addr)
+    }
+
+    /// Points a peer's virtual address at the path that should carry its
+    /// traffic from now on.
+    ///
+    /// The switch takes effect on the next datagram. Nothing above this layer
+    /// observes it: same connection, same streams, same local TCP sockets.
+    pub fn set_path(&self, peer: NodeId, real: SocketAddr) {
+        let real = to_native(real);
+        let mut peers = self.peers.write().unwrap_or_else(PoisonError::into_inner);
+        peers.observe(peer, real);
+        if let Some(route) = peers.peers.get_mut(&peer) {
+            if route.active != Some(real) {
+                tracing::info!(%peer, %real, "peer traffic now leaves through a new path");
+                route.active = Some(real);
+            }
+        }
+    }
+
+    /// Stops sending to a peer without forgetting where it has been seen, so a
+    /// path that comes back is still recognised.
+    pub fn clear_path(&self, peer: NodeId) {
+        if let Some(route) = self
+            .peers
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .peers
+            .get_mut(&peer)
+        {
+            route.active = None;
+        }
+    }
+
+    /// Releases a peer's virtual address and every address mapped to it.
+    pub fn detach_peer(&self, peer: NodeId) {
+        self.peers
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .detach(peer);
+    }
+
+    /// The real address a peer's traffic currently leaves through.
+    pub fn active_path(&self, peer: NodeId) -> Option<SocketAddr> {
+        self.peers
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .peers
+            .get(&peer)
+            .and_then(|route| route.active)
+    }
+
+    /// Rewrites an address into the form quinn expects from this socket.
+    fn quic_view(&self, address: SocketAddr) -> SocketAddr {
+        let ip = if self.ipv6_view {
+            map_ip(address.ip())
+        } else {
+            to_native_ip(address.ip())
+        };
+        SocketAddr::new(ip, address.port())
     }
 
     /// Routes probe frames from `peer` to the returned stream until it drops.
@@ -296,11 +475,45 @@ impl MagicSocket {
         }
     }
 
+    /// Turns a virtual peer address into the real address its traffic goes to.
+    ///
+    /// Real addresses pass through unchanged, so probing and QUIC can share
+    /// this socket without the path layer having to tag every send.
+    fn resolve(&self, destination: SocketAddr) -> Option<SocketAddr> {
+        if !is_virtual(destination) {
+            return Some(destination);
+        }
+        let peers = self.peers.read().unwrap_or_else(PoisonError::into_inner);
+        let peer = peers.by_virtual.get(&destination)?;
+        peers.peers.get(peer)?.active
+    }
+
+    /// Rewrites where a datagram appears to have come from, so every path to a
+    /// peer looks to QUIC like the one address it has always used.
+    fn rewrite_source(&self, meta: &mut RecvMeta) {
+        let native = to_native(meta.addr);
+        let source = self
+            .peers
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .by_real
+            .get(&native)
+            .copied()
+            .unwrap_or(native);
+        meta.addr = self.quic_view(source);
+        meta.dst_ip = meta.dst_ip.map(|ip| {
+            if self.ipv6_view {
+                map_ip(ip)
+            } else {
+                to_native_ip(ip)
+            }
+        });
+    }
+
     /// Splits a received batch into probe frames, which are routed to the path
     /// layer, and everything else, which is compacted for quinn.
     fn demultiplex(
         &self,
-        ipv6: bool,
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
         received: usize,
@@ -312,9 +525,7 @@ impl MagicSocket {
             {
                 continue;
             }
-            if !ipv6 {
-                map_ipv4_metadata(&mut meta[index]);
-            }
+            self.rewrite_source(&mut meta[index]);
             if kept != index {
                 meta.swap(kept, index);
                 bufs.swap(kept, index);
@@ -372,6 +583,15 @@ impl MagicSocket {
     }
 
     fn deliver(&self, source: SocketAddr, frame: ProbeFrame) {
+        // Learning the address here is what lets the QUIC packets that follow
+        // the same path be attributed to this peer. A probe frame always comes
+        // first: a peer only sends QUIC once a path answered it, and answering
+        // means this side received its ping.
+        self.peers
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .observe(frame.source, source);
+
         let subscriptions = self
             .subscriptions
             .lock()
@@ -461,11 +681,9 @@ fn map_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
-/// Rewrites a datagram received on an IPv4 socket into the IPv6 form quinn
-/// stored for the connection, so it matches rather than looks like migration.
-fn map_ipv4_metadata(meta: &mut RecvMeta) {
-    meta.addr = SocketAddr::new(map_ip(meta.addr.ip()), meta.addr.port());
-    meta.dst_ip = meta.dst_ip.map(map_ip);
+/// Whether an address belongs to the reserved range this layer hands out.
+fn is_virtual(address: SocketAddr) -> bool {
+    matches!(address.ip(), IpAddr::V4(ip) if ip.octets()[0] == VIRTUAL_PREFIX)
 }
 
 impl AsyncUdpSocket for MagicSocket {
@@ -478,8 +696,15 @@ impl AsyncUdpSocket for MagicSocket {
     }
 
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
+        let Some(destination) = self.resolve(to_native(transmit.destination)) else {
+            // No path to this peer at the moment. Dropping is the honest
+            // answer: QUIC treats it as loss and retransmits once a path comes
+            // back, whereas reporting a would-block would spin the endpoint
+            // driver against a socket that is perfectly writable.
+            tracing::trace!(destination = %transmit.destination, "dropped a datagram: no path");
+            return Ok(());
+        };
         let table = self.table.read().unwrap_or_else(PoisonError::into_inner);
-        let destination = to_native(transmit.destination);
         let index = table.index_for(destination).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::AddrNotAvailable,
@@ -518,7 +743,7 @@ impl AsyncUdpSocket for MagicSocket {
             let bound = &table.sockets[index];
             match bound.socket.poll_recv(cx, bufs, meta) {
                 Poll::Ready(Ok(received)) => {
-                    return Poll::Ready(Ok(self.demultiplex(bound.ipv6, bufs, meta, received)));
+                    return Poll::Ready(Ok(self.demultiplex(bufs, meta, received)));
                 }
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                 Poll::Pending => {}
@@ -624,27 +849,85 @@ mod tests {
         assert_eq!(to_native(native), native);
     }
 
-    #[test]
-    fn maps_ipv4_receive_metadata_into_the_ipv6_view() {
-        let mut meta = RecvMeta {
-            addr: SocketAddr::from(([203, 0, 113, 8], 41_641)),
-            len: 1,
-            stride: 1,
-            ecn: None,
-            dst_ip: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))),
-        };
-        map_ipv4_metadata(&mut meta);
-        assert_eq!(
-            meta.addr,
-            SocketAddr::new(
-                IpAddr::V6(Ipv4Addr::new(203, 0, 113, 8).to_ipv6_mapped()),
-                41_641
-            )
-        );
-        assert_eq!(
-            meta.dst_ip,
-            Some(IpAddr::V6(Ipv4Addr::new(10, 0, 0, 2).to_ipv6_mapped()))
-        );
+    /// The whole point of the virtual address: however many real addresses a
+    /// peer moves between, QUIC only ever sees one, so a switch is not a
+    /// migration and the connection survives it.
+    #[tokio::test]
+    async fn a_peer_keeps_one_address_however_its_path_moves() {
+        let socket = MagicSocket::new(SocketSet::bind(0).await.unwrap()).unwrap();
+        let peer = Identity::generate().unwrap().node_id();
+        let virtual_addr = socket.attach_peer(peer);
+        assert!(is_virtual(to_native(virtual_addr)));
+
+        let lan = SocketAddr::from(([192, 168, 1, 20], 41_641));
+        let punched = SocketAddr::from(([203, 0, 113, 8], 51_820));
+        socket.set_path(peer, lan);
+        assert_eq!(socket.resolve(to_native(virtual_addr)), Some(lan));
+
+        // Both paths report themselves as the same peer, so packets in flight
+        // over the old one are not mistaken for a different connection.
+        for real in [lan, punched] {
+            socket.set_path(peer, real);
+            let mut meta = RecvMeta {
+                addr: real,
+                len: 1,
+                stride: 1,
+                ecn: None,
+                dst_ip: None,
+            };
+            socket.rewrite_source(&mut meta);
+            assert_eq!(meta.addr, virtual_addr, "{real} should look like the peer");
+            assert_eq!(socket.resolve(to_native(virtual_addr)), Some(real));
+        }
+    }
+
+    /// A peer with no usable path must not stall the endpoint driver: quinn
+    /// retries a would-block transmit immediately and forever.
+    #[tokio::test]
+    async fn sending_to_a_peer_with_no_path_is_dropped_rather_than_blocked() {
+        let socket = MagicSocket::new(SocketSet::bind(0).await.unwrap()).unwrap();
+        let peer = Identity::generate().unwrap().node_id();
+        let virtual_addr = socket.attach_peer(peer);
+        assert_eq!(socket.resolve(to_native(virtual_addr)), None);
+        socket
+            .try_send(&Transmit {
+                destination: virtual_addr,
+                ecn: None,
+                contents: b"a QUIC packet",
+                segment_size: None,
+                src_ip: None,
+            })
+            .expect("a pathless peer is not an error");
+    }
+
+    /// Anyone who can reach the port can forge a probe frame, so the addresses
+    /// a peer is remembered at have to be bounded.
+    #[tokio::test]
+    async fn a_peer_cannot_claim_unlimited_addresses() {
+        let socket = MagicSocket::new(SocketSet::bind(0).await.unwrap()).unwrap();
+        let peer = Identity::generate().unwrap().node_id();
+        socket.attach_peer(peer);
+        for port in 0..(MAX_PEER_ADDRESSES as u16 * 3) {
+            socket.set_path(peer, SocketAddr::from(([203, 0, 113, 8], 1_024 + port)));
+        }
+        let peers = socket.peers.read().unwrap();
+        assert_eq!(peers.peers[&peer].seen.len(), MAX_PEER_ADDRESSES);
+        assert_eq!(peers.by_real.len(), MAX_PEER_ADDRESSES);
+    }
+
+    /// Detaching has to take the address table with it, or a later session
+    /// would keep attributing a recycled address to a peer that has gone.
+    #[tokio::test]
+    async fn detaching_a_peer_forgets_every_address_it_was_seen_at() {
+        let socket = MagicSocket::new(SocketSet::bind(0).await.unwrap()).unwrap();
+        let peer = Identity::generate().unwrap().node_id();
+        socket.attach_peer(peer);
+        socket.set_path(peer, SocketAddr::from(([203, 0, 113, 8], 41_641)));
+        socket.detach_peer(peer);
+        let peers = socket.peers.read().unwrap();
+        assert!(peers.peers.is_empty());
+        assert!(peers.by_real.is_empty());
+        assert!(peers.by_virtual.is_empty());
     }
 
     #[test]

@@ -495,6 +495,34 @@ fn session_event_json(event: &SessionEvent) -> Value {
         SessionEvent::PathFailed { peer, detail } => {
             peer_state(peer, "failed", json!({ "detail": detail }))
         }
+        SessionEvent::PathChanged {
+            peer,
+            from,
+            to,
+            rtt,
+        } => peer_state(
+            peer,
+            path_state(*to),
+            json!({
+                "from": path_state(*from),
+                "rtt_ms": rtt.as_millis().min(u128::from(u64::MAX)) as u64,
+            }),
+        ),
+        SessionEvent::PathLost { peer } => peer_state(peer, "path_lost", json!({})),
+        SessionEvent::PathSwitchCost {
+            peer,
+            lost_packets,
+            congestion_events,
+            rtt_before,
+            rtt_after,
+        } => json!({
+            "event": "path_switch_cost",
+            "node_id": peer.to_string(),
+            "lost_packets": lost_packets,
+            "congestion_events": congestion_events,
+            "rtt_before_ms": rtt_before.as_millis().min(u128::from(u64::MAX)) as u64,
+            "rtt_after_ms": rtt_after.as_millis().min(u128::from(u64::MAX)) as u64,
+        }),
         SessionEvent::Connected { peer } => peer_state(peer, "connected", json!({})),
         SessionEvent::Disconnected { peer, detail } => {
             peer_state(peer, "disconnected", json!({ "detail": detail }))
@@ -541,6 +569,7 @@ fn path_state(path: PathKind) -> &'static str {
         PathKind::Lan => "lan",
         PathKind::DirectIpv6 => "direct_ip6",
         PathKind::Punched => "punched",
+        PathKind::Via => "via",
     }
 }
 

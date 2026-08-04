@@ -6,6 +6,7 @@ pub mod invite;
 pub mod lan;
 pub mod magicsock;
 pub mod network;
+pub mod path;
 pub mod probe;
 pub mod punch;
 pub mod session;
