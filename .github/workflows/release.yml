@@ -118,7 +118,11 @@ jobs:
           - runner: windows-latest
             target: aarch64-pc-windows-msvc
             label: windows-aarch64
-            msvc_arch: arm64
+            # The runner is x64, so this is the cross toolchain rather than the
+            # native ARM64 one. Asking for `arm64` puts ARM64 executables on
+            # PATH, and the first C compiler the build reaches for cannot run
+            # on the machine trying to run it.
+            msvc_arch: amd64_arm64
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
