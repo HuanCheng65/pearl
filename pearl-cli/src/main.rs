@@ -327,9 +327,17 @@ fn print_session_event(event: SessionEvent) {
         SessionEvent::PathLost { peer } => {
             println!("Path lost        {peer} · looking for another way through")
         }
-        SessionEvent::RelayedPath { peer } => {
-            println!("Relayed path     {peer} · carried by another player in the room")
+        SessionEvent::RelayedPath { peer, carrier } => {
+            println!("Relayed path     {peer} · carried by {carrier}")
         }
+        SessionEvent::Forwarding {
+            peers,
+            rate_kbps,
+            total_mb,
+        } => println!(
+            "Forwarding       {} player(s) · {rate_kbps} kbps · {total_mb:.1} MB so far",
+            peers.len(),
+        ),
         SessionEvent::PathSwitchCost {
             peer,
             from,

@@ -509,7 +509,19 @@ fn session_event_json(event: &SessionEvent) -> Value {
             }),
         ),
         SessionEvent::PathLost { peer } => peer_state(peer, "path_lost", json!({})),
-        SessionEvent::RelayedPath { peer } => peer_state(peer, "via", json!({})),
+        SessionEvent::RelayedPath { peer, carrier } => {
+            peer_state(peer, "via", json!({ "via": carrier.to_string() }))
+        }
+        SessionEvent::Forwarding {
+            peers,
+            rate_kbps,
+            total_mb,
+        } => json!({
+            "event": "forwarding",
+            "for": peers.iter().map(NodeId::to_string).collect::<Vec<_>>(),
+            "rate_kbps": rate_kbps,
+            "total_mb": total_mb,
+        }),
         SessionEvent::PathSwitchCost {
             peer,
             from,

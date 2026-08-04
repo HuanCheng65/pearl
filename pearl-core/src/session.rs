@@ -18,7 +18,7 @@ use crate::magicsock::{MagicSocket, ProbeStream};
 use crate::path::{Discovered, PathConfig, PathUpdate};
 use crate::probe::{NatProfile, ProbeOptions, ProbeReport};
 use crate::punch::{PathKind, PunchConfig, PunchOutcome, SessionId};
-use crate::relay::{PeerServices, Relay, RelayClient};
+use crate::relay::{CarriedPath, PeerServices, Relay, RelayClient};
 use crate::signal::{Peer, ServerMessage, SignalRole, SignalSession, create_room, signal_error};
 use crate::{lan, path, probe, punch, relay, transport, tunnel};
 
@@ -52,6 +52,9 @@ const PATH_DISCOVERY_QUEUE: usize = 8;
 const RELAY_PAIR_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a player gets to answer a request to carry packets.
 const RELAY_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often a machine that is carrying for others says so. Often enough to
+/// read as live in a launcher, rare enough to be free.
+const FORWARDING_REPORT_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct SessionOptions {
@@ -187,11 +190,22 @@ pub enum SessionEvent {
     WatchingGameLog {
         path: PathBuf,
     },
-    /// A third node in the room is carrying this peer's packets, because no
-    /// direct path could be found. It works, but it spends that node's
-    /// bandwidth and adds its round trip.
+    /// Another player in the room is carrying this peer's packets, because no
+    /// direct path could be found. It works, but it spends that player's
+    /// bandwidth and adds their round trip.
     RelayedPath {
         peer: NodeId,
+        /// Who is doing the carrying, so it can be named rather than left as
+        /// an anonymous slowdown.
+        carrier: NodeId,
+    },
+    /// This machine is carrying packets for others. Pushed while it lasts, so
+    /// a launcher can show whose traffic and how much of it.
+    Forwarding {
+        /// The players whose packets are being carried.
+        peers: Vec<NodeId>,
+        rate_kbps: u64,
+        total_mb: f64,
     },
     /// The guest's tunnel is being announced to the local network, so the
     /// room appears in the game's own multiplayer list.
@@ -399,9 +413,13 @@ where
         std::collections::HashMap::new();
     let mut clients: std::collections::HashMap<NodeId, Arc<RelayClient>> =
         std::collections::HashMap::new();
-    let (relay_paths, mut relayed) = tokio::sync::mpsc::channel(PATH_UPDATE_QUEUE);
+    let (relay_paths, mut relayed) = tokio::sync::mpsc::channel::<CarriedPath>(PATH_UPDATE_QUEUE);
     let mut discoveries: std::collections::HashMap<NodeId, tokio::sync::mpsc::Sender<Discovered>> =
         std::collections::HashMap::new();
+    // Who carries whom, so a path report can name the player rather than
+    // saying only that something in the middle is involved.
+    let mut carriers: std::collections::HashMap<NodeId, NodeId> = std::collections::HashMap::new();
+    let mut carried_traffic = ForwardingReport::default();
     let mut costs = JoinSet::new();
     let mut heartbeat = Instant::now() + SIGNAL_IDLE_HEARTBEAT;
     let mut addresses = AddressWatch::new(session.socket.clone(), session.probe.clone());
@@ -474,7 +492,7 @@ where
                             path: outcome.path,
                             rtt: outcome.rtt,
                         });
-                        report_path(&mut signal, report.peer, Some(&outcome), None).await;
+                        report_path(&mut signal, report.peer, Some(&outcome), carriers.get(&report.peer).copied(), None).await;
                         // The punch found a path; from here the path layer
                         // keeps it, and keeps looking for a better one.
                         let (found, discovered) = tokio::sync::mpsc::channel(PATH_DISCOVERY_QUEUE);
@@ -494,7 +512,7 @@ where
                         let detail = format!("{error:#}");
                         session.socket.detach_peer(report.peer);
                         emit(SessionEvent::PathFailed { peer: report.peer, detail: detail.clone() });
-                        report_path(&mut signal, report.peer, None, Some(&detail)).await;
+                        report_path(&mut signal, report.peer, None, None, Some(&detail)).await;
                     }
                 }
             }
@@ -508,16 +526,16 @@ where
                     emit,
                 );
             }
-            Some((peer, address)) = relayed.recv() => {
+            Some(carried) = relayed.recv() => {
                 // A third node is now carrying packets to a peer this side
                 // could not reach directly. Treat it as any other path: probe
                 // it, and let the path layer decide whether it works.
+                let (peer, carrier) = (carried.peer, carried.carrier);
                 let adopted = adopt_relayed_path(
                     RelayedPath {
                         socket: &session.socket,
                         local: session.identity.node_id(),
-                        peer,
-                        address,
+                        carried,
                     },
                     &mut discoveries,
                     &mut paths,
@@ -525,7 +543,8 @@ where
                 )
                 .await;
                 if adopted {
-                    emit(SessionEvent::RelayedPath { peer });
+                    carriers.insert(peer, carrier);
+                    emit(SessionEvent::RelayedPath { peer, carrier });
                 }
             }
             Some(joined) = costs.join_next() => {
@@ -554,6 +573,7 @@ where
                             peer: authenticated.node_id,
                             relay: session.relay.clone(),
                             client: RelayClient::new(
+                                authenticated.node_id,
                                 connection.clone(),
                                 session.socket.clone(),
                                 relay_paths.clone(),
@@ -613,6 +633,9 @@ where
                 // More often than a route's idle lifetime, so nothing this node
                 // carries outlives its usefulness by more than one beat.
                 session.relay.sweep();
+                if let Some(report) = carried_traffic.sample(&session.relay) {
+                    emit(report);
+                }
             }
             _ = sleep_until(addresses.next_check) => addresses.tick(),
             Some(joined) = addresses.refresh.join_next() => {
@@ -628,12 +651,54 @@ where
     }
 }
 
+/// Turns the forwarding node's running totals into a rate.
+///
+/// The launcher shows "carrying for X, Y at Z KB/s", which needs a delta and
+/// an interval, not a cumulative byte count. Nothing is reported while this
+/// machine is carrying nothing, so a session that never forwards stays quiet.
+#[derive(Debug, Default)]
+struct ForwardingReport {
+    last_total: u64,
+    last_sampled: Option<Instant>,
+}
+
+impl ForwardingReport {
+    fn sample(&mut self, relay: &Arc<Relay>) -> Option<SessionEvent> {
+        let carrying = relay.forwarding();
+        let total = relay.total_forwarded();
+        let now = Instant::now();
+        let elapsed = self.last_sampled.replace(now).map(|last| now - last);
+        let carried_since = total.saturating_sub(self.last_total);
+        self.last_total = total;
+        if carrying.is_empty() {
+            return None;
+        }
+        let rate_kbps = match elapsed {
+            Some(elapsed) if elapsed > Duration::ZERO => {
+                (carried_since as f64 * 8.0 / 1_000.0 / elapsed.as_secs_f64()) as u64
+            }
+            _ => 0,
+        };
+        let mut peers: Vec<NodeId> = carrying
+            .iter()
+            .flat_map(|route| route.between)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        peers.sort_by_key(|peer| peer.to_string());
+        Some(SessionEvent::Forwarding {
+            peers,
+            rate_kbps,
+            total_mb: total as f64 / 1_000_000.0,
+        })
+    }
+}
+
 /// A path a third node has offered to carry.
 struct RelayedPath<'a> {
     socket: &'a Arc<MagicSocket>,
     local: NodeId,
-    peer: NodeId,
-    address: SocketAddr,
+    carried: CarriedPath,
 }
 
 /// Puts a forwarded path into service, and reports whether it was new.
@@ -651,28 +716,28 @@ async fn adopt_relayed_path(
     updates: &tokio::sync::mpsc::Sender<(NodeId, PathUpdate)>,
 ) -> bool {
     let discovered = Discovered {
-        addr: found.address,
+        addr: found.carried.address,
         kind: PathKind::Via,
     };
-    if let Some(sender) = discoveries.get(&found.peer) {
+    if let Some(sender) = discoveries.get(&found.carried.peer) {
         if sender.send(discovered).await.is_ok() {
             return true;
         }
         // The path task is gone; fall through and start a new one.
-        discoveries.remove(&found.peer);
+        discoveries.remove(&found.carried.peer);
     }
 
-    found.socket.attach_peer(found.peer);
-    let probes = found.socket.subscribe(found.peer);
+    found.socket.attach_peer(found.carried.peer);
+    let probes = found.socket.subscribe(found.carried.peer);
     let (sender, receiver) = tokio::sync::mpsc::channel(PATH_DISCOVERY_QUEUE);
-    discoveries.insert(found.peer, sender);
+    discoveries.insert(found.carried.peer, sender);
     paths.spawn(path::maintain(path::PathTask {
         socket: found.socket.clone(),
         probes,
         local: found.local,
-        peer: found.peer,
+        peer: found.carried.peer,
         established: PunchOutcome {
-            peer_addr: found.address,
+            peer_addr: found.carried.address,
             path: PathKind::Via,
             // Unmeasured: the first heartbeat replaces it, and there is nothing
             // to rank it against anyway.
@@ -770,6 +835,7 @@ async fn report_path(
     signal: &mut Option<SignalSession>,
     peer: NodeId,
     outcome: Option<&PunchOutcome>,
+    carrier: Option<NodeId>,
     detail: Option<&str>,
 ) {
     let Some(client) = signal.as_mut() else {
@@ -779,7 +845,7 @@ async fn report_path(
         .path_report(
             peer,
             outcome.map(|outcome| outcome.path.report_name()),
-            None,
+            carrier,
             outcome.map(|outcome| outcome.rtt.as_millis().try_into().unwrap_or(u64::MAX)),
             detail,
         )
@@ -982,7 +1048,7 @@ where
                 path: punched.path,
                 rtt: punched.rtt,
             });
-            report_path(&mut signal, peer, Some(&punched), None).await;
+            report_path(&mut signal, peer, Some(&punched), None, None).await;
             punched
         }
         Err(direct) => {
@@ -991,11 +1057,11 @@ where
                 peer,
                 detail: detail.clone(),
             });
-            report_path(&mut signal, peer, None, Some(&detail)).await;
+            report_path(&mut signal, peer, None, None, Some(&detail)).await;
             // Nothing direct works. Someone else in the room may be able to
             // reach both ends, which is slower but is the difference between
             // playing and not.
-            let carried = search_for_relay(
+            let (carried, carrier) = search_for_relay(
                 RelaySearch {
                     socket: &socket,
                     endpoint: &endpoint,
@@ -1014,8 +1080,8 @@ where
             )
             .await
             .context(direct)?;
-            emit(SessionEvent::RelayedPath { peer });
-            report_path(&mut signal, peer, Some(&carried), None).await;
+            emit(SessionEvent::RelayedPath { peer, carrier });
+            report_path(&mut signal, peer, Some(&carried), Some(carrier), None).await;
             carried
         }
     };
@@ -1063,7 +1129,7 @@ where
     let services = PeerServices {
         peer,
         relay: relay.clone(),
-        client: RelayClient::new(connection.clone(), socket.clone(), relay_paths),
+        client: RelayClient::new(peer, connection.clone(), socket.clone(), relay_paths),
     };
     relay.add_peer(peer, connection.clone());
     let proxy = tunnel::run_guest_proxy(connection.clone(), listener, Some(services.clone()));
@@ -1074,6 +1140,7 @@ where
             probe: options.session.probe.clone(),
             local: identity.node_id(),
             nat: report.nat.clone(),
+            relay: relay.clone(),
             peer,
             connection,
             paths: path_reports,
@@ -1107,7 +1174,7 @@ async fn serve_relay_peers(
     password: RoomPassword,
     relay: Arc<Relay>,
     socket: Arc<MagicSocket>,
-    discovered: tokio::sync::mpsc::Sender<(NodeId, SocketAddr)>,
+    discovered: tokio::sync::mpsc::Sender<CarriedPath>,
 ) {
     let mut handshakes = JoinSet::new();
     let mut links = JoinSet::new();
@@ -1130,6 +1197,7 @@ async fn serve_relay_peers(
                             peer: authenticated.node_id,
                             relay: relay.clone(),
                             client: RelayClient::new(
+                                authenticated.node_id,
                                 connection.clone(),
                                 socket.clone(),
                                 discovered.clone(),
@@ -1158,7 +1226,7 @@ struct RelaySearch<'a> {
     /// The peer that could not be reached directly.
     host: NodeId,
     relay: &'a Arc<Relay>,
-    discovered: &'a tokio::sync::mpsc::Sender<(NodeId, SocketAddr)>,
+    discovered: &'a tokio::sync::mpsc::Sender<CarriedPath>,
     /// The relay leg is a path in its own right and is kept alive like any
     /// other, so its news goes to the same place.
     updates: &'a tokio::sync::mpsc::Sender<(NodeId, PathUpdate)>,
@@ -1176,7 +1244,7 @@ async fn search_for_relay(
     members: &[Peer],
     links: &mut JoinSet<Result<()>>,
     legs: &mut JoinSet<()>,
-) -> Result<PunchOutcome> {
+) -> Result<(PunchOutcome, NodeId)> {
     let candidates: Vec<&Peer> = members
         .iter()
         .filter(|peer| {
@@ -1198,13 +1266,16 @@ async fn search_for_relay(
                     name = %candidate.display_name,
                     "another player is carrying packets to the host",
                 );
-                return Ok(PunchOutcome {
-                    peer_addr: address,
-                    path: PathKind::Via,
-                    // Unmeasured; the path layer's first heartbeat replaces it.
-                    rtt: Duration::ZERO,
-                    candidates: Vec::new(),
-                });
+                return Ok((
+                    PunchOutcome {
+                        peer_addr: address,
+                        path: PathKind::Via,
+                        // Unmeasured; the path layer's first heartbeat replaces it.
+                        rtt: Duration::ZERO,
+                        candidates: Vec::new(),
+                    },
+                    candidate.node_id,
+                ));
             }
             Err(error) => {
                 tracing::info!(relay = %candidate.node_id, "could not be carried: {error:#}");
@@ -1275,6 +1346,7 @@ async fn try_relay_through(
 
     search.relay.add_peer(peer, connection.clone());
     let client = RelayClient::new(
+        peer,
         connection.clone(),
         search.socket.clone(),
         search.discovered.clone(),
@@ -1432,7 +1504,10 @@ struct Established {
     connection: quinn::Connection,
     paths: tokio::sync::mpsc::Receiver<(NodeId, PathUpdate)>,
     path_updates: tokio::sync::mpsc::Sender<(NodeId, PathUpdate)>,
-    relayed: tokio::sync::mpsc::Receiver<(NodeId, SocketAddr)>,
+    /// This machine's own forwarding, so what it carries for others can be
+    /// shown while it carries it.
+    relay: Arc<Relay>,
+    relayed: tokio::sync::mpsc::Receiver<CarriedPath>,
     discoveries: std::collections::HashMap<NodeId, tokio::sync::mpsc::Sender<Discovered>>,
 }
 
@@ -1447,6 +1522,8 @@ where
         .collect::<std::collections::HashMap<_, _>>();
     let mut costs = JoinSet::new();
     let mut paths = JoinSet::new();
+    let mut carried_traffic = ForwardingReport::default();
+    let mut carried_tick = Instant::now() + FORWARDING_REPORT_INTERVAL;
     // Signaling maintenance runs forever; parking it afterwards keeps `select!`
     // from polling a future that has already finished.
     let maintenance = async {
@@ -1485,13 +1562,13 @@ where
                     emit(cost);
                 }
             }
-            Some((peer, address)) = established.relayed.recv() => {
+            Some(carried) = established.relayed.recv() => {
+                let (peer, carrier) = (carried.peer, carried.carrier);
                 let adopted = adopt_relayed_path(
                     RelayedPath {
                         socket: &established.socket,
                         local: established.local,
-                        peer,
-                        address,
+                        carried,
                     },
                     &mut established.discoveries,
                     &mut paths,
@@ -1499,7 +1576,13 @@ where
                 )
                 .await;
                 if adopted {
-                    emit(SessionEvent::RelayedPath { peer });
+                    emit(SessionEvent::RelayedPath { peer, carrier });
+                }
+            }
+            _ = sleep_until(carried_tick) => {
+                carried_tick = Instant::now() + FORWARDING_REPORT_INTERVAL;
+                if let Some(report) = carried_traffic.sample(&established.relay) {
+                    emit(report);
                 }
             }
             Some(_) = paths.join_next() => {}

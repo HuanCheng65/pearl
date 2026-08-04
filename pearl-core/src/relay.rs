@@ -458,6 +458,17 @@ impl Relay {
         });
     }
 
+    /// Everything this node has carried, across every route.
+    pub fn total_forwarded(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .routes
+            .values()
+            .map(|route| route.forwarded_bytes)
+            .sum()
+    }
+
     /// What this node is currently carrying, for the launcher to display.
     pub fn forwarding(&self) -> Vec<Forwarding> {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -498,6 +509,9 @@ impl RelayLink for RelayRoute {
 /// The routes this node is using through one forwarding peer.
 #[derive(Debug)]
 pub struct RelayClient {
+    /// The player doing the carrying, so a path through them can be named
+    /// rather than reported as coming from nowhere.
+    carrier: NodeId,
     connection: Connection,
     socket: Arc<MagicSocket>,
     routes: Mutex<HashMap<u32, ClientRoute>>,
@@ -505,7 +519,18 @@ pub struct RelayClient {
     /// endpoint, so the first this side hears of a way to reach a peer is the
     /// forwarding node telling it — and the session has to be told in turn, or
     /// nothing would ever probe the new path.
-    discovered: mpsc::Sender<(NodeId, SocketAddr)>,
+    discovered: mpsc::Sender<CarriedPath>,
+}
+
+/// A way to reach one peer through another.
+#[derive(Debug, Clone, Copy)]
+pub struct CarriedPath {
+    /// Who is being reached.
+    pub peer: NodeId,
+    /// Who is carrying.
+    pub carrier: NodeId,
+    /// The address that stands for this route.
+    pub address: SocketAddr,
 }
 
 #[derive(Debug)]
@@ -518,11 +543,13 @@ struct ClientRoute {
 
 impl RelayClient {
     pub fn new(
+        carrier: NodeId,
         connection: Connection,
         socket: Arc<MagicSocket>,
-        discovered: mpsc::Sender<(NodeId, SocketAddr)>,
+        discovered: mpsc::Sender<CarriedPath>,
     ) -> Arc<Self> {
         Arc::new(Self {
+            carrier,
             connection,
             socket,
             routes: Mutex::new(HashMap::new()),
@@ -577,7 +604,11 @@ impl RelayClient {
         );
         drop(routes);
         tracing::info!(route, %peer, %address, "a forwarded path to a peer is open");
-        let _ = self.discovered.try_send((peer, address));
+        let _ = self.discovered.try_send(CarriedPath {
+            peer,
+            carrier: self.carrier,
+            address,
+        });
         address
     }
 
@@ -927,8 +958,18 @@ mod tests {
         let (carol_found, _carol_discovered) = mpsc::channel(8);
         let (alice_found, _alice_discovered) = mpsc::channel(8);
         let (bob_found, mut bob_discovered) = mpsc::channel(8);
-        let alice_client = RelayClient::new(alice_carol.clone(), alice_socket.clone(), alice_found);
-        let bob_client = RelayClient::new(bob_carol.clone(), bob_socket.clone(), bob_found);
+        let alice_client = RelayClient::new(
+            carol.node_id(),
+            alice_carol.clone(),
+            alice_socket.clone(),
+            alice_found,
+        );
+        let bob_client = RelayClient::new(
+            carol.node_id(),
+            bob_carol.clone(),
+            bob_socket.clone(),
+            bob_found,
+        );
 
         let unreachable = SocketAddr::from((Ipv4Addr::LOCALHOST, 1));
         let mut running = Vec::new();
@@ -940,6 +981,7 @@ mod tests {
                 peer,
                 relay: relay.clone(),
                 client: RelayClient::new(
+                    peer,
                     connection.clone(),
                     carol_socket.clone(),
                     carol_found.clone(),
@@ -986,12 +1028,17 @@ mod tests {
                 .await
                 .expect("the route request is answered")
                 .expect("Carol carries for two peers she has authenticated");
-        let (announced, bob_via) =
-            tokio::time::timeout(Duration::from_secs(5), bob_discovered.recv())
-                .await
-                .expect("Carol tells Bob about the route")
-                .expect("the channel stays open");
-        assert_eq!(announced, alice.node_id());
+        let carried = tokio::time::timeout(Duration::from_secs(5), bob_discovered.recv())
+            .await
+            .expect("Carol tells Bob about the route")
+            .expect("the channel stays open");
+        assert_eq!(carried.peer, alice.node_id());
+        assert_eq!(
+            carried.carrier,
+            carol.node_id(),
+            "a forwarded path names who is carrying it, not only where it goes",
+        );
+        let bob_via = carried.address;
 
         // Each side points the other's address at the forwarded path.
         let bob_addr = alice_socket.attach_peer(bob.node_id());
