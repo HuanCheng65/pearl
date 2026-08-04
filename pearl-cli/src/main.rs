@@ -51,6 +51,10 @@ enum Command {
         #[arg(long)]
         no_ipv6: bool,
 
+        /// Do not ask the router to forward a port.
+        #[arg(long)]
+        no_port_mapping: bool,
+
         /// Emit the full machine-readable report.
         #[arg(long)]
         json: bool,
@@ -133,6 +137,11 @@ struct SessionArgs {
     #[arg(long)]
     no_ipv6: bool,
 
+    /// Do not ask the router to forward a port. Pearl normally tries PCP,
+    /// NAT-PMP and UPnP, any of which saves it from guessing at the NAT.
+    #[arg(long)]
+    no_port_mapping: bool,
+
     /// Per-server STUN timeout in milliseconds.
     #[arg(long, default_value_t = 1_500)]
     stun_timeout_ms: u64,
@@ -168,6 +177,7 @@ impl SessionArgs {
                 self.stun_timeout_ms,
                 self.stun_servers,
                 !self.no_ipv6,
+                !self.no_port_mapping,
             ),
             relay_only: self.relay_only,
         })
@@ -203,11 +213,18 @@ async fn run(cli: Cli) -> Result<()> {
             timeout_ms,
             stun_servers,
             no_ipv6,
+            no_port_mapping,
             json,
         } => {
-            let report = probe::run(probe_options(port, timeout_ms, stun_servers, !no_ipv6))
-                .await
-                .context("probe network")?;
+            let report = probe::run(probe_options(
+                port,
+                timeout_ms,
+                stun_servers,
+                !no_ipv6,
+                !no_port_mapping,
+            ))
+            .await
+            .context("probe network")?;
             if json {
                 println!(
                     "{}",
@@ -281,11 +298,13 @@ fn probe_options(
     timeout_ms: u64,
     stun_servers: Vec<String>,
     ipv6: bool,
+    port_mapping: bool,
 ) -> ProbeOptions {
     let mut options = ProbeOptions {
         port,
         timeout: Duration::from_millis(timeout_ms),
         ipv6,
+        port_mapping,
         ..ProbeOptions::default()
     };
     if !stun_servers.is_empty() {
@@ -346,7 +365,8 @@ fn print_session_event(event: SessionEvent) {
             rtt.as_secs_f64() * 1_000.0,
         ),
         SessionEvent::PathFailed { peer, detail } => {
-            println!("Path failed      {peer} · {detail}")
+            println!("Path failed      {peer}");
+            print_wrapped(&detail);
         }
         SessionEvent::PathChanged {
             peer,
@@ -422,8 +442,35 @@ fn path_name(path: PathKind) -> &'static str {
     match path {
         PathKind::Lan => "LAN",
         PathKind::DirectIpv6 => "direct IPv6",
+        PathKind::Mapped => "forwarded port",
         PathKind::Punched => "UDP punched",
         PathKind::Via => "relayed",
+    }
+}
+
+/// Prints an explanation under a status line, wrapped to the column the other
+/// lines start at.
+///
+/// The reason a connection failed is a sentence or three, not a field value.
+/// Left on one line it runs off the terminal and the part that says what to do
+/// about it is the part that scrolls away.
+fn print_wrapped(text: &str) {
+    const INDENT: &str = "                 ";
+    const WIDTH: usize = 62;
+
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > WIDTH {
+            println!("{INDENT}{line}");
+            line.clear();
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    if !line.is_empty() {
+        println!("{INDENT}{line}");
     }
 }
 

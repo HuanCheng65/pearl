@@ -32,3 +32,6 @@ tokio-tungstenite.workspace = true
 time.workspace = true
 tracing.workspace = true
 x509-parser.workspace = true
+crab_nat = "0.8.1"
+igd-next = { version = "0.17.1", default-features = false, features = ["aio_tokio"] }
+netdev = { version = "0.45.0", default-features = false, features = ["gateway"] }

@@ -404,11 +404,11 @@ impl MagicSocket {
         let real = to_native(real);
         let mut peers = self.peers.write().unwrap_or_else(PoisonError::into_inner);
         peers.observe(peer, real);
-        if let Some(route) = peers.peers.get_mut(&peer) {
-            if route.active != Some(real) {
-                tracing::info!(%peer, %real, "peer traffic now leaves through a new path");
-                route.active = Some(real);
-            }
+        if let Some(route) = peers.peers.get_mut(&peer)
+            && route.active != Some(real)
+        {
+            tracing::info!(%peer, %real, "peer traffic now leaves through a new path");
+            route.active = Some(real);
         }
     }
 
@@ -695,7 +695,7 @@ impl MagicSocket {
         } else {
             meta.stride
         };
-        if meta.len == 0 || stride != FRAME_LEN || meta.len % FRAME_LEN != 0 {
+        if meta.len == 0 || stride != FRAME_LEN || !meta.len.is_multiple_of(FRAME_LEN) {
             return false;
         }
         let datagram = &buffer[..meta.len];

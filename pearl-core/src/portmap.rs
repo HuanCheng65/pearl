@@ -1,0 +1,316 @@
+//! Asking the router to forward a port, instead of guessing what it did.
+//!
+//! Hole punching infers a NAT's behaviour from the outside. A port mapping
+//! protocol asks it directly, and a router that answers turns the hardest NAT
+//! case into no NAT at all. Only one side of a pair has to succeed: once
+//! either end has an address the other can dial unprompted, the pair connects
+//! and neither side has to guess anything.
+//!
+//! Three protocols do the same job. PCP (RFC 6887) supersedes NAT-PMP
+//! (RFC 6886); UPnP IGD is unrelated, older, and still the only one some
+//! routers speak. They are tried in that order and the first answer wins:
+//! PCP and NAT-PMP cost one small UDP exchange against a gateway address we
+//! already know, while UPnP starts with SSDP discovery and HTTP.
+//!
+//! This is the one traversal technique that needs no server anywhere, which
+//! is why it is worth doing before anything cleverer.
+//!
+//! # Why the result is checked rather than trusted
+//!
+//! A mapping is only useful if it was made by the NAT the peer's packets
+//! actually arrive at. Behind two layers — a home router inside a carrier
+//! NAT, which is the common case on mobile and on many Chinese ISPs — the
+//! router happily grants a mapping on the middle network, and the address it
+//! reports is one no peer can reach. Announcing it would cost every peer a
+//! probe timeout for an address that can never answer. So where a protocol
+//! reports the external address, it is compared against what STUN saw; where
+//! they disagree the mapping is discarded and the reason logged.
+
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::num::NonZeroU16;
+use std::time::Duration;
+
+use crab_nat::{
+    GatewayAddress, InternetProtocol, PortMapping, PortMappingOptions, PortMappingType,
+};
+
+/// How long to wait for the whole attempt, across every protocol tried.
+///
+/// This sits in front of a session, so it is a budget rather than a timeout
+/// per protocol: a router that is not going to answer must not be able to
+/// delay a player who would have connected fine without one. Every protocol
+/// here talks to a device on the same LAN, so a gateway that is going to
+/// answer answers in tens of milliseconds; the budget is for the silence.
+///
+/// A network with nothing listening pays this once. The probe it belongs to
+/// is cached for the rest of the session.
+const BUDGET: Duration = Duration::from_millis(1_000);
+
+/// How patiently to retry a PCP or NAT-PMP request.
+///
+/// The RFC default doubles from 250ms for up to nine retries, which is built
+/// for keeping a mapping alive across a flaky link rather than for finding out
+/// quickly that nobody is home. Two retries inside the budget is enough to
+/// survive a dropped datagram on a LAN.
+const GATEWAY_RETRIES: usize = 2;
+const GATEWAY_FIRST_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// What to ask the gateway for. Routers clamp this down as they see fit.
+///
+/// Long enough that a session never renews in practice, which keeps this to
+/// one exchange at startup. A mapping that expires mid-session costs nothing
+/// anyway: established connections keep their own NAT state alive with
+/// traffic, and only a peer arriving later would miss the candidate.
+const LIFETIME: Duration = Duration::from_secs(7_200);
+
+/// Which protocol produced a mapping. Recorded so a field test can tell what
+/// a given network actually supports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Protocol {
+    Pcp,
+    NatPmp,
+    Upnp,
+}
+
+impl std::fmt::Display for Protocol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Pcp => "PCP",
+            Self::NatPmp => "NAT-PMP",
+            Self::Upnp => "UPnP IGD",
+        })
+    }
+}
+
+/// A port the gateway agreed to forward to this machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mapped {
+    pub external: SocketAddr,
+    pub protocol: Protocol,
+}
+
+/// What a gateway said, before it is known whether it is worth anything.
+///
+/// Separate from [`Mapped`] so the asking and the checking can happen at
+/// different times: the request needs nothing from STUN, so it runs alongside
+/// it rather than after, and [`accept`] settles it once both have answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Grant {
+    pub external_port: u16,
+    /// The external address the gateway claims, where the protocol reports one.
+    pub reported: Option<IpAddr>,
+    pub protocol: Protocol,
+}
+
+/// Asks the gateway to forward `local_port`.
+///
+/// Returns `None` whenever no gateway answers, which is the ordinary case on
+/// a network with no port mapping protocol enabled. Nothing here is an error
+/// worth failing a session over.
+pub async fn request(local_port: u16) -> Option<Grant> {
+    let port = NonZeroU16::new(local_port)?;
+    match tokio::time::timeout(BUDGET, attempt(port)).await {
+        Ok(grant) => grant,
+        Err(_) => {
+            tracing::debug!("no gateway answered a port mapping request in time");
+            None
+        }
+    }
+}
+
+async fn attempt(port: NonZeroU16) -> Option<Grant> {
+    // Run against both families at once. They are unrelated protocols talking
+    // to possibly different devices, and a network with neither is the common
+    // case — trying them in turn would make the budget the sum of two silences
+    // instead of the longer one.
+    let (gateway, upnp) = tokio::join!(gateway_protocols(port), upnp(port));
+
+    // PCP and NAT-PMP win ties. Where a router speaks both, they cost one UDP
+    // exchange against UPnP's discovery, description fetch and SOAP call, and
+    // the lease they hand back is the one the router itself prefers to renew.
+    if let Some(grant) = gateway {
+        return Some(grant);
+    }
+    match upnp {
+        Ok((external_port, reported)) => Some(Grant {
+            external_port,
+            reported: Some(IpAddr::V4(reported)),
+            protocol: Protocol::Upnp,
+        }),
+        Err(error) => {
+            tracing::debug!(%error, "no UPnP mapping");
+            None
+        }
+    }
+}
+
+/// PCP and NAT-PMP share a request and differ only in the reply, so one
+/// exchange against the default gateway tries both.
+async fn gateway_protocols(port: NonZeroU16) -> Option<Grant> {
+    let (gateway, local) = gateway_and_local_address()?;
+    match PortMapping::new(
+        gateway,
+        IpAddr::V4(local),
+        InternetProtocol::Udp,
+        port,
+        PortMappingOptions {
+            external_port: Some(port),
+            lifetime_seconds: Some(LIFETIME.as_secs() as u32),
+            timeout_config: Some(crab_nat::TimeoutConfig {
+                initial_timeout: GATEWAY_FIRST_TIMEOUT,
+                max_retries: GATEWAY_RETRIES,
+                max_retry_timeout: Some(BUDGET),
+            }),
+        },
+    )
+    .await
+    {
+        Ok(mapping) => {
+            let (protocol, reported) = match mapping.mapping_type() {
+                PortMappingType::Pcp { external_ip, .. } => (Protocol::Pcp, Some(external_ip)),
+                PortMappingType::NatPmp => (Protocol::NatPmp, None),
+            };
+            Some(Grant {
+                external_port: mapping.external_port().get(),
+                reported,
+                protocol,
+            })
+        }
+        Err(error) => {
+            tracing::debug!(%error, "no PCP or NAT-PMP mapping");
+            None
+        }
+    }
+}
+
+async fn upnp(port: NonZeroU16) -> io::Result<(u16, Ipv4Addr)> {
+    let gateway = igd_next::aio::tokio::search_gateway(igd_next::SearchOptions {
+        timeout: Some(BUDGET / 2),
+        ..igd_next::SearchOptions::default()
+    })
+    .await
+    .map_err(io::Error::other)?;
+
+    let local = local_ipv4().ok_or_else(|| io::Error::other("no local IPv4 address to map"))?;
+    let external = gateway
+        .get_any_address(
+            igd_next::PortMappingProtocol::UDP,
+            SocketAddr::from((local, port.get())),
+            LIFETIME.as_secs() as u32,
+            "Pearl",
+        )
+        .await
+        .map_err(io::Error::other)?;
+    let reported = gateway.get_external_ip().await.map_err(io::Error::other)?;
+
+    match reported {
+        IpAddr::V4(address) => Ok((external.port(), address)),
+        IpAddr::V6(_) => Err(io::Error::other(
+            "gateway reported an IPv6 external address",
+        )),
+    }
+}
+
+/// Decides whether a granted mapping is worth announcing.
+///
+/// `public_ip` is what STUN observed for this socket. It is both the address
+/// the candidate is built from — NAT-PMP reports none, and the others agree
+/// with it — and the check that the mapping sits on the outermost NAT.
+pub fn accept(grant: Grant, public_ip: Option<Ipv4Addr>) -> Option<Mapped> {
+    let Grant {
+        external_port,
+        reported,
+        protocol,
+    } = grant;
+    let Some(public_ip) = public_ip else {
+        // Without a STUN observation there is nothing to build an address
+        // from and nothing to check against. A forwarded port whose address
+        // is unknown is no use to a peer.
+        tracing::debug!(%protocol, "a mapping was granted but this socket has no public address");
+        return None;
+    };
+
+    if let Some(reported) = reported
+        && reported != IpAddr::V4(public_ip)
+    {
+        // The gateway forwarded a port on a network that is not the one the
+        // internet sees this machine on. Peers cannot reach it.
+        tracing::info!(
+            %protocol,
+            %reported,
+            %public_ip,
+            "ignoring a port mapping made behind another NAT"
+        );
+        return None;
+    }
+
+    let external = SocketAddr::from((public_ip, external_port));
+    tracing::info!(%protocol, %external, "the gateway forwarded a port");
+    Some(Mapped { external, protocol })
+}
+
+/// The default gateway, and the local address that reaches it.
+fn gateway_and_local_address() -> Option<(GatewayAddress, Ipv4Addr)> {
+    let gateway = netdev::get_default_gateway().ok()?;
+    let address = gateway.ipv4.first().copied()?;
+    Some((GatewayAddress::IpV4(address), local_ipv4()?))
+}
+
+/// This machine's own IPv4 address on the interface that carries the default
+/// route. PCP wants it in the request, and UPnP forwards to it.
+fn local_ipv4() -> Option<Ipv4Addr> {
+    let interface = netdev::get_default_interface().ok()?;
+    interface.ipv4.first().map(|network| network.addr())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PUBLIC: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 8);
+
+    fn grant(reported: Option<IpAddr>, protocol: Protocol) -> Grant {
+        Grant {
+            external_port: 41_000,
+            reported,
+            protocol,
+        }
+    }
+
+    #[test]
+    fn a_mapping_the_internet_agrees_with_is_announced() {
+        let mapped = accept(grant(Some(IpAddr::V4(PUBLIC)), Protocol::Pcp), Some(PUBLIC))
+            .expect("the gateway and STUN name the same address");
+        assert_eq!(mapped.external, SocketAddr::from((PUBLIC, 41_000)));
+        assert_eq!(mapped.protocol, Protocol::Pcp);
+    }
+
+    #[test]
+    fn a_mapping_on_a_middle_network_is_discarded() {
+        // A home router inside a carrier NAT grants the mapping and reports
+        // its own WAN address, which is in the carrier's private space. No
+        // peer can send anything there, so announcing it would only cost
+        // every peer a probe timeout.
+        let inner = IpAddr::V4(Ipv4Addr::new(100, 64, 3, 9));
+        assert_eq!(
+            accept(grant(Some(inner), Protocol::Upnp), Some(PUBLIC)),
+            None
+        );
+    }
+
+    #[test]
+    fn nat_pmp_is_trusted_because_it_reports_no_address_to_check() {
+        // NAT-PMP's reply carries no external address, so the only address
+        // available is the one STUN saw. A double NAT slips through here; PCP
+        // and UPnP are the ones that can catch it.
+        let mapped = accept(grant(None, Protocol::NatPmp), Some(PUBLIC))
+            .expect("a mapping with nothing to contradict it");
+        assert_eq!(mapped.external, SocketAddr::from((PUBLIC, 41_000)));
+    }
+
+    #[test]
+    fn a_mapping_is_useless_without_a_public_address() {
+        assert_eq!(accept(grant(None, Protocol::NatPmp), None), None);
+    }
+}

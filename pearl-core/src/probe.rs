@@ -41,6 +41,9 @@ pub struct ProbeOptions {
     /// Whether to use IPv6 at all. Clearing this is how a test forces the
     /// hole punching to run on a network where a direct v6 path would win.
     pub ipv6: bool,
+    /// Whether to ask the gateway to forward the port. Clearing it is for
+    /// measuring what the rest of the path layer manages without one.
+    pub port_mapping: bool,
 }
 
 impl Default for ProbeOptions {
@@ -48,6 +51,7 @@ impl Default for ProbeOptions {
         Self {
             port: DEFAULT_UDP_PORT,
             ipv6: true,
+            port_mapping: true,
             timeout: Duration::from_millis(1_500),
             stun_servers: DEFAULT_STUN_SERVERS
                 .iter()
@@ -79,6 +83,11 @@ pub enum CandidateKind {
     Lan,
     Ip6,
     Stun,
+    /// A port the gateway agreed to forward. Unlike a STUN observation, which
+    /// only describes a mapping the NAT made for one destination, this one
+    /// accepts packets from anybody, so a peer reaches it without any
+    /// coordination at all.
+    Mapped,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -259,6 +268,14 @@ async fn observe<S: stun::StunSocket>(
     let interface_ips = interface_addresses()?;
     let has_global_ipv6 = supports_ipv6 && interface_ips.iter().any(is_global_ipv6);
 
+    // Started before the STUN queries rather than after them. The gateway
+    // request needs nothing STUN produces, and on a network with no port
+    // mapping protocol it takes its whole budget to find that out — time that
+    // would otherwise be added to how long a room code takes to appear.
+    let mapping = options
+        .port_mapping
+        .then(|| tokio::spawn(crate::portmap::request(listen_addr.port())));
+
     let mut observations = Vec::with_capacity(options.stun_servers.len());
     let mut mapped_addresses = Vec::new();
     let mut timeout_count = 0;
@@ -293,12 +310,32 @@ async fn observe<S: stun::StunSocket>(
     let nat_class = classify_nat(&interface_ips, listen_addr.port(), &mapped_addresses);
     let udp_blocked =
         mapped_addresses.is_empty() && timeout_count > 0 && timeout_count == observations.len();
-    let candidates = collect_candidates(
+    let mut candidates = collect_candidates(
         &interface_ips,
         listen_addr.port(),
         &mapped_addresses,
         has_global_ipv6,
     );
+
+    // A forwarded port is worth having before anything is guessed, so it is
+    // part of describing the network rather than a rescue after the guessing
+    // fails. Whether the gateway's answer is worth anything can only be
+    // settled here, against what STUN saw.
+    if let Some(mapping) = mapping {
+        let public_ip = mapped_addresses
+            .iter()
+            .find_map(|address| match address.ip() {
+                IpAddr::V4(address) => Some(address),
+                IpAddr::V6(_) => None,
+            });
+        let granted = mapping.await.unwrap_or_else(|joined| {
+            tracing::debug!(%joined, "the port mapping request did not finish");
+            None
+        });
+        if let Some(mapped) = granted.and_then(|grant| crate::portmap::accept(grant, public_ip)) {
+            adopt_mapped_candidate(&mut candidates, mapped.external);
+        }
+    }
 
     Ok(ProbeReport {
         listen_addr,
@@ -369,7 +406,10 @@ fn collect_candidates(
         match candidate.kind {
             CandidateKind::Lan => lan_candidates.insert(candidate),
             CandidateKind::Ip6 => ipv6_candidates.insert(candidate),
-            CandidateKind::Stun => false,
+            // Neither is derived from an interface address: a STUN
+            // observation comes from the reply, a forwarded port from the
+            // gateway. Both are appended by the caller.
+            CandidateKind::Stun | CandidateKind::Mapped => false,
         };
     }
 
@@ -388,6 +428,24 @@ fn collect_candidates(
             }),
     );
     candidates
+}
+
+/// Records a forwarded port, replacing the STUN observation of the same
+/// address if there is one.
+///
+/// A gateway often hands back the very port the socket already uses, so the
+/// two describe one address. Keeping both would spend a probe on each and
+/// then report whichever answered first, which would hide whether the mapping
+/// is doing anything at all. The forwarded one is the truer description: it
+/// accepts packets from anybody, where a STUN observation only ever described
+/// a mapping the NAT made for one destination.
+fn adopt_mapped_candidate(candidates: &mut Vec<Candidate>, external: SocketAddr) {
+    candidates
+        .retain(|candidate| candidate.kind != CandidateKind::Stun || candidate.addr != external);
+    candidates.push(Candidate {
+        kind: CandidateKind::Mapped,
+        addr: external,
+    });
 }
 
 fn classify_nat(

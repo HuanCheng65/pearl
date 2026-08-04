@@ -596,6 +596,7 @@ fn path_state(path: PathKind) -> &'static str {
     match path {
         PathKind::Lan => "lan",
         PathKind::DirectIpv6 => "direct_ip6",
+        PathKind::Mapped => "mapped",
         PathKind::Punched => "punched",
         PathKind::Via => "via",
     }

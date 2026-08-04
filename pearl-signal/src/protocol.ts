@@ -6,9 +6,21 @@ const IPV4_ADDRESS_PATTERN = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3}):(\d{1,
 const IPV6_ADDRESS_PATTERN = /^\[([0-9A-Fa-f:.]+)\]:(\d{1,5})$/;
 
 export type Role = "host" | "guest";
-export type CandidateKind = "lan" | "ip6" | "stun";
+export type CandidateKind = "lan" | "ip6" | "stun" | "mapped";
+/// Kept beside the type so adding one to either is a single edit; a kind the
+/// service rejects is a candidate the peer never hears about.
+const CANDIDATE_KINDS: readonly CandidateKind[] = ["lan", "ip6", "stun", "mapped"];
+
+function isCandidateKind(value: unknown): value is CandidateKind {
+  return CANDIDATE_KINDS.includes(value as CandidateKind);
+}
 export type NatClass = "eim" | "edm" | "none" | "unknown";
-export type PathKind = "ip6" | "ip4" | "punched" | "via";
+export type PathKind = "ip6" | "ip4" | "mapped" | "punched" | "via";
+const PATH_KINDS: readonly PathKind[] = ["ip6", "ip4", "mapped", "punched", "via"];
+
+function isPathKind(value: unknown): value is PathKind {
+  return PATH_KINDS.includes(value as PathKind);
+}
 
 export interface Candidate {
   kind: CandidateKind;
@@ -163,7 +175,7 @@ function parseEndpoint(value: Record<string, unknown>): ParseResult {
     if (!isRecord(candidate)) {
       return invalid("bad_candidate", "candidate must be an object");
     }
-    if (candidate.kind !== "lan" && candidate.kind !== "ip6" && candidate.kind !== "stun") {
+    if (!isCandidateKind(candidate.kind)) {
       return invalid("bad_candidate", "candidate kind is unsupported");
     }
     if (typeof candidate.addr !== "string" || !isSocketAddress(candidate.addr)) {
@@ -202,7 +214,7 @@ function parsePathReport(value: Record<string, unknown>): ParseResult {
     return invalid("bad_peer", "peer must encode an Ed25519 public key");
   }
   const best = value.best;
-  if (best !== null && best !== "ip6" && best !== "ip4" && best !== "punched" && best !== "via") {
+  if (best !== null && !isPathKind(best)) {
     return invalid("bad_path", "best path is unsupported");
   }
   if (best === "via" && !isNodeId(value.via)) {

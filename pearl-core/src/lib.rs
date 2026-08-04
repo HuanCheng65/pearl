@@ -7,6 +7,7 @@ pub mod lan;
 pub mod magicsock;
 pub mod network;
 pub mod path;
+pub mod portmap;
 pub mod probe;
 pub mod punch;
 pub mod relay;

@@ -38,7 +38,7 @@ jobs:
           ref: ${{ inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.87.0
+          toolchain: 1.97.1
       - id: package
         shell: bash
         run: |
@@ -80,7 +80,7 @@ jobs:
           ref: ${{ inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.87.0
+          toolchain: 1.97.1
           targets: ${{ matrix.target }}
       - name: Install MUSL toolchain
         run: |
@@ -130,7 +130,7 @@ jobs:
           ref: ${{ inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.87.0
+          toolchain: 1.97.1
           targets: ${{ matrix.target }}
       - uses: ilammy/msvc-dev-cmd@v1
         with:
@@ -166,7 +166,7 @@ jobs:
           ref: ${{ inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.87.0
+          toolchain: 1.97.1
           targets: x86_64-apple-darwin,aarch64-apple-darwin
       - name: Build both architectures
         run: |

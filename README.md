@@ -58,7 +58,12 @@ cargo run -p pearl-cli -- probe --json \
 
 The preferred UDP port is `25585`. Pearl selects an ephemeral port when that port is occupied and says so, because a router forward or firewall rule written for the preferred port stops applying the moment that happens.
 
-Pass `--no-ipv6` to ignore IPv6 and connect over IPv4 only. Where both players have working IPv6 the direct v6 path always wins, so this is how you exercise the hole punching everyone else depends on. Both ends have to pass it.
+Pearl also asks the router to forward that port, over PCP, NAT-PMP or UPnP IGD, whichever answers. A router that does turns the hardest NAT case into no NAT at all, and only one of the two players needs it to work. Nothing is forwarded on a router with all three disabled, which is the common default; Pearl falls back to hole punching and says so.
+
+Two flags exist for measuring what the rest of the path layer manages on its own, and both ends have to pass them:
+
+- `--no-ipv6` ignores IPv6 and connects over IPv4 only. Where both players have working IPv6 the direct v6 path always wins, so this is how you exercise the hole punching everyone else depends on.
+- `--no-port-mapping` skips asking the router.
 
 ## Run The Signal Service
 

@@ -16,8 +16,8 @@ use crate::identity::{Identity, NodeId};
 use crate::invite::{Invite, RoomPassword};
 use crate::magicsock::{MagicSocket, ProbeStream};
 use crate::path::{Discovered, PathConfig, PathUpdate};
-use crate::probe::{NatProfile, ProbeOptions, ProbeReport};
-use crate::punch::{PathKind, PunchConfig, PunchOutcome, SessionId};
+use crate::probe::{NatClass, NatProfile, ProbeOptions, ProbeReport};
+use crate::punch::{PathKind, PunchConfig, PunchError, PunchOutcome, SessionId};
 use crate::relay::{CarriedPath, PeerServices, Relay, RelayClient};
 use crate::signal::{Peer, ServerMessage, SignalRole, SignalSession, create_room, signal_error};
 use crate::{lan, path, probe, punch, relay, transport, tunnel};
@@ -1056,12 +1056,15 @@ where
             punched
         }
         Err(direct) => {
-            let detail = format!("{direct:#}");
+            // The player gets the reason; the room's diagnostics get the whole
+            // chain, mechanism and all.
+            let reason = format!("{direct}");
+            let chain = format!("{direct:#}");
             emit(SessionEvent::PathFailed {
                 peer,
-                detail: detail.clone(),
+                detail: reason,
             });
-            report_path(&mut signal, peer, None, None, Some(&detail)).await;
+            report_path(&mut signal, peer, None, None, Some(&chain)).await;
             // Nothing direct works. Someone else in the room may be able to
             // reach both ends, which is slower but is the difference between
             // playing and not.
@@ -1258,7 +1261,7 @@ async fn search_for_relay(
         })
         .collect();
     if candidates.is_empty() {
-        bail!("no other player in the room offered to carry packets");
+        bail!("and nobody else is in the room to carry it");
     }
 
     let mut refusals = Vec::new();
@@ -1476,11 +1479,12 @@ async fn punch_peer(
         .context("parse signaling punch session ID")?;
     let peer_nat = command.peer_nat.clone();
 
+    let peer = command.peer;
     punch::punch_with_nat(
         socket.clone(),
         probes,
         local,
-        command.peer,
+        peer,
         &command.candidates,
         command.start_at,
         local_nat.class,
@@ -1488,14 +1492,58 @@ async fn punch_peer(
         PunchConfig::default(),
     )
     .await
-    .map_err(anyhow::Error::from)
-    .with_context(|| {
-        let diagnostics = serde_json::json!({
-            "local_nat": local_nat,
-            "peer_nat": peer_nat,
-        });
-        format!("establish a direct UDP path; diagnostics: {diagnostics}")
+    .map_err(|error| {
+        // Mapping classes and probe counts are for whoever is debugging Pearl,
+        // so they go to the log. What comes back to the caller is the reason.
+        tracing::warn!(%peer, ?local_nat, ?peer_nat, %error, "no direct path");
+        let reason = match &error {
+            PunchError::NoCandidates => {
+                "the other player published no address this machine can reach".to_owned()
+            }
+            PunchError::Io(_) => "the local UDP socket failed".to_owned(),
+            PunchError::Timeout(_) => no_direct_path_reason(&local_nat, &peer_nat),
+        };
+        anyhow::Error::from(error).context(reason)
     })
+}
+
+/// Why no direct path could be made, in terms a player can act on.
+///
+/// The mechanism is of no use to somebody who just wants to play: knowing that
+/// 3072 guesses went out and none came back does not tell them whether to
+/// change networks, ask a friend to join, or open a firewall. Each branch here
+/// ends in the thing that would actually change the outcome.
+fn no_direct_path_reason(local: &NatProfile, peer: &NatProfile) -> String {
+    let blocked = match (local.udp_blocked, peer.udp_blocked) {
+        (true, true) => Some("both networks block UDP"),
+        (true, false) => Some("this network blocks UDP"),
+        (false, true) => Some("the other player's network blocks UDP"),
+        (false, false) => None,
+    };
+    if let Some(blocked) = blocked {
+        return format!(
+            "{blocked}, and no amount of hole punching gets around that. \
+             Another player in the room can carry the traffic, or try a network \
+             that does not filter UDP."
+        );
+    }
+
+    match (local.class, peer.class) {
+        (NatClass::Edm, NatClass::Edm) => "both sides are behind a symmetric NAT, which gives \
+             every connection a different unpredictable port, so neither side can be told where \
+             to send. A third player in the room can carry the traffic between you. Otherwise \
+             either side moving to another network usually settles it — home broadband and wired \
+             connections behave, phone hotspots and campus networks often do not."
+            .to_owned(),
+        (NatClass::Edm, _) | (_, NatClass::Edm) => "one side is behind a symmetric NAT and \
+             guessing which port it opened did not land. Trying again sometimes works, and a \
+             third player in the room can carry the traffic in the meantime."
+            .to_owned(),
+        _ => "no candidate address answered, which usually means a firewall dropped the probes. \
+             Allow Pearl through the firewall on both machines, or let a third player in the \
+             room carry the traffic."
+            .to_owned(),
+    }
 }
 
 /// Everything a guest keeps running alongside the tunnel.
@@ -1693,6 +1741,40 @@ mod tests {
             display_name: role.to_owned(),
             endpoint: None,
             forward_capable: false,
+        }
+    }
+
+    fn nat(class: NatClass, udp_blocked: bool) -> NatProfile {
+        NatProfile {
+            class,
+            ip6: false,
+            udp_blocked,
+        }
+    }
+
+    #[test]
+    fn a_failed_punch_says_what_the_player_can_do_about_it() {
+        let symmetric =
+            no_direct_path_reason(&nat(NatClass::Edm, false), &nat(NatClass::Edm, false));
+        assert!(
+            symmetric.contains("third player"),
+            "the one rescue for two symmetric NATs has to be named: {symmetric}"
+        );
+        assert!(
+            symmetric.contains("another network"),
+            "changing networks is the other thing that works: {symmetric}"
+        );
+
+        let blocked = no_direct_path_reason(&nat(NatClass::Eim, false), &nat(NatClass::Eim, true));
+        assert!(
+            blocked.contains("other player's network blocks UDP"),
+            "a blocked side has to be named, not averaged into a generic failure: {blocked}"
+        );
+
+        // Whatever the classes, nothing that reaches a player should read like
+        // an internal counter.
+        for reason in [symmetric, blocked] {
+            assert!(!reason.contains("Edm") && !reason.contains("sent(v4"));
         }
     }
 

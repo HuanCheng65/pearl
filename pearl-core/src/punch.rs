@@ -19,6 +19,8 @@ use crate::probe::{Candidate, CandidateKind, NatClass};
 const RECV_BUFFER_LEN: usize = 1_200;
 const MAX_PEER_REFLEXIVE_CANDIDATES: usize = 16;
 const MIN_GUESSED_PORT: u16 = 1_024;
+/// How many paced guesses one late timer wake-up may release at once.
+const MAX_GUESS_CATCH_UP: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SessionId([u8; 8]);
@@ -71,6 +73,10 @@ impl std::error::Error for SessionIdError {}
 pub enum PathKind {
     Lan,
     DirectIpv6,
+    /// A port the gateway forwards on request. Ranked above a punched path
+    /// because it does not depend on the NAT still holding a mapping it made
+    /// for one destination: it answers anybody, for as long as the lease runs.
+    Mapped,
     Punched,
     /// Carried by a third node that can reach both ends. Ranked last: it costs
     /// that node's bandwidth and adds its round trip to ours.
@@ -80,8 +86,9 @@ pub enum PathKind {
 impl PathKind {
     pub(crate) fn priority(self) -> u8 {
         match self {
-            Self::Lan => 4,
-            Self::DirectIpv6 => 3,
+            Self::Lan => 5,
+            Self::DirectIpv6 => 4,
+            Self::Mapped => 3,
             Self::Punched => 2,
             Self::Via => 1,
         }
@@ -103,6 +110,7 @@ impl PathKind {
         match self {
             Self::Lan => "ip4",
             Self::DirectIpv6 => "ip6",
+            Self::Mapped => "mapped",
             Self::Punched => "punched",
             Self::Via => "via",
         }
@@ -741,42 +749,67 @@ async fn birthday_eim(
         return Err(PunchError::Timeout(*diagnostics));
     }
 
-    let guess_rounds: Vec<_> = (0..config.birthday_guess_rounds)
-        .map(|_| random_guess_addresses(&peer_ips, config.birthday_guess_count))
+    let guesses: Vec<_> = (0..config.birthday_guess_rounds)
+        .flat_map(|_| random_guess_addresses(&peer_ips, config.birthday_guess_count))
         .collect();
+    let window = config
+        .birthday_round_interval
+        .saturating_mul(config.birthday_guess_rounds as u32)
+        .min(
+            config
+                .birthday_duration
+                .saturating_sub(config.birthday_initial_delay),
+        );
     tracing::info!(
-        rounds = guess_rounds.len(),
-        per_round = guess_rounds.first().map_or(0, Vec::len),
+        guesses = guesses.len(),
+        window_ms = window.as_millis(),
         "guessing peer mappings as the EIM side"
     );
-    birthday_eim_with_rounds(puncher, candidates, guess_rounds, config, diagnostics).await
+    birthday_eim_paced(puncher, candidates, guesses, window, config, diagnostics).await
 }
 
-async fn birthday_eim_with_rounds(
+/// Sends the guesses one at a time, evenly spread across `window`.
+///
+/// A round's worth of guesses fired back to back is indistinguishable from a
+/// port scan — one source, hundreds of destination ports, no gaps — and that
+/// is what consumer routers and carrier NAT drop or rate-limit first. It also
+/// asks the local NAT for hundreds of session table entries at once. Neither
+/// shows up as an error: `send_to` reports success and the packets are gone.
+/// Field testing found 3072 guesses arriving as zero packets at a peer that
+/// had its mappings open the whole time.
+///
+/// The total number of guesses and the time they span are unchanged; only the
+/// shape is. Success depends on how many guesses land inside the peer's
+/// window, so trading burst for an even rate costs nothing in probability.
+async fn birthday_eim_paced(
     puncher: &mut Puncher<'_>,
     candidates: &mut Vec<Candidate>,
-    guess_rounds: Vec<Vec<SocketAddr>>,
+    guesses: Vec<SocketAddr>,
+    window: Duration,
     config: &PunchConfig,
     diagnostics: &mut PunchDiagnostics,
 ) -> Result<PunchOutcome, PunchError> {
     let started = Instant::now();
     let deadline = started + config.birthday_duration;
-    let mut next_round = started + config.birthday_initial_delay;
-    let mut rounds_sent = 0;
+    let pace = window
+        .checked_div(guesses.len().max(1) as u32)
+        .unwrap_or(window);
+    let mut next_guess = started + config.birthday_initial_delay;
+    let mut fired = 0;
     let mut sent = HashMap::<u64, SentProbe>::new();
     let mut selection = Selection::new(candidates, config);
     let mut peer_reflexive_count = 0;
 
     loop {
-        let round_deadline = if rounds_sent < guess_rounds.len() {
-            next_round
+        let pending = if fired < guesses.len() {
+            next_guess
         } else {
             deadline
         };
         let wake_at = selection
             .deadline
             .unwrap_or(deadline)
-            .min(round_deadline)
+            .min(pending)
             .min(deadline);
         tokio::select! {
             _ = sleep_until(wake_at) => {
@@ -784,20 +817,29 @@ async fn birthday_eim_with_rounds(
                 if selection.expired(now) || now >= deadline {
                     break;
                 }
-                if rounds_sent < guess_rounds.len() && now >= next_round {
-                    for &address in &guess_rounds[rounds_sent] {
-                        send_probe(
-                            puncher,
-                            address,
-                            PathKind::Punched,
-                            &mut sent,
-                            diagnostics,
-                        )
-                        .await;
-                        diagnostics.birthday_guesses += 1;
-                    }
-                    rounds_sent += 1;
-                    next_round = now + config.birthday_round_interval;
+                let mut released = 0;
+                while fired < guesses.len()
+                    && now >= next_guess
+                    && released < MAX_GUESS_CATCH_UP
+                {
+                    send_probe(
+                        puncher,
+                        guesses[fired],
+                        PathKind::Punched,
+                        &mut sent,
+                        diagnostics,
+                    )
+                    .await;
+                    diagnostics.birthday_guesses += 1;
+                    fired += 1;
+                    released += 1;
+                    next_guess += pace;
+                }
+                // A timer that woke late owes several guesses. Paying the debt
+                // in full would put back the burst this function exists to
+                // avoid, so the schedule slips instead.
+                if next_guess < now {
+                    next_guess = now + pace;
                 }
             }
             inbound = puncher.probes.recv() => {
@@ -986,6 +1028,7 @@ pub(crate) fn path_for_candidate(candidate: &Candidate) -> PathKind {
     match candidate.kind {
         CandidateKind::Lan => PathKind::Lan,
         CandidateKind::Ip6 => PathKind::DirectIpv6,
+        CandidateKind::Mapped => PathKind::Mapped,
         CandidateKind::Stun => PathKind::Punched,
     }
 }
@@ -1119,6 +1162,26 @@ mod tests {
             config.birthday_initial_delay
                 + config.birthday_round_interval * config.birthday_guess_rounds as u32
                 >= config.birthday_duration / 2
+        );
+    }
+
+    #[test]
+    fn guesses_leave_spread_out_rather_than_in_bursts() {
+        let config = PunchConfig::default();
+        let total = config.birthday_guess_count * config.birthday_guess_rounds;
+        let window = config.birthday_round_interval * config.birthday_guess_rounds as u32;
+
+        // The guessing has to finish inside the window it is given, or the
+        // tail of it lands after the peer has closed its mappings.
+        assert!(window <= config.birthday_duration - config.birthday_initial_delay);
+
+        // A whole round used to leave inside one millisecond, which reads as a
+        // port scan to anything counting. Whatever these numbers become, two
+        // guesses must not share an instant.
+        let pace = window / total as u32;
+        assert!(
+            pace >= Duration::from_micros(500),
+            "{pace:?} between guesses is still a burst"
         );
     }
 
