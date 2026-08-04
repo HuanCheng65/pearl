@@ -216,6 +216,8 @@ RUST_LOG=pearl_core=debug cargo run -p pearl-cli -- join '<INVITE>'
 
 Use [docs/M2_TESTING.md](docs/M2_TESTING.md) for the two-machine acceptance procedure and result template.
 
+Two scripts measure what a network will actually do, which the logs cannot tell you. `scripts/nat-mapping-survey.py` reports how many concurrent mappings the NAT hands out, whether they share one public address, and how they are laid out in the port space. `scripts/nat-alloc-pattern.py` reports whether ports come from one counter or one per destination, which decides whether a peer can predict them at all. Run both on a machine before reading anything into a hole punch that did not connect. [docs/TRAVERSAL_PLAN.md](docs/TRAVERSAL_PLAN.md) records what they have already established and what is planned on top of it.
+
 ## Release
 
 The version lives in one place: `version` under `[workspace.package]` in the

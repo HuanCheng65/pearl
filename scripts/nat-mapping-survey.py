@@ -116,12 +116,41 @@ def survey(count: int, server: tuple[str, int]) -> None:
         print(f"adjacent pairs   {sequential}/{len(gaps)} differ by exactly 1")
         print(f"median gap       {sorted(gaps)[len(gaps) // 2]}")
 
-    span = 65535 - 1024 + 1
-    hit = 1 - (1 - len(distinct) / span) ** 3072
-    print(f"\n3072 random guesses would hit one of these with probability {hit:.1%}")
-    if len(distinct) < count * 0.9:
-        print("The NAT gave out fewer mappings than were asked for. That cap,")
-        print("not the guessing, is what bounds the success rate here.")
+    # The runs are what decide whether a peer has to guess at all. Scanning
+    # every S-th port is certain to land inside any run of S or more
+    # consecutive ports, so the longest run sets how few probes it takes to be
+    # sure of a hit — no probability involved. A set that is one long run is
+    # the best case; one broken into short runs is barely better than random.
+    runs, current = [], 1
+    for gap in gaps:
+        if gap == 1:
+            current += 1
+        else:
+            runs.append(current)
+            current = 1
+    runs.append(current)
+    runs.sort(reverse=True)
+    span = distinct[-1] - distinct[0] + 1
+    print(f"\nruns of consecutive ports  {len(runs)}")
+    print(f"longest run                {runs[0]}")
+    print(f"run lengths (top 5)        {runs[:5]}")
+    print(f"span occupied              {span} ports for {len(distinct)} mappings")
+
+    scannable = 65535 - 1024 + 1
+    print()
+    if runs[0] >= 2:
+        probes = -(-scannable // runs[0])
+        print(f"A peer scanning every {runs[0]}th port is CERTAIN to hit one of")
+        print(f"these, and needs {probes} probes to do it.")
+        random_expected = 3072 * len(distinct) / scannable
+        print(f"Random spraying needs 3072 probes for {random_expected:.0f} expected hits.")
+        if probes < 3072:
+            print(f"So the scan is {3072 / probes:.0f}x cheaper AND certain instead of likely.")
+        else:
+            print("So the scan costs more than spraying and buys certainty for it.")
+    else:
+        print("No two mappings are adjacent, so there is no run to scan for.")
+        print("Only random spraying applies here.")
 
 
 if __name__ == "__main__":
