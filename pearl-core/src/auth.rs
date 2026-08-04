@@ -238,8 +238,13 @@ mod tests {
 
     use super::*;
     use crate::invite::HostFingerprint;
+    use crate::magicsock::MagicSocket;
     use crate::network::SocketSet;
     use crate::transport::{HostIdentity, accept_one, client_endpoint, connect_one, host_endpoint};
+
+    async fn bound_socket() -> std::sync::Arc<MagicSocket> {
+        MagicSocket::new(SocketSet::bind(0).await.unwrap()).unwrap()
+    }
 
     /// The endpoints are returned so the caller keeps them alive; a
     /// `Connection` alone does not hold its endpoint open.
@@ -248,13 +253,8 @@ mod tests {
         guest_identity: &Identity,
         expected_host: HostIdentity,
     ) -> (Connection, Connection, quinn::Endpoint, quinn::Endpoint) {
-        let host = host_endpoint(SocketSet::bind(0).await.unwrap(), host_identity).unwrap();
-        let guest = client_endpoint(
-            SocketSet::bind(0).await.unwrap(),
-            guest_identity,
-            expected_host,
-        )
-        .unwrap();
+        let host = host_endpoint(bound_socket().await, host_identity).unwrap();
+        let guest = client_endpoint(bound_socket().await, guest_identity, expected_host).unwrap();
         let host_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, host.local_addr().unwrap().port()));
         let (accepted, connected) = tokio::join!(accept_one(&host), connect_one(&guest, host_addr));
         (accepted.unwrap(), connected.unwrap(), host, guest)

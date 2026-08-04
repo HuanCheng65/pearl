@@ -14,7 +14,6 @@ use rustls::{CertificateError, DigitallySignedStruct, DistinguishedName, Error, 
 use crate::identity::{Identity, NodeId, node_id_from_certificate};
 use crate::invite::HostFingerprint;
 use crate::magicsock::MagicSocket;
-use crate::network::SocketSet;
 
 const ALPN: &[u8] = b"pearl/1";
 const MAX_UDP_PAYLOAD_SIZE: u16 = 1_200;
@@ -171,16 +170,16 @@ impl ClientCertVerifier for PeerVerifier {
     }
 }
 
-pub fn host_endpoint(sockets: SocketSet, identity: &Identity) -> Result<Endpoint> {
-    endpoint(sockets, Some(server_config(identity)?))
+pub fn host_endpoint(socket: Arc<MagicSocket>, identity: &Identity) -> Result<Endpoint> {
+    endpoint(socket, Some(server_config(identity)?))
 }
 
 pub fn client_endpoint(
-    sockets: SocketSet,
+    socket: Arc<MagicSocket>,
     identity: &Identity,
     expected_host: HostIdentity,
 ) -> Result<Endpoint> {
-    let mut endpoint = endpoint(sockets, None)?;
+    let mut endpoint = endpoint(socket, None)?;
     endpoint.set_default_client_config(client_config(identity, expected_host)?);
     Ok(endpoint)
 }
@@ -230,12 +229,12 @@ fn transport_config() -> Arc<TransportConfig> {
     Arc::new(config)
 }
 
-fn endpoint(sockets: SocketSet, server_config: Option<ServerConfig>) -> Result<Endpoint> {
-    let socket = MagicSocket::new(sockets).context("build the magic socket for QUIC")?;
+fn endpoint(socket: Arc<MagicSocket>, server_config: Option<ServerConfig>) -> Result<Endpoint> {
     let mut endpoint_config = EndpointConfig::default();
     endpoint_config
         .max_udp_payload_size(MAX_UDP_PAYLOAD_SIZE)
         .context("set QUIC maximum UDP payload size")?;
+    socket.mark_driven();
     Endpoint::new_with_abstract_socket(
         endpoint_config,
         server_config,
@@ -298,15 +297,17 @@ mod tests {
     }
 
     async fn host_at(identity: &Identity) -> (Endpoint, u16) {
-        let sockets = SocketSet::bind(0).await.unwrap();
-        let endpoint = host_endpoint(sockets, identity).unwrap();
+        let endpoint = host_endpoint(bound_socket().await, identity).unwrap();
         let port = endpoint.local_addr().unwrap().port();
         (endpoint, port)
     }
 
     async fn guest_for(identity: &Identity, expected_host: HostIdentity) -> Endpoint {
-        let sockets = SocketSet::bind(0).await.unwrap();
-        client_endpoint(sockets, identity, expected_host).unwrap()
+        client_endpoint(bound_socket().await, identity, expected_host).unwrap()
+    }
+
+    async fn bound_socket() -> Arc<MagicSocket> {
+        MagicSocket::new(crate::network::SocketSet::bind(0).await.unwrap()).unwrap()
     }
 
     #[tokio::test]
@@ -339,7 +340,7 @@ mod tests {
     /// (`net.ipv6.conf.all.disable_ipv6=1`), so reachability has to be proven
     /// by an actual round trip rather than by a successful bind.
     async fn ipv6_loopback_works() -> bool {
-        let Ok(server) = SocketSet::bind(0).await else {
+        let Ok(server) = crate::network::SocketSet::bind(0).await else {
             return false;
         };
         let Some(listener) = server.ipv6() else {

@@ -1,6 +1,7 @@
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -9,7 +10,8 @@ use tokio::time::{timeout, timeout_at};
 use crate::auth::{AuthenticationMode, GuestAuthentication};
 use crate::identity::{Identity, NodeId};
 use crate::invite::{Invite, JoinTarget};
-use crate::probe::{BoundProbe, NatProfile, ProbeOptions};
+use crate::magicsock::MagicSocket;
+use crate::probe::{NatProfile, ProbeOptions, ProbeReport};
 use crate::punch::{PathKind, PunchConfig, PunchOutcome, SessionId};
 use crate::signal::{Peer, ServerMessage, SignalClient, create_room};
 use crate::{probe, punch, transport, tunnel};
@@ -89,7 +91,9 @@ pub async fn run_host<F>(options: HostOptions, mut emit: F) -> Result<()>
 where
     F: FnMut(SessionEvent),
 {
-    let (identity, bound) = prepare(&options.session, &mut emit).await?;
+    let (identity, report, socket) = prepare(&options.session, &mut emit).await?;
+    let endpoint = transport::host_endpoint(socket.clone(), &identity)
+        .context("configure host QUIC endpoint")?;
     let credentials = create_room(&options.session.signal_base, identity.node_id())
         .await
         .context("create signaling room")?;
@@ -110,11 +114,11 @@ where
         bail!("signaling welcome identified a different room or local node");
     }
     signal
-        .endpoint(&bound.report)
+        .endpoint(&report)
         .await
         .context("publish host endpoint")?;
     signal
-        .forward_capable(&bound.report.nat)
+        .forward_capable(&report.nat)
         .await
         .context("publish host forwarding capability")?;
 
@@ -127,9 +131,15 @@ where
 
     let command = wait_for_punch(&mut signal, None).await?;
     let peer = command.peer;
-    let punched = punch_peer(&mut signal, bound, identity.node_id(), command, &mut emit).await?;
-    let endpoint = transport::host_endpoint(punched.sockets, &identity)
-        .context("configure host QUIC endpoint")?;
+    let punched = punch_peer(
+        &mut signal,
+        &socket,
+        &report,
+        identity.node_id(),
+        command,
+        &mut emit,
+    )
+    .await?;
     let (connection, authenticated) = accept_authenticated_guest(
         &endpoint,
         &identity,
@@ -157,7 +167,7 @@ pub async fn run_join<F>(options: JoinOptions, mut emit: F) -> Result<()>
 where
     F: FnMut(SessionEvent),
 {
-    let (identity, bound) = prepare(&options.session, &mut emit).await?;
+    let (identity, report, socket) = prepare(&options.session, &mut emit).await?;
     let code = options.target.code().to_owned();
     let mut signal = SignalClient::connect(&options.session.signal_base, &code)
         .await
@@ -171,32 +181,41 @@ where
         bail!("signaling welcome identified a different room or local node");
     }
     let host = room_host(&peers)?;
-
-    signal
-        .endpoint(&bound.report)
-        .await
-        .context("publish guest endpoint")?;
-    signal
-        .forward_capable(&bound.report.nat)
-        .await
-        .context("publish guest forwarding capability")?;
-    emit(SessionEvent::WaitingForPeer);
-
-    let command = wait_for_punch(&mut signal, Some(host.node_id)).await?;
-    let peer = command.peer;
-    let punched = punch_peer(&mut signal, bound, identity.node_id(), command, &mut emit).await?;
     let (expected_host, authentication) = match options.target.invite() {
         Some(invite) => (
             transport::HostIdentity::Fingerprint(invite.host_fingerprint()),
             GuestAuthentication::SecureInvite(invite.room_secret()),
         ),
         None => (
-            transport::HostIdentity::SignalServer(peer),
+            transport::HostIdentity::SignalServer(host.node_id),
             GuestAuthentication::SignalServer,
         ),
     };
-    let endpoint = transport::client_endpoint(punched.sockets, &identity, expected_host)
+    // Built before punching, not after: the endpoint is what drives the magic
+    // socket's receive path, so without it no probe frame is ever seen.
+    let endpoint = transport::client_endpoint(socket.clone(), &identity, expected_host)
         .context("configure guest QUIC endpoint")?;
+
+    signal
+        .endpoint(&report)
+        .await
+        .context("publish guest endpoint")?;
+    signal
+        .forward_capable(&report.nat)
+        .await
+        .context("publish guest forwarding capability")?;
+    emit(SessionEvent::WaitingForPeer);
+
+    let command = wait_for_punch(&mut signal, Some(host.node_id)).await?;
+    let punched = punch_peer(
+        &mut signal,
+        &socket,
+        &report,
+        identity.node_id(),
+        command,
+        &mut emit,
+    )
+    .await?;
     let connection = timeout(
         QUIC_HANDSHAKE_TIMEOUT,
         transport::connect_one(&endpoint, punched.peer_addr),
@@ -285,7 +304,15 @@ async fn accept_authenticated_guest(
     }
 }
 
-async fn prepare<F>(options: &SessionOptions, emit: &mut F) -> Result<(Identity, BoundProbe)>
+/// Binds the session socket and reports what the network looks like from it.
+///
+/// The socket outlives every punch and every QUIC connection: probing, hole
+/// punching and the tunnel all share this one UDP port, which is the only way
+/// a NAT mapping opened by punching is still the mapping QUIC arrives on.
+async fn prepare<F>(
+    options: &SessionOptions,
+    emit: &mut F,
+) -> Result<(Identity, ProbeReport, Arc<MagicSocket>)>
 where
     F: FnMut(SessionEvent),
 {
@@ -301,7 +328,8 @@ where
         listen_addr: bound.report.listen_addr,
         nat: bound.report.nat.clone(),
     });
-    Ok((identity, bound))
+    let socket = MagicSocket::new(bound.sockets).context("build the session socket")?;
+    Ok((identity, bound.report, socket))
 }
 
 async fn wait_for_welcome(signal: &mut SignalClient) -> Result<(String, NodeId, Vec<Peer>)> {
@@ -367,7 +395,8 @@ async fn wait_for_punch(
 
 async fn punch_peer<F>(
     signal: &mut SignalClient,
-    bound: BoundProbe,
+    socket: &Arc<MagicSocket>,
+    report: &ProbeReport,
     local: NodeId,
     command: PunchCommand,
     emit: &mut F,
@@ -383,11 +412,13 @@ where
         peer: command.peer,
         session: command.session.clone(),
     });
-    let local_nat = bound.report.nat.clone();
+    let local_nat = report.nat.clone();
     let peer_nat = command.peer_nat.clone();
+    let mut probes = socket.subscribe(command.peer);
 
     match punch::punch_with_nat(
-        bound.sockets,
+        socket.clone(),
+        &mut probes,
         local,
         command.peer,
         &command.candidates,

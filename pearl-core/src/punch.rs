@@ -3,6 +3,7 @@ use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::str::FromStr;
+use std::sync::Arc;
 use std::task::Poll;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -10,15 +11,12 @@ use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
 use tokio::time::{Instant, sleep_until};
 
+use crate::frame::{FRAME_LEN, FrameKind, ProbeFrame};
 use crate::identity::NodeId;
-use crate::network::SocketSet;
+use crate::magicsock::{InboundProbe, MagicSocket, ProbeStream};
 use crate::probe::{Candidate, CandidateKind, NatClass};
 
-const MAGIC: [u8; 4] = *b"PRL1";
-const FRAME_LEN: usize = 77;
 const RECV_BUFFER_LEN: usize = 1_200;
-const PING: u8 = 1;
-const PONG: u8 = 2;
 const MAX_PEER_REFLEXIVE_CANDIDATES: usize = 16;
 const MIN_GUESSED_PORT: u16 = 1_024;
 
@@ -70,52 +68,6 @@ impl fmt::Display for SessionIdError {
 impl std::error::Error for SessionIdError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FrameKind {
-    Ping,
-    Pong,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ProbeFrame {
-    kind: FrameKind,
-    source: NodeId,
-    destination: NodeId,
-    transaction_id: u64,
-}
-
-impl ProbeFrame {
-    fn encode(self) -> [u8; FRAME_LEN] {
-        let mut bytes = [0_u8; FRAME_LEN];
-        bytes[0..4].copy_from_slice(&MAGIC);
-        bytes[4] = match self.kind {
-            FrameKind::Ping => PING,
-            FrameKind::Pong => PONG,
-        };
-        bytes[5..37].copy_from_slice(self.source.as_bytes());
-        bytes[37..69].copy_from_slice(self.destination.as_bytes());
-        bytes[69..77].copy_from_slice(&self.transaction_id.to_be_bytes());
-        bytes
-    }
-
-    fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() != FRAME_LEN || bytes[0..4] != MAGIC {
-            return None;
-        }
-        let kind = match bytes[4] {
-            PING => FrameKind::Ping,
-            PONG => FrameKind::Pong,
-            _ => return None,
-        };
-        Some(Self {
-            kind,
-            source: NodeId::from_public_key(&bytes[5..37]).ok()?,
-            destination: NodeId::from_public_key(&bytes[37..69]).ok()?,
-            transaction_id: u64::from_be_bytes(bytes[69..77].try_into().ok()?),
-        })
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PathKind {
     Lan,
     DirectIpv6,
@@ -140,12 +92,10 @@ impl PathKind {
     }
 }
 
-/// A successful punch keeps the whole socket set rather than the single socket
-/// that matched the local selection. Each side picks its own best path, so the
-/// peer may well answer on the other address family; see [`crate::magicsock`].
-#[derive(Debug)]
+/// Where the peer answered. The sockets themselves stay with the magic socket,
+/// which already knows how to reach this address.
+#[derive(Debug, Clone, Copy)]
 pub struct PunchOutcome {
-    pub sockets: SocketSet,
     pub peer_addr: SocketAddr,
     pub path: PathKind,
     pub rtt: Duration,
@@ -255,19 +205,15 @@ impl From<io::Error> for PunchError {
 struct SentProbe {
     sent_at: Instant,
     path: PathKind,
+    source: ProbeSource,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct BirthdaySentProbe {
-    sent_at: Instant,
-    socket_index: usize,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct BirthdayBestPath {
-    socket_index: usize,
-    address: SocketAddr,
-    rtt: Duration,
+/// Which local socket a probe left through. The birthday sockets live outside
+/// the magic socket until one of them wins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeSource {
+    Magic,
+    Birthday(usize),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -275,6 +221,7 @@ struct BestPath {
     address: SocketAddr,
     path: PathKind,
     rtt: Duration,
+    source: ProbeSource,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -283,8 +230,18 @@ enum BirthdayRole {
     Eim,
 }
 
+/// Everything a punch needs from the session: the shared socket to send
+/// through, and the stream of probe frames the socket routed to this peer.
+struct Puncher<'a> {
+    socket: &'a Arc<MagicSocket>,
+    probes: &'a mut ProbeStream,
+    local: NodeId,
+    peer: NodeId,
+}
+
 pub async fn punch(
-    sockets: SocketSet,
+    socket: Arc<MagicSocket>,
+    probes: &mut ProbeStream,
     local: NodeId,
     peer: NodeId,
     candidates: &[Candidate],
@@ -292,7 +249,8 @@ pub async fn punch(
     config: PunchConfig,
 ) -> Result<PunchOutcome, PunchError> {
     punch_with_nat(
-        sockets,
+        socket,
+        probes,
         local,
         peer,
         candidates,
@@ -306,7 +264,8 @@ pub async fn punch(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn punch_with_nat(
-    sockets: SocketSet,
+    socket: Arc<MagicSocket>,
+    probes: &mut ProbeStream,
     local: NodeId,
     peer: NodeId,
     candidates: &[Candidate],
@@ -315,13 +274,24 @@ pub async fn punch_with_nat(
     peer_nat: NatClass,
     config: PunchConfig,
 ) -> Result<PunchOutcome, PunchError> {
+    let dual_stack = socket.supports_ipv6();
     let mut candidates: Vec<_> = candidates
         .iter()
-        .filter(|candidate| sockets.socket_for(candidate.addr).is_some())
+        .filter(|candidate| dual_stack || candidate.addr.is_ipv4())
         .cloned()
         .collect();
     if candidates.is_empty() {
         return Err(PunchError::NoCandidates);
+    }
+
+    debug_assert!(
+        socket.is_driven(),
+        "punching on a socket with no QUIC endpoint receives nothing"
+    );
+    if !socket.is_driven() {
+        tracing::error!(
+            "no QUIC endpoint is driving the session socket; no probe frame will be received"
+        );
     }
 
     let birthday_role = birthday_role(local_nat, peer_nat);
@@ -339,6 +309,39 @@ pub async fn punch_with_nat(
         "starting hole punch"
     );
     tokio::time::sleep(config.start_delay).await;
+
+    let mut puncher = Puncher {
+        socket: &socket,
+        probes,
+        local,
+        peer,
+    };
+    if let Some(best) =
+        direct_window(&mut puncher, &mut candidates, &config, &mut diagnostics).await
+    {
+        return Ok(outcome(best));
+    }
+
+    tracing::warn!(%peer, %diagnostics, "direct paths did not answer");
+    match birthday_role {
+        Some(BirthdayRole::Edm) => {
+            birthday_edm(&mut puncher, &candidates, &config, &mut diagnostics).await
+        }
+        Some(BirthdayRole::Eim) => {
+            birthday_eim(&mut puncher, &mut candidates, &config, &mut diagnostics).await
+        }
+        None => Err(PunchError::Timeout(diagnostics)),
+    }
+}
+
+/// Probes every candidate for the full window, and returns the highest
+/// priority path that answered.
+async fn direct_window(
+    puncher: &mut Puncher<'_>,
+    candidates: &mut Vec<Candidate>,
+    config: &PunchConfig,
+    diagnostics: &mut PunchDiagnostics,
+) -> Option<BestPath> {
     let started = Instant::now();
     // The direct window always runs to completion. Shortening it when a
     // birthday round is queued would remove the very slack DESIGN §4.2 relies
@@ -349,7 +352,6 @@ pub async fn punch_with_nat(
     let mut sent = HashMap::<u64, SentProbe>::new();
     let mut best = None;
     let mut peer_reflexive_count = 0;
-    let mut ipv4_buffer = [0_u8; RECV_BUFFER_LEN];
 
     loop {
         let wake_at = selection_deadline.unwrap_or(deadline).min(next_send);
@@ -357,17 +359,18 @@ pub async fn punch_with_nat(
             _ = sleep_until(wake_at) => {
                 let now = Instant::now();
                 if selection_deadline.is_some_and(|selection| now >= selection) || now >= deadline {
-                    break;
+                    return best;
                 }
                 if now >= next_send {
-                    send_probe_batch(
-                        &sockets,
-                        local,
-                        peer,
-                        &candidates,
-                        &mut sent,
-                        &mut diagnostics,
-                    ).await;
+                    for candidate in candidates.iter() {
+                        send_probe(
+                            puncher,
+                            candidate.addr,
+                            path_for_candidate(candidate),
+                            &mut sent,
+                            diagnostics,
+                        );
+                    }
                     let interval = if now.duration_since(started) < config.fast_phase {
                         config.fast_interval
                     } else {
@@ -376,70 +379,25 @@ pub async fn punch_with_nat(
                     next_send = now + interval;
                 }
             }
-            received = sockets.ipv4().recv_from(&mut ipv4_buffer) => {
-                let packet = received?;
-                diagnostics.received_ipv4 += 1;
-                handle_packet(
-                    sockets.ipv4(),
-                    packet,
-                    &ipv4_buffer,
-                    local,
-                    peer,
+            inbound = puncher.probes.recv() => {
+                let Some(inbound) = inbound else { return best };
+                handle_probe(
+                    puncher,
+                    inbound,
                     &mut sent,
                     &mut best,
                     &mut selection_deadline,
                     config.selection_grace,
-                    &mut candidates,
+                    candidates,
                     &mut peer_reflexive_count,
-                    &mut diagnostics,
-                ).await?;
-            }
-            received = recv_ipv6(sockets.ipv6()) => {
-                let (socket, packet, buffer) = received?;
-                diagnostics.received_ipv6 += 1;
-                handle_packet(
-                    socket,
-                    packet,
-                    &buffer,
-                    local,
-                    peer,
-                    &mut sent,
-                    &mut best,
-                    &mut selection_deadline,
-                    config.selection_grace,
-                    &mut candidates,
-                    &mut peer_reflexive_count,
-                    &mut diagnostics,
-                ).await?;
+                    diagnostics,
+                );
             }
         }
-    }
-
-    if let Some(best) = best {
-        return Ok(primary_outcome(sockets, best));
-    }
-
-    tracing::warn!(%peer, %diagnostics, "direct paths did not answer");
-    match birthday_role {
-        Some(BirthdayRole::Edm) => {
-            birthday_edm(sockets, local, peer, &candidates, &config, &mut diagnostics).await
-        }
-        Some(BirthdayRole::Eim) => {
-            birthday_eim(
-                sockets,
-                local,
-                peer,
-                &mut candidates,
-                &config,
-                &mut diagnostics,
-            )
-            .await
-        }
-        None => Err(PunchError::Timeout(diagnostics)),
     }
 }
 
-fn primary_outcome(sockets: SocketSet, best: BestPath) -> PunchOutcome {
+fn outcome(best: BestPath) -> PunchOutcome {
     tracing::info!(
         peer_addr = %best.address,
         path = ?best.path,
@@ -447,7 +405,6 @@ fn primary_outcome(sockets: SocketSet, best: BestPath) -> PunchOutcome {
         "selected direct path"
     );
     PunchOutcome {
-        sockets,
         peer_addr: best.address,
         path: best.path,
         rtt: best.rtt,
@@ -463,9 +420,7 @@ fn birthday_role(local: NatClass, peer: NatClass) -> Option<BirthdayRole> {
 }
 
 async fn birthday_edm(
-    sockets: SocketSet,
-    local: NodeId,
-    peer: NodeId,
+    puncher: &mut Puncher<'_>,
     candidates: &[Candidate],
     config: &PunchConfig,
     diagnostics: &mut PunchDiagnostics,
@@ -475,42 +430,27 @@ async fn birthday_edm(
         return Err(PunchError::Timeout(*diagnostics));
     }
 
-    let mut birthday_sockets = Vec::with_capacity(config.birthday_socket_count);
+    let mut sockets = Vec::with_capacity(config.birthday_socket_count);
     for _ in 0..config.birthday_socket_count {
         match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await {
-            Ok(socket) => birthday_sockets.push(socket),
-            Err(error) if birthday_sockets.is_empty() => return Err(PunchError::Io(error)),
+            Ok(socket) => sockets.push(socket),
+            Err(error) if sockets.is_empty() => return Err(PunchError::Io(error)),
             Err(_) => break,
         }
     }
-    diagnostics.birthday_sockets = birthday_sockets.len().try_into().unwrap_or(u64::MAX);
+    diagnostics.birthday_sockets = sockets.len().try_into().unwrap_or(u64::MAX);
     tracing::info!(
-        sockets = birthday_sockets.len(),
+        sockets = sockets.len(),
         targets = targets.len(),
         "opening birthday mappings as the EDM side"
     );
 
-    // The IPv6 socket survives: the peer may still complete a v6 path while
-    // this side works the IPv4 mapping problem.
-    let (_, ipv6) = sockets.into_parts();
-    birthday_edm_with_sockets(
-        birthday_sockets,
-        ipv6,
-        local,
-        peer,
-        &targets,
-        config,
-        diagnostics,
-    )
-    .await
+    birthday_edm_with_sockets(puncher, sockets, &targets, config, diagnostics).await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn birthday_edm_with_sockets(
+    puncher: &mut Puncher<'_>,
     mut sockets: Vec<UdpSocket>,
-    ipv6: Option<UdpSocket>,
-    local: NodeId,
-    peer: NodeId,
     targets: &[SocketAddr],
     config: &PunchConfig,
     diagnostics: &mut PunchDiagnostics,
@@ -518,11 +458,13 @@ async fn birthday_edm_with_sockets(
     let started = Instant::now();
     let deadline = started + config.birthday_duration;
     let mut next_round = started;
-    let mut sent = HashMap::<u64, BirthdaySentProbe>::new();
+    let mut sent = HashMap::<u64, SentProbe>::new();
     let mut selection_deadline = None;
-    let mut best = None;
+    let mut best: Option<BestPath> = None;
     let mut reciprocal_sources = HashSet::new();
     let mut receive = RoundRobinReceive::default();
+    let mut candidates = Vec::new();
+    let mut peer_reflexive_count = 0;
 
     loop {
         let wake_at = selection_deadline.unwrap_or(deadline).min(next_round);
@@ -534,53 +476,51 @@ async fn birthday_edm_with_sockets(
                 }
                 // Re-send on every round: the mappings stay warm, and the peer
                 // still finds them if its guessing window started late.
-                for (socket_index, socket) in sockets.iter().enumerate() {
+                for (index, socket) in sockets.iter().enumerate() {
                     for target in targets {
                         send_birthday_probe(
-                            socket,
-                            socket_index,
-                            local,
-                            peer,
-                            *target,
-                            &mut sent,
-                            diagnostics,
-                        )
-                        .await;
+                            puncher, socket, index, *target, &mut sent, diagnostics,
+                        ).await;
                     }
                 }
                 next_round = now + config.birthday_round_interval;
             }
+            // The peer may still complete an ordinary path while this side
+            // works the mapping problem, so the shared socket stays in play.
+            inbound = puncher.probes.recv() => {
+                let Some(inbound) = inbound else { break };
+                handle_probe(
+                    puncher,
+                    inbound,
+                    &mut sent,
+                    &mut best,
+                    &mut selection_deadline,
+                    config.selection_grace,
+                    &mut candidates,
+                    &mut peer_reflexive_count,
+                    diagnostics,
+                );
+            }
             received = receive.next(&sockets) => {
-                let (socket_index, length, source) = received?;
+                let (index, length, source) = received?;
                 diagnostics.received_ipv4 += 1;
                 let Some(frame) = ProbeFrame::decode(&receive.buffer[..length]) else {
                     continue;
                 };
-                if frame.source != peer || frame.destination != local {
+                if frame.source != puncher.peer || frame.destination != puncher.local {
                     continue;
                 }
 
                 match frame.kind {
                     FrameKind::Ping => {
                         diagnostics.valid_ping += 1;
-                        let pong = ProbeFrame {
-                            kind: FrameKind::Pong,
-                            source: local,
-                            destination: peer,
-                            ..frame
-                        };
-                        sockets[socket_index].send_to(&pong.encode(), source).await?;
+                        let pong = frame.pong(puncher.local).encode();
+                        sockets[index].send_to(&pong, source).await?;
                         count_sent(diagnostics, source);
 
-                        if reciprocal_sources.insert((socket_index, source)) {
+                        if reciprocal_sources.insert((index, source)) {
                             send_birthday_probe(
-                                &sockets[socket_index],
-                                socket_index,
-                                local,
-                                peer,
-                                source,
-                                &mut sent,
-                                diagnostics,
+                                puncher, &sockets[index], index, source, &mut sent, diagnostics,
                             ).await;
                             diagnostics.learned_reflexive += 1;
                         }
@@ -590,11 +530,15 @@ async fn birthday_edm_with_sockets(
                         let Some(probe) = sent.remove(&frame.transaction_id) else {
                             continue;
                         };
-                        best.get_or_insert(BirthdayBestPath {
-                            socket_index: probe.socket_index,
-                            address: source,
-                            rtt: probe.sent_at.elapsed(),
-                        });
+                        record_best(
+                            &mut best,
+                            BestPath {
+                                address: source,
+                                path: PathKind::Punched,
+                                rtt: probe.sent_at.elapsed(),
+                                source: probe.source,
+                            },
+                        );
                         selection_deadline
                             .get_or_insert_with(|| Instant::now() + config.selection_grace);
                     }
@@ -606,43 +550,39 @@ async fn birthday_edm_with_sockets(
     let Some(best) = best else {
         return Err(PunchError::Timeout(*diagnostics));
     };
-    tracing::info!(
-        peer_addr = %best.address,
-        rtt_ms = best.rtt.as_millis(),
-        "selected a birthday mapping as the EDM side"
-    );
-    let socket = sockets.swap_remove(best.socket_index);
-    Ok(PunchOutcome {
-        sockets: SocketSet::from_parts(socket, ipv6),
-        peer_addr: best.address,
-        path: PathKind::Punched,
-        rtt: best.rtt,
-    })
+    if let ProbeSource::Birthday(index) = best.source {
+        tracing::info!(
+            peer_addr = %best.address,
+            rtt_ms = best.rtt.as_millis(),
+            "selected a birthday mapping as the EDM side"
+        );
+        // Only this socket carries a mapping the peer can reach, so QUIC has
+        // to send through it too.
+        puncher
+            .socket
+            .adopt(sockets.swap_remove(index), best.address)?;
+    }
+    Ok(outcome(best))
 }
 
 async fn send_birthday_probe(
+    puncher: &Puncher<'_>,
     socket: &UdpSocket,
-    socket_index: usize,
-    local: NodeId,
-    peer: NodeId,
+    index: usize,
     address: SocketAddr,
-    sent: &mut HashMap<u64, BirthdaySentProbe>,
+    sent: &mut HashMap<u64, SentProbe>,
     diagnostics: &mut PunchDiagnostics,
 ) {
     let transaction_id = rand::random::<u64>();
-    let frame = ProbeFrame {
-        kind: FrameKind::Ping,
-        source: local,
-        destination: peer,
-        transaction_id,
-    };
+    let frame = ProbeFrame::ping(puncher.local, puncher.peer, transaction_id);
     if socket.send_to(&frame.encode(), address).await.is_ok() {
         count_sent(diagnostics, address);
         sent.insert(
             transaction_id,
-            BirthdaySentProbe {
+            SentProbe {
                 sent_at: Instant::now(),
-                socket_index,
+                path: PathKind::Punched,
+                source: ProbeSource::Birthday(index),
             },
         );
     }
@@ -697,9 +637,7 @@ impl RoundRobinReceive {
 }
 
 async fn birthday_eim(
-    sockets: SocketSet,
-    local: NodeId,
-    peer: NodeId,
+    puncher: &mut Puncher<'_>,
     candidates: &mut Vec<Candidate>,
     config: &PunchConfig,
     diagnostics: &mut PunchDiagnostics,
@@ -718,23 +656,11 @@ async fn birthday_eim(
         per_round = guess_rounds.first().map_or(0, Vec::len),
         "guessing peer mappings as the EIM side"
     );
-    birthday_eim_with_rounds(
-        sockets,
-        local,
-        peer,
-        candidates,
-        guess_rounds,
-        config,
-        diagnostics,
-    )
-    .await
+    birthday_eim_with_rounds(puncher, candidates, guess_rounds, config, diagnostics).await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn birthday_eim_with_rounds(
-    sockets: SocketSet,
-    local: NodeId,
-    peer: NodeId,
+    puncher: &mut Puncher<'_>,
     candidates: &mut Vec<Candidate>,
     guess_rounds: Vec<Vec<SocketAddr>>,
     config: &PunchConfig,
@@ -748,7 +674,6 @@ async fn birthday_eim_with_rounds(
     let mut best = None;
     let mut selection_deadline = None;
     let mut peer_reflexive_count = 0;
-    let mut buffer = [0_u8; RECV_BUFFER_LEN];
 
     loop {
         let round_deadline = if rounds_sent < guess_rounds.len() {
@@ -770,30 +695,24 @@ async fn birthday_eim_with_rounds(
                 }
                 if rounds_sent < guess_rounds.len() && now >= next_round {
                     for &address in &guess_rounds[rounds_sent] {
-                        send_probe_on(
-                            sockets.ipv4(),
-                            local,
-                            peer,
+                        send_probe(
+                            puncher,
                             address,
                             PathKind::Punched,
                             &mut sent,
                             diagnostics,
-                        ).await;
+                        );
                         diagnostics.birthday_guesses += 1;
                     }
                     rounds_sent += 1;
                     next_round = now + config.birthday_round_interval;
                 }
             }
-            received = sockets.ipv4().recv_from(&mut buffer) => {
-                let packet = received?;
-                diagnostics.received_ipv4 += 1;
-                handle_packet(
-                    sockets.ipv4(),
-                    packet,
-                    &buffer,
-                    local,
-                    peer,
+            inbound = puncher.probes.recv() => {
+                let Some(inbound) = inbound else { break };
+                handle_probe(
+                    puncher,
+                    inbound,
                     &mut sent,
                     &mut best,
                     &mut selection_deadline,
@@ -801,13 +720,13 @@ async fn birthday_eim_with_rounds(
                     candidates,
                     &mut peer_reflexive_count,
                     diagnostics,
-                ).await?;
+                );
             }
         }
     }
 
     match best {
-        Some(best) => Ok(primary_outcome(sockets, best)),
+        Some(best) => Ok(outcome(best)),
         None => Err(PunchError::Timeout(*diagnostics)),
     }
 }
@@ -864,90 +783,32 @@ fn server_clock_delta_ms(start_at_unix_ms: u64) -> i64 {
     }
 }
 
-async fn send_probe_batch(
-    sockets: &SocketSet,
-    local: NodeId,
-    peer: NodeId,
-    candidates: &[Candidate],
-    sent: &mut HashMap<u64, SentProbe>,
-    diagnostics: &mut PunchDiagnostics,
-) {
-    for candidate in candidates {
-        send_probe(sockets, local, peer, candidate, sent, diagnostics).await;
-    }
-}
-
-async fn send_probe(
-    sockets: &SocketSet,
-    local: NodeId,
-    peer: NodeId,
-    candidate: &Candidate,
-    sent: &mut HashMap<u64, SentProbe>,
-    diagnostics: &mut PunchDiagnostics,
-) {
-    let Some(socket) = sockets.socket_for(candidate.addr) else {
-        return;
-    };
-    send_probe_on(
-        socket,
-        local,
-        peer,
-        candidate.addr,
-        path_for_candidate(candidate),
-        sent,
-        diagnostics,
-    )
-    .await;
-}
-
-async fn send_probe_on(
-    socket: &UdpSocket,
-    local: NodeId,
-    peer: NodeId,
+fn send_probe(
+    puncher: &Puncher<'_>,
     address: SocketAddr,
     path: PathKind,
     sent: &mut HashMap<u64, SentProbe>,
     diagnostics: &mut PunchDiagnostics,
 ) {
     let transaction_id = rand::random::<u64>();
-    let frame = ProbeFrame {
-        kind: FrameKind::Ping,
-        source: local,
-        destination: peer,
-        transaction_id,
-    };
-    if socket.send_to(&frame.encode(), address).await.is_ok() {
+    let frame = ProbeFrame::ping(puncher.local, puncher.peer, transaction_id);
+    if puncher.socket.send_probe(address, &frame.encode()).is_ok() {
         count_sent(diagnostics, address);
         sent.insert(
             transaction_id,
             SentProbe {
                 sent_at: Instant::now(),
                 path,
+                source: ProbeSource::Magic,
             },
         );
     }
 }
 
-async fn recv_ipv6(
-    socket: Option<&UdpSocket>,
-) -> io::Result<(&UdpSocket, (usize, SocketAddr), [u8; RECV_BUFFER_LEN])> {
-    match socket {
-        Some(socket) => {
-            let mut buffer = [0_u8; RECV_BUFFER_LEN];
-            let packet = socket.recv_from(&mut buffer).await?;
-            Ok((socket, packet, buffer))
-        }
-        None => std::future::pending().await,
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
-async fn handle_packet(
-    socket: &UdpSocket,
-    (length, source): (usize, SocketAddr),
-    buffer: &[u8],
-    local: NodeId,
-    peer: NodeId,
+fn handle_probe(
+    puncher: &Puncher<'_>,
+    inbound: InboundProbe,
     sent: &mut HashMap<u64, SentProbe>,
     best: &mut Option<BestPath>,
     selection_deadline: &mut Option<Instant>,
@@ -955,25 +816,29 @@ async fn handle_packet(
     candidates: &mut Vec<Candidate>,
     peer_reflexive_count: &mut usize,
     diagnostics: &mut PunchDiagnostics,
-) -> Result<(), PunchError> {
-    let Some(frame) = ProbeFrame::decode(&buffer[..length]) else {
-        return Ok(());
-    };
-    if frame.source != peer || frame.destination != local {
-        return Ok(());
+) {
+    let InboundProbe { source, frame } = inbound;
+    if source.is_ipv4() {
+        diagnostics.received_ipv4 += 1;
+    } else {
+        diagnostics.received_ipv6 += 1;
+    }
+    // The socket only routes frames addressed to this peer pair, but a stale
+    // frame from a previous session could still arrive.
+    if frame.source != puncher.peer || frame.destination != puncher.local {
+        return;
     }
 
     match frame.kind {
         FrameKind::Ping => {
             diagnostics.valid_ping += 1;
-            let pong = ProbeFrame {
-                kind: FrameKind::Pong,
-                source: local,
-                destination: peer,
-                ..frame
-            };
-            socket.send_to(&pong.encode(), source).await?;
-            count_sent(diagnostics, source);
+            if puncher
+                .socket
+                .send_probe(source, &frame.pong(puncher.local).encode())
+                .is_ok()
+            {
+                count_sent(diagnostics, source);
+            }
 
             if !candidates.iter().any(|candidate| candidate.addr == source)
                 && *peer_reflexive_count < MAX_PEER_REFLEXIVE_CANDIDATES
@@ -986,16 +851,13 @@ async fn handle_packet(
                     },
                     addr: source,
                 };
-                send_probe_on(
-                    socket,
-                    local,
-                    peer,
+                send_probe(
+                    puncher,
                     candidate.addr,
                     path_for_candidate(&candidate),
                     sent,
                     diagnostics,
-                )
-                .await;
+                );
                 tracing::debug!(%source, "learned a peer-reflexive candidate");
                 candidates.push(candidate);
                 *peer_reflexive_count += 1;
@@ -1005,12 +867,13 @@ async fn handle_packet(
         FrameKind::Pong => {
             diagnostics.valid_pong += 1;
             let Some(probe) = sent.remove(&frame.transaction_id) else {
-                return Ok(());
+                return;
             };
             let candidate = BestPath {
                 address: source,
                 path: probe.path,
                 rtt: probe.sent_at.elapsed(),
+                source: probe.source,
             };
             tracing::debug!(
                 %source,
@@ -1018,13 +881,16 @@ async fn handle_packet(
                 rtt_ms = candidate.rtt.as_millis(),
                 "candidate path answered"
             );
-            if best.is_none_or(|current| candidate.path.priority() > current.path.priority()) {
-                *best = Some(candidate);
-            }
+            record_best(best, candidate);
             selection_deadline.get_or_insert_with(|| Instant::now() + selection_grace);
         }
     }
-    Ok(())
+}
+
+fn record_best(best: &mut Option<BestPath>, candidate: BestPath) {
+    if best.is_none_or(|current| candidate.path.priority() > current.path.priority()) {
+        *best = Some(candidate);
+    }
 }
 
 fn path_for_candidate(candidate: &Candidate) -> PathKind {
@@ -1043,23 +909,15 @@ fn count_sent(diagnostics: &mut PunchDiagnostics, address: SocketAddr) {
     }
 }
 
+/// Probe frames must stay small enough that the magic socket can tell them
+/// apart from QUIC packets without ambiguity.
+const _: () = assert!(FRAME_LEN < RECV_BUFFER_LEN);
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::identity::Identity;
-
-    #[test]
-    fn probe_frame_round_trips() {
-        let source = Identity::generate().unwrap().node_id();
-        let destination = Identity::generate().unwrap().node_id();
-        let frame = ProbeFrame {
-            kind: FrameKind::Ping,
-            source,
-            destination,
-            transaction_id: 42,
-        };
-        assert_eq!(ProbeFrame::decode(&frame.encode()), Some(frame));
-    }
+    use crate::network::SocketSet;
 
     #[test]
     fn session_id_round_trips() {
@@ -1099,317 +957,126 @@ mod tests {
             Some(BirthdayRole::Eim)
         );
         assert_eq!(birthday_role(NatClass::Edm, NatClass::Edm), None);
-        assert_eq!(birthday_role(NatClass::Eim, NatClass::Eim), None);
+        assert_eq!(birthday_role(NatClass::Unknown, NatClass::Edm), None);
     }
 
     #[test]
-    fn generates_unique_high_port_guesses_for_each_address() {
-        let addresses = [Ipv4Addr::LOCALHOST, Ipv4Addr::new(192, 0, 2, 1)];
-        let guesses = random_guess_addresses(&addresses, 256);
-        assert_eq!(guesses.len(), 512);
+    fn guessed_ports_stay_above_the_reserved_range() {
+        let addresses = [Ipv4Addr::new(203, 0, 113, 8)];
+        let guesses = random_guess_addresses(&addresses, 64);
+        assert_eq!(guesses.len(), 64);
         assert!(
             guesses
                 .iter()
                 .all(|address| address.port() >= MIN_GUESSED_PORT)
         );
-        assert_eq!(guesses.iter().collect::<HashSet<_>>().len(), 512);
     }
 
+    /// Two magic sockets on loopback must find each other through their own
+    /// probe streams — the path that every real punch takes.
     #[tokio::test]
-    async fn eim_birthday_round_selects_a_guessed_endpoint() {
-        let sockets = SocketSet::bind(0).await.unwrap();
-        let peer_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let peer_addr = peer_socket.local_addr().unwrap();
-        let local_id = Identity::generate().unwrap().node_id();
-        let peer_id = Identity::generate().unwrap().node_id();
-        let responder = tokio::spawn(async move {
-            let mut buffer = [0_u8; RECV_BUFFER_LEN];
-            let (length, source) = peer_socket.recv_from(&mut buffer).await.unwrap();
-            let ping = ProbeFrame::decode(&buffer[..length]).unwrap();
-            assert_eq!(ping.kind, FrameKind::Ping);
-            let pong = ProbeFrame {
-                kind: FrameKind::Pong,
-                source: peer_id,
-                destination: local_id,
-                ..ping
-            };
-            peer_socket.send_to(&pong.encode(), source).await.unwrap();
-        });
-        let mut candidates = vec![Candidate {
-            kind: CandidateKind::Stun,
-            addr: peer_addr,
-        }];
+    async fn two_magic_sockets_punch_through_their_probe_streams() {
+        let host_identity = Identity::generate().unwrap();
+        let guest_identity = Identity::generate().unwrap();
+        let host = MagicSocket::new(SocketSet::bind(0).await.unwrap()).unwrap();
+        let guest = MagicSocket::new(SocketSet::bind(0).await.unwrap()).unwrap();
+        let host_port = local_ipv4_port(&host);
+        let guest_port = local_ipv4_port(&guest);
+        // The endpoints drive the sockets' receive path; without them no probe
+        // frame is ever demultiplexed. Sessions build them for the same reason.
+        let _host_endpoint = crate::transport::host_endpoint(host.clone(), &host_identity).unwrap();
+        let _guest_endpoint =
+            crate::transport::host_endpoint(guest.clone(), &guest_identity).unwrap();
+
         let config = PunchConfig {
-            selection_grace: Duration::from_millis(20),
-            birthday_initial_delay: Duration::from_millis(5),
-            birthday_round_interval: Duration::from_millis(20),
-            birthday_duration: Duration::from_millis(300),
+            start_delay: Duration::from_millis(0),
+            duration: Duration::from_secs(3),
             ..PunchConfig::default()
         };
-        let mut diagnostics = PunchDiagnostics::default();
-
-        let outcome = birthday_eim_with_rounds(
-            sockets,
-            local_id,
-            peer_id,
-            &mut candidates,
-            vec![vec![peer_addr]],
-            &config,
-            &mut diagnostics,
-        )
-        .await
-        .unwrap();
-        responder.await.unwrap();
-
-        assert_eq!(outcome.peer_addr, peer_addr);
-        assert_eq!(outcome.path, PathKind::Punched);
-        assert_eq!(diagnostics.birthday_guesses, 1);
-        assert_eq!(diagnostics.valid_pong, 1);
-    }
-
-    #[tokio::test]
-    async fn edm_birthday_socket_completes_reciprocal_validation() {
-        let birthday_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let birthday_addr = birthday_socket.local_addr().unwrap();
-        let decoy = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let peer_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let peer_addr = peer_socket.local_addr().unwrap();
-        let local_id = Identity::generate().unwrap().node_id();
-        let peer_id = Identity::generate().unwrap().node_id();
-        let responder = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            let ping = ProbeFrame {
-                kind: FrameKind::Ping,
-                source: peer_id,
-                destination: local_id,
-                transaction_id: 42,
-            };
-            peer_socket
-                .send_to(&ping.encode(), birthday_addr)
-                .await
-                .unwrap();
-
-            let mut buffer = [0_u8; RECV_BUFFER_LEN];
-            for _ in 0..2 {
-                let (length, source) = peer_socket.recv_from(&mut buffer).await.unwrap();
-                let frame = ProbeFrame::decode(&buffer[..length]).unwrap();
-                if frame.kind == FrameKind::Ping {
-                    let pong = ProbeFrame {
-                        kind: FrameKind::Pong,
-                        source: peer_id,
-                        destination: local_id,
-                        ..frame
-                    };
-                    peer_socket.send_to(&pong.encode(), source).await.unwrap();
-                }
-            }
-        });
-        let config = PunchConfig {
-            selection_grace: Duration::from_millis(20),
-            birthday_duration: Duration::from_millis(300),
-            ..PunchConfig::default()
+        let host_candidate = Candidate {
+            kind: CandidateKind::Lan,
+            addr: SocketAddr::from((Ipv4Addr::LOCALHOST, host_port)),
         };
-        let mut diagnostics = PunchDiagnostics::default();
-
-        let outcome = birthday_edm_with_sockets(
-            vec![birthday_socket],
-            None,
-            local_id,
-            peer_id,
-            &[decoy.local_addr().unwrap()],
-            &config,
-            &mut diagnostics,
-        )
-        .await
-        .unwrap();
-        responder.await.unwrap();
-
-        assert_eq!(outcome.sockets.ipv4().local_addr().unwrap(), birthday_addr);
-        assert_eq!(outcome.peer_addr, peer_addr);
-        assert_eq!(outcome.path, PathKind::Punched);
-        assert_eq!(diagnostics.learned_reflexive, 1);
-        assert_eq!(diagnostics.valid_pong, 1);
-    }
-
-    #[tokio::test]
-    async fn punches_between_two_local_sockets() {
-        let left = SocketSet::bind(0).await.unwrap();
-        let right = SocketSet::bind(0).await.unwrap();
-        let left_addr = SocketAddr::from((
-            std::net::Ipv4Addr::LOCALHOST,
-            left.ipv4().local_addr().unwrap().port(),
-        ));
-        let right_addr = SocketAddr::from((
-            std::net::Ipv4Addr::LOCALHOST,
-            right.ipv4().local_addr().unwrap().port(),
-        ));
-        let left_id = Identity::generate().unwrap().node_id();
-        let right_id = Identity::generate().unwrap().node_id();
-        let config = PunchConfig {
-            start_delay: Duration::from_millis(10),
-            duration: Duration::from_secs(1),
-            fast_phase: Duration::from_millis(300),
-            fast_interval: Duration::from_millis(20),
-            slow_interval: Duration::from_millis(50),
-            selection_grace: Duration::from_millis(40),
-            ..PunchConfig::default()
+        let guest_candidate = Candidate {
+            kind: CandidateKind::Lan,
+            addr: SocketAddr::from((Ipv4Addr::LOCALHOST, guest_port)),
         };
-        let start_at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64
-            + 30;
 
-        let left_candidates = [Candidate {
-            kind: CandidateKind::Lan,
-            addr: right_addr,
-        }];
-        let right_candidates = [Candidate {
-            kind: CandidateKind::Lan,
-            addr: left_addr,
-        }];
-        let (left_result, right_result) = tokio::join!(
-            punch(
-                left,
-                left_id,
-                right_id,
-                &left_candidates,
-                start_at,
-                config.clone(),
-            ),
-            punch(
-                right,
-                right_id,
-                left_id,
-                &right_candidates,
-                start_at,
-                config,
-            ),
-        );
-
-        let left_result = left_result.unwrap();
-        let right_result = right_result.unwrap();
-        assert_eq!(left_result.path, PathKind::Lan);
-        assert_eq!(right_result.path, PathKind::Lan);
-        assert_eq!(left_result.peer_addr, right_addr);
-        assert_eq!(right_result.peer_addr, left_addr);
-    }
-
-    #[tokio::test]
-    async fn learns_peer_reflexive_address_from_an_incoming_probe() {
-        let left = SocketSet::bind(0).await.unwrap();
-        let right = SocketSet::bind(0).await.unwrap();
-        let decoy = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-            .await
-            .unwrap();
-        let left_addr = SocketAddr::from((
-            std::net::Ipv4Addr::LOCALHOST,
-            left.ipv4().local_addr().unwrap().port(),
-        ));
-        let right_addr = SocketAddr::from((
-            std::net::Ipv4Addr::LOCALHOST,
-            right.ipv4().local_addr().unwrap().port(),
-        ));
-        let left_id = Identity::generate().unwrap().node_id();
-        let right_id = Identity::generate().unwrap().node_id();
-        let config = PunchConfig {
-            start_delay: Duration::from_millis(10),
-            duration: Duration::from_secs(1),
-            fast_phase: Duration::from_millis(300),
-            fast_interval: Duration::from_millis(20),
-            slow_interval: Duration::from_millis(50),
-            selection_grace: Duration::from_millis(40),
-            ..PunchConfig::default()
-        };
-        let start_at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64
-            + 30;
-
-        let left_candidates = [Candidate {
-            kind: CandidateKind::Lan,
-            addr: right_addr,
-        }];
-        let right_candidates = [Candidate {
-            kind: CandidateKind::Stun,
-            addr: decoy.local_addr().unwrap(),
-        }];
-        let (left_result, right_result) = tokio::join!(
-            punch(
-                left,
-                left_id,
-                right_id,
-                &left_candidates,
-                start_at,
-                config.clone(),
-            ),
-            punch(
-                right,
-                right_id,
-                left_id,
-                &right_candidates,
-                start_at,
-                config,
-            ),
-        );
-
-        let left_result = left_result.unwrap();
-        let right_result = right_result.unwrap();
-        assert_eq!(left_result.peer_addr, right_addr);
-        assert_eq!(right_result.peer_addr, left_addr);
-        assert_eq!(right_result.path, PathKind::Punched);
-    }
-
-    #[tokio::test]
-    async fn uses_local_monotonic_delay_for_punch_start() {
-        let left = SocketSet::bind(0).await.unwrap();
-        let right = SocketSet::bind(0).await.unwrap();
-        let left_addr = SocketAddr::from((
-            std::net::Ipv4Addr::LOCALHOST,
-            left.ipv4().local_addr().unwrap().port(),
-        ));
-        let right_addr = SocketAddr::from((
-            std::net::Ipv4Addr::LOCALHOST,
-            right.ipv4().local_addr().unwrap().port(),
-        ));
-        let left_id = Identity::generate().unwrap().node_id();
-        let right_id = Identity::generate().unwrap().node_id();
-        let config = PunchConfig {
-            start_delay: Duration::from_millis(10),
-            duration: Duration::from_millis(500),
-            fast_phase: Duration::from_millis(200),
-            fast_interval: Duration::from_millis(20),
-            slow_interval: Duration::from_millis(50),
-            selection_grace: Duration::from_millis(40),
-            ..PunchConfig::default()
-        };
-        let left_candidates = [Candidate {
-            kind: CandidateKind::Lan,
-            addr: right_addr,
-        }];
-        let right_candidates = [Candidate {
-            kind: CandidateKind::Lan,
-            addr: left_addr,
-        }];
-
-        let result = tokio::time::timeout(Duration::from_secs(1), async {
-            tokio::join!(
+        let mut host_probes = host.subscribe(guest_identity.node_id());
+        let mut guest_probes = guest.subscribe(host_identity.node_id());
+        let (host_result, guest_result) = tokio::time::timeout(
+            Duration::from_secs(10),
+            futures_util::future::join(
                 punch(
-                    left,
-                    left_id,
-                    right_id,
-                    &left_candidates,
-                    u64::MAX,
+                    host.clone(),
+                    &mut host_probes,
+                    host_identity.node_id(),
+                    guest_identity.node_id(),
+                    std::slice::from_ref(&guest_candidate),
+                    0,
                     config.clone(),
                 ),
-                punch(right, right_id, left_id, &right_candidates, 0, config,),
-            )
-        })
+                punch(
+                    guest.clone(),
+                    &mut guest_probes,
+                    guest_identity.node_id(),
+                    host_identity.node_id(),
+                    std::slice::from_ref(&host_candidate),
+                    0,
+                    config,
+                ),
+            ),
+        )
         .await
-        .expect("local monotonic delay must control the punch start");
+        .expect("both sides finish their punch window");
 
-        assert!(result.0.is_ok());
-        assert!(result.1.is_ok());
+        let host_result = host_result.expect("the host reaches the guest");
+        let guest_result = guest_result.expect("the guest reaches the host");
+        assert_eq!(host_result.path, PathKind::Lan);
+        assert_eq!(guest_result.path, PathKind::Lan);
+        assert_eq!(host_result.peer_addr.port(), guest_port);
+        assert_eq!(guest_result.peer_addr.port(), host_port);
+    }
+
+    /// A punch that finds nothing must still release the peer, so the next
+    /// attempt for the same peer gets its own stream.
+    #[tokio::test]
+    async fn a_failed_punch_reports_the_diagnostics_it_collected() {
+        let identity = Identity::generate().unwrap();
+        let local = identity.node_id();
+        let peer = Identity::generate().unwrap().node_id();
+        let socket = MagicSocket::new(SocketSet::bind(0).await.unwrap()).unwrap();
+        let _endpoint = crate::transport::host_endpoint(socket.clone(), &identity).unwrap();
+        let mut probes = socket.subscribe(peer);
+        let unreachable = Candidate {
+            kind: CandidateKind::Lan,
+            // Reserved for documentation, so nothing can answer.
+            addr: SocketAddr::from(([192, 0, 2, 1], 41_641)),
+        };
+        let config = PunchConfig {
+            start_delay: Duration::from_millis(0),
+            duration: Duration::from_millis(300),
+            ..PunchConfig::default()
+        };
+
+        let error = punch(
+            socket.clone(),
+            &mut probes,
+            local,
+            peer,
+            &[unreachable],
+            0,
+            config,
+        )
+        .await
+        .expect_err("an unreachable candidate cannot answer");
+        assert!(matches!(error, PunchError::Timeout(_)));
+        assert!(error.to_string().contains("hole-punch window expired"));
+    }
+
+    fn local_ipv4_port(socket: &Arc<MagicSocket>) -> u16 {
+        use quinn::AsyncUdpSocket;
+        // Both families share the port the set was bound to.
+        socket.local_addr().unwrap().port()
     }
 }

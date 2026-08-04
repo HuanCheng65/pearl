@@ -135,8 +135,13 @@ mod tests {
 
     use crate::identity::Identity;
     use crate::invite::HostFingerprint;
+    use crate::magicsock::MagicSocket;
     use crate::network::SocketSet;
     use crate::transport::{HostIdentity, accept_one, client_endpoint, connect_one, host_endpoint};
+
+    async fn bound_socket() -> std::sync::Arc<MagicSocket> {
+        MagicSocket::new(SocketSet::bind(0).await.unwrap()).unwrap()
+    }
 
     /// Endpoint handles are returned so callers keep them alive for the whole
     /// test; a `Connection` alone does not hold its endpoint open.
@@ -148,10 +153,9 @@ mod tests {
     }
 
     async fn connected_pair(host_identity: &Identity, guest_identity: &Identity) -> Pair {
-        let host_endpoint =
-            host_endpoint(SocketSet::bind(0).await.unwrap(), host_identity).unwrap();
+        let host_endpoint = host_endpoint(bound_socket().await, host_identity).unwrap();
         let guest_endpoint = client_endpoint(
-            SocketSet::bind(0).await.unwrap(),
+            bound_socket().await,
             guest_identity,
             HostIdentity::Fingerprint(HostFingerprint::from_node_id(host_identity.node_id())),
         )

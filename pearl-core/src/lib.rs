@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod frame;
 pub mod identity;
 pub mod invite;
 pub mod magicsock;
