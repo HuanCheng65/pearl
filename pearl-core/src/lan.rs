@@ -26,7 +26,7 @@
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use if_addrs::get_if_addrs;
@@ -45,23 +45,50 @@ const ANNOUNCE_INTERVAL: Duration = Duration::from_millis(1_500);
 /// that varies in length.
 const BEACON_MAX: usize = 1_024;
 
+/// What Pearl adds to a beacon of its own.
+///
+/// The game's parser finds its two markers by index and never reads past
+/// `[/AD]`, so a token after that is invisible to it. It is not invisible to
+/// Pearl, and that is the point: a host listening for a world must not adopt
+/// the tunnel a guest on the same machine is announcing. Doing so would
+/// forward a tunnel into a tunnel, and the room would be shown a world that is
+/// really just the way back to another room.
+const PEARL_MARK: &str = "[PEARL]";
+
+/// What a beacon says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Beacon<'a> {
+    /// The world's name, as the game shows it in its own server list.
+    pub motd: &'a str,
+    pub port: u16,
+    /// Announced by Pearl rather than by a game.
+    pub from_pearl: bool,
+}
+
 /// Builds the payload the game parses, with the room name and local port.
 pub fn beacon(motd: &str, port: u16) -> String {
     // The markers are positional, so a name containing them would confuse the
     // parser on the other side.
     let motd = motd.replace("[MOTD]", "").replace("[/MOTD]", "");
-    format!("[MOTD]{motd}[/MOTD][AD]{port}[/AD]")
+    format!("[MOTD]{motd}[/MOTD][AD]{port}[/AD]{PEARL_MARK}")
 }
 
-/// Reads the world name and port back out of a beacon.
+/// Reads a beacon back.
 ///
-/// The port is looked for after the name ends, the way the game does it, so a
-/// world called `[AD]25565[/AD]` cannot redirect anybody.
-pub fn parse_beacon(payload: &str) -> Option<(&str, u16)> {
+/// Everything after the name is looked for after the name ends, the way the
+/// game does it, so a world called `[AD]25565[/AD]` cannot redirect anybody and
+/// a world called `[PEARL]` cannot pass itself off as Pearl's own.
+pub fn parse_beacon(payload: &str) -> Option<Beacon<'_>> {
     let close = payload.find("[/MOTD]")?;
     let motd = between(&payload[..close + "[/MOTD]".len()], "[MOTD]", "[/MOTD]")?;
-    let port: u16 = between(&payload[close..], "[AD]", "[/AD]")?.parse().ok()?;
-    (port != 0).then_some((motd, port))
+    let after_name = &payload[close..];
+    let port: u16 = between(after_name, "[AD]", "[/AD]")?.parse().ok()?;
+    let after_port = after_name.find("[/AD]")? + "[/AD]".len();
+    (port != 0).then_some(Beacon {
+        motd,
+        port,
+        from_pearl: after_name[after_port..].contains(PEARL_MARK),
+    })
 }
 
 fn between<'a>(text: &'a str, open: &str, close: &str) -> Option<&'a str> {
@@ -134,7 +161,7 @@ async fn watch_for_worlds(
     socket: UdpSocket,
     sender: &watch::Sender<Option<LanWorld>>,
 ) -> Result<()> {
-    let local = local_addresses();
+    let mut local = LocalAddresses::new();
     let mut buffer = [0_u8; BEACON_MAX];
 
     loop {
@@ -147,12 +174,30 @@ async fn watch_for_worlds(
         let Ok(payload) = std::str::from_utf8(&buffer[..len]) else {
             continue;
         };
-        let Some((motd, port)) = parse_beacon(payload) else {
+        let Some(beacon) = parse_beacon(payload) else {
             continue;
         };
+        if beacon.from_pearl {
+            // A guest on this machine announcing its tunnel. Forwarding to it
+            // would put a tunnel at the end of a tunnel.
+            continue;
+        }
+        // A world on another machine is somebody else's world. It is reachable
+        // — the source address is the way to it — but a player who opened Pearl
+        // to share their own world does not want their housemate's adopted
+        // instead, and with two of them announcing the last beacon would win
+        // every 1.5 seconds. Reaching a game on another machine is a thing to
+        // be asked for, not to be guessed at.
+        if !local.contains(from.ip()) {
+            continue;
+        }
         let world = LanWorld {
-            motd: motd.to_owned(),
-            address: reachable_at(from.ip(), port, &local),
+            motd: beacon.motd.to_owned(),
+            // The game listens on every address, loopback among them. Which
+            // interface its own multicast went out of says nothing about where
+            // it is — under a VPN that is the tunnel adapter, an address that
+            // works only for as long as the VPN is up.
+            address: SocketAddr::from((Ipv4Addr::LOCALHOST, beacon.port)),
         };
         if sender.borrow().as_ref() != Some(&world) {
             tracing::info!(
@@ -169,20 +214,40 @@ async fn watch_for_worlds(
     }
 }
 
-/// Where a world announced from `from` can actually be reached.
+/// The machine's own addresses, rechecked when something unfamiliar turns up.
 ///
-/// A beacon from this machine arrives with whichever address the game's own
-/// multicast went out of, which under a VPN is the tunnel adapter. That
-/// address happens to work, being local, but it says nothing true about where
-/// the game is and it stops working the moment the VPN does. The game listens
-/// on every address, loopback among them, so anything sent from this machine
-/// is forwarded there instead. A beacon from elsewhere is another player's
-/// world on the same LAN, and there the source address is the only way back.
-fn reachable_at(from: IpAddr, port: u16, local: &BTreeSet<IpAddr>) -> SocketAddr {
-    if from.is_loopback() || local.contains(&from) {
-        return SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+/// An address can appear long after a session starts — a VPN coming up, a
+/// hotspot, a container network — and a beacon arriving from one of those is
+/// this machine's, not a stranger's. Rechecking is what stops the newly
+/// forwarded interface from looking foreign; the interval is what stops a
+/// housemate's game, announcing every 1.5 seconds, from turning that into a
+/// poll of the machine's interfaces.
+struct LocalAddresses {
+    known: BTreeSet<IpAddr>,
+    checked: Instant,
+}
+
+const ADDRESS_RECHECK: Duration = Duration::from_secs(5);
+
+impl LocalAddresses {
+    fn new() -> Self {
+        Self {
+            known: local_addresses(),
+            checked: Instant::now(),
+        }
     }
-    SocketAddr::new(from, port)
+
+    fn contains(&mut self, address: IpAddr) -> bool {
+        if address.is_loopback() || self.known.contains(&address) {
+            return true;
+        }
+        if self.checked.elapsed() < ADDRESS_RECHECK {
+            return false;
+        }
+        self.known = local_addresses();
+        self.checked = Instant::now();
+        self.known.contains(&address)
+    }
 }
 
 /// Binds the port the game announces on, alongside whoever else holds it.
@@ -264,11 +329,19 @@ fn local_addresses() -> BTreeSet<IpAddr> {
 mod tests {
     use super::*;
 
+    /// What the game sends: the same two markers and nothing after them.
+    ///
+    /// Pearl's own `beacon` adds its mark, which is exactly what these tests
+    /// need to be free of — a beacon carrying it is a tunnel, not a world.
+    fn game_beacon(motd: &str, port: u16) -> String {
+        format!("[MOTD]{motd}[/MOTD][AD]{port}[/AD]")
+    }
+
     #[test]
     fn builds_the_payload_the_game_parses() {
         assert_eq!(
             beacon("Steve's world", 25_566),
-            "[MOTD]Steve's world[/MOTD][AD]25566[/AD]",
+            "[MOTD]Steve's world[/MOTD][AD]25566[/AD][PEARL]",
         );
     }
 
@@ -278,14 +351,34 @@ mod tests {
     fn a_name_cannot_forge_the_markers() {
         assert_eq!(
             beacon("evil[/MOTD][AD]1234[/AD]", 25_566),
-            "[MOTD]evil[AD]1234[/AD][/MOTD][AD]25566[/AD]",
+            "[MOTD]evil[AD]1234[/AD][/MOTD][AD]25566[/AD][PEARL]",
         );
     }
 
     #[test]
     fn reads_back_what_it_wrote() {
         let payload = beacon("Steve's world", 25_566);
-        assert_eq!(parse_beacon(&payload), Some(("Steve's world", 25_566)));
+        assert_eq!(
+            parse_beacon(&payload),
+            Some(Beacon {
+                motd: "Steve's world",
+                port: 25_566,
+                from_pearl: true,
+            }),
+        );
+    }
+
+    #[test]
+    fn a_beacon_from_the_game_is_not_one_of_pearls() {
+        let payload = game_beacon("Steve's world", 25_566);
+        assert_eq!(
+            parse_beacon(&payload),
+            Some(Beacon {
+                motd: "Steve's world",
+                port: 25_566,
+                from_pearl: false,
+            }),
+        );
     }
 
     /// The port comes from after the name, so the port a name pretends to
@@ -294,9 +387,21 @@ mod tests {
     fn a_name_cannot_redirect_the_port() {
         let payload = beacon("evil[/MOTD][AD]1234[/AD]", 25_566);
         assert_eq!(
-            parse_beacon(&payload),
-            Some(("evil[AD]1234[/AD]", 25_566)),
+            parse_beacon(&payload).map(|beacon| beacon.port),
+            Some(25_566),
             "the port has to be the one after the name, not the one inside it",
+        );
+    }
+
+    /// Pearl's mark is looked for after the port ends, for the same reason the
+    /// port is looked for after the name ends: a world can be called anything.
+    #[test]
+    fn a_name_cannot_pass_a_world_off_as_pearls() {
+        let payload = game_beacon("[PEARL]", 25_566);
+        assert_eq!(
+            parse_beacon(&payload).map(|beacon| beacon.from_pearl),
+            Some(false),
+            "a world named after the mark is still a world",
         );
     }
 
@@ -330,24 +435,32 @@ mod tests {
         assert_eq!(from.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
         assert_eq!(
             std::str::from_utf8(&buffer[..len]).unwrap(),
-            "[MOTD]Steve's world[/MOTD][AD]25566[/AD]",
+            "[MOTD]Steve's world[/MOTD][AD]25566[/AD][PEARL]",
         );
+    }
+
+    /// Starts a watcher on an ephemeral loopback port and returns where to
+    /// send to it, so a test can play the part of whatever is announcing.
+    async fn watcher() -> (
+        SocketAddr,
+        watch::Receiver<Option<LanWorld>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let watched = socket.local_addr().unwrap();
+        let (sender, receiver) = watch::channel(None);
+        let handle = tokio::spawn(async move {
+            let _ = watch_for_worlds(socket, &sender).await;
+        });
+        (watched, receiver, handle)
     }
 
     #[tokio::test]
     async fn a_world_on_this_machine_is_reached_over_loopback() {
-        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let watched = socket.local_addr().unwrap();
-        let (mut worlds, handle) = {
-            let (sender, receiver) = watch::channel(None);
-            let handle = tokio::spawn(async move {
-                let _ = watch_for_worlds(socket, &sender).await;
-            });
-            (receiver, handle)
-        };
+        let (watched, mut worlds, handle) = watcher().await;
 
         let game = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        game.send_to(beacon("Steve's world", 25_566).as_bytes(), watched)
+        game.send_to(game_beacon("Steve's world", 25_566).as_bytes(), watched)
             .await
             .unwrap();
 
@@ -366,6 +479,50 @@ mod tests {
         );
     }
 
+    /// A guest on this machine announces its tunnel on the same port the game
+    /// announces worlds on. Adopting it would put a tunnel at the end of a
+    /// tunnel, and the room would be shown a world that is really the way back
+    /// to another room.
+    #[tokio::test]
+    async fn a_tunnel_pearl_announced_is_not_a_world() {
+        let (watched, mut worlds, handle) = watcher().await;
+
+        let guest = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        guest
+            .send_to(beacon("Steve 的房间", 25_566).as_bytes(), watched)
+            .await
+            .unwrap();
+
+        let reported = tokio::time::timeout(Duration::from_millis(400), worlds.changed()).await;
+        handle.abort();
+        assert!(
+            reported.is_err(),
+            "Pearl's own announcement must not be reported as a world, got {:?}",
+            *worlds.borrow(),
+        );
+    }
+
+    /// An address that appeared after the watcher started — a VPN coming up —
+    /// is this machine's, not a stranger's, so an unfamiliar one is rechecked
+    /// rather than taken at face value.
+    #[test]
+    fn an_unfamiliar_address_is_rechecked_against_the_machine() {
+        let mut local = LocalAddresses {
+            known: BTreeSet::new(),
+            checked: Instant::now(),
+        };
+        let stranger = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20));
+        assert!(!local.contains(stranger), "the recheck is not due yet");
+
+        local.checked = Instant::now() - ADDRESS_RECHECK;
+        assert!(
+            !local.contains(stranger),
+            "a recheck reads the real interfaces, and this address is on none of them",
+        );
+        // Loopback needs no interface list to be recognised as this machine's.
+        assert!(local.contains(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    }
+
     /// Exercises the real port and the real group, the way the game announces
     /// a world. Ignored by default because it binds 4445, which a running game
     /// holds, and because a machine with no route for multicast has nothing to
@@ -378,10 +535,10 @@ mod tests {
         let game = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await.unwrap();
         game.set_multicast_loop_v4(true).unwrap();
         let group = SocketAddr::from((DISCOVERY_GROUP, DISCOVERY_PORT));
-        let beacon = beacon("Steve's world", 25_566);
+        let payload = game_beacon("Steve's world", 25_566);
         let heard = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                game.send_to(beacon.as_bytes(), group).await.unwrap();
+                game.send_to(payload.as_bytes(), group).await.unwrap();
                 if tokio::time::timeout(Duration::from_millis(500), worlds.changed())
                     .await
                     .is_ok()
@@ -401,30 +558,6 @@ mod tests {
             SocketAddr::from((Ipv4Addr::LOCALHOST, 25_566)),
             "a beacon from this machine has to come back as loopback whichever \
              interface the game's own multicast left through",
-        );
-    }
-
-    #[test]
-    fn a_world_elsewhere_on_the_lan_is_reached_at_its_own_address() {
-        let local = BTreeSet::from([IpAddr::V4(Ipv4Addr::new(28, 0, 0, 1))]);
-        let elsewhere = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20));
-        assert_eq!(
-            reachable_at(elsewhere, 25_566, &local),
-            SocketAddr::from((elsewhere, 25_566)),
-        );
-    }
-
-    /// A proxy in tunnel mode owns the default route, so the game's own beacon
-    /// leaves through it and arrives claiming an address on that adapter. The
-    /// game is still listening on loopback, which does not depend on the proxy
-    /// staying up.
-    #[test]
-    fn a_world_announced_through_a_tunnel_adapter_is_still_reached_over_loopback() {
-        let tunnel = IpAddr::V4(Ipv4Addr::new(28, 0, 0, 1));
-        let local = BTreeSet::from([tunnel]);
-        assert_eq!(
-            reachable_at(tunnel, 25_566, &local),
-            SocketAddr::from((Ipv4Addr::LOCALHOST, 25_566)),
         );
     }
 }

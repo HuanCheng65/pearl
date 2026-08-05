@@ -112,7 +112,7 @@ class DemoBackend implements Backend {
         },
       ],
       [1000, { event: 'watching_lan' }],
-      [1200, { event: 'room_created', code: '483920', invite: 'pearl://483920517304', spoken: '483920 517304' }],
+      [1200, { event: 'room_created', code: '483920', invite: 'pearl://483920/517304', spoken: '483920 517304' }],
       [1300, { event: 'waiting' }],
       [4200, { event: 'lan_world', motd: '星穹科技包', address: '127.0.0.1:52731' }],
       [6000, { event: 'peer_named', peer: 'pearl1demoguest000000000000000000000000000000000000', name: 'Alex' }],

@@ -29,8 +29,15 @@
 
   const nameOf = (id: string) => session.peers.find((p) => p.id === id)?.name
 
-  /** 六位码分成两段读，念给朋友听的时候不会串行。 */
-  const grouped = $derived(session.code ? [session.code.slice(0, 3), session.code.slice(3)] : null)
+  /**
+   * 要念给朋友的是整串十二位，不是前六位。
+   *
+   * 前六位是房间码，后六位是口令，缺一半进不来。之前这里只显示前六位，等于
+   * 请玩家把一个不完整的东西念出去——朋友照着输，进不来，而屏幕上看不出为什么。
+   *
+   * 分成两段是为了念得准，不是为了它们性质不同。
+   */
+  const groups = $derived(session.spoken?.split(/\s+/).filter(Boolean) ?? null)
 </script>
 
 <section class="scene">
@@ -79,21 +86,22 @@
     <div class="room">
       <div class="left">
         <p class="eyebrow">房间已开</p>
-        {#if grouped}
+        {#if groups}
           <!-- 数字直接当视觉元素用：这一屏最大的东西就是要念出去的那串码。 -->
           <div class="code selectable">
-            <span>{grouped[0]}</span><span>{grouped[1]}</span>
+            {#each groups as group (group)}<span>{group}</span>{/each}
           </div>
+          <p class="hint">把这十二位念给朋友，两段都要。</p>
           <div class="beneath">
             <button class="ghost" onclick={() => copy(session.invite ?? '', 'invite')}>
               {copied === 'invite' ? '已复制' : '复制邀请链接'}
             </button>
             <button class="ghost" onclick={() => copy(session.spoken ?? '', 'code')}>
-              {copied === 'code' ? '已复制' : '复制房间码'}
+              {copied === 'code' ? '已复制' : '复制邀请码'}
             </button>
           </div>
         {:else}
-          <div class="code placeholder">· · · · · ·</div>
+          <div class="code placeholder">· · · · · · &nbsp; · · · · · ·</div>
           <div class="beneath"><span class="muted">正在开房间</span></div>
         {/if}
 
@@ -102,7 +110,8 @@
             <span class="dot on"></span>
             <div>
               <div class="wname">《{session.world.motd}》</div>
-              <div class="muted">正在转发到 {session.world.address}</div>
+              <!-- 从玩家那一侧说。转发到哪个端口是 Pearl 的内务，主屏不提。 -->
+              <div class="muted">已经可以让朋友进来了</div>
             </div>
           {:else if session.watchingLan}
             <span class="dot wait"></span>
@@ -318,14 +327,25 @@
     align-items: start;
   }
 
+  /*
+   * 十二位而不是六位，所以字号比只放半串时小一档：整串要在一行里念完，换行
+   * 会让人以为那是两个东西。
+   */
   .code {
     display: flex;
     gap: var(--s5);
     font-family: var(--mono);
-    font-size: clamp(48px, 7vw, 92px);
+    font-size: clamp(34px, 4.6vw, 62px);
     line-height: 1;
-    letter-spacing: 0.08em;
+    letter-spacing: 0.06em;
     font-variant-numeric: tabular-nums;
+  }
+
+  .hint {
+    margin: var(--s3) 0 0;
+    font-size: var(--t-cap);
+    letter-spacing: 0.08em;
+    color: var(--ink-3);
   }
 
   .code.placeholder {
