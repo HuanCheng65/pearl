@@ -230,12 +230,30 @@ pub async fn request(local_port: u16) -> Option<Grant> {
 pub async fn subscribe() -> watch::Receiver<Option<Grant>> {
     let held = HELD.lock().await;
     match held.as_ref() {
-        Some(existing) => existing.grants.subscribe(),
+        Some(existing) => subscribe_to(&existing.grants),
         // Nothing has asked for a mapping yet. A receiver on a channel with no
         // sender never fires, which is the right behaviour for a caller
         // watching a mapping that does not exist.
         None => watch::channel(None).1,
     }
+}
+
+/// Subscribes, counting a grant that arrived before the subscription as news.
+///
+/// `changed()` reports only what is sent after a receiver exists, and a UPnP
+/// grant almost never is. Discovery asks MX:3 and outlives the first report by
+/// design, so the grant is sent on a channel nobody holds yet — the value lands
+/// in it, the send reports no receivers, and a session subscribing a moment
+/// later sees a quiet channel it will wait on forever. Whether that happens is
+/// a race between a router's SSDP reply and a session reaching its main loop,
+/// which is no way to decide whether a mapping gets used.
+fn subscribe_to(grants: &watch::Sender<Option<Grant>>) -> watch::Receiver<Option<Grant>> {
+    let mut receiver = grants.subscribe();
+    let already_granted = receiver.borrow().is_some();
+    if already_granted {
+        receiver.mark_changed();
+    }
+    receiver
 }
 
 /// Holds the mapping open for as long as the process wants it.
@@ -643,6 +661,38 @@ mod tests {
         // a spurious change, or the session loop would spin re-probing.
         let mut watcher = subscribe().await;
         assert!(watcher.changed().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_grant_that_landed_before_anyone_watched_still_reaches_them() {
+        // The ordinary case for UPnP rather than a corner: discovery takes
+        // longer than the first report waits, so the grant is sent while no
+        // receiver exists. It has to count as news to whoever subscribes next,
+        // or the room goes on describing a network it already has a mapping on.
+        let (sender, _) = watch::channel(Some(grant(None, Protocol::Upnp)));
+        let mut watcher = subscribe_to(&sender);
+        assert!(watcher.changed().await.is_ok());
+        assert_eq!(
+            watcher
+                .borrow()
+                .expect("the grant already in hand")
+                .protocol,
+            Protocol::Upnp
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_channel_still_leaves_a_watcher_waiting() {
+        // Nothing has been granted, so there is nothing to re-probe for.
+        // Waking here would spin the session loop against a gateway that never
+        // answered.
+        let (sender, _) = watch::channel(None);
+        let mut watcher = subscribe_to(&sender);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), watcher.changed())
+                .await
+                .is_err()
+        );
     }
 
     #[test]
