@@ -34,7 +34,10 @@ const SIGNAL_ENV: &str = "PEARL_SIGNAL";
 /// have to answer which of them the game is supposed to talk to.
 #[derive(Default)]
 struct Running {
-    task: Option<tokio::task::JoinHandle<()>>,
+    /// Tauri's handle rather than Tokio's. They have the same name and nearly
+    /// the same shape, but the session is spawned onto the runtime Tauri
+    /// manages, and that is what hands back a handle.
+    task: Option<tauri::async_runtime::JoinHandle<()>>,
 }
 
 impl Running {
