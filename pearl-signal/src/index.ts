@@ -425,17 +425,25 @@ export class Room implements DurableObject {
       return;
     }
 
+    // The newest session for a node wins, whichever role it holds.
+    //
+    // A socket only ends when this side is told, and a member whose network
+    // dropped out from under it never gets to say so: the room goes on holding
+    // a socket nothing is reading. The member is meanwhile redialling, and
+    // refusing it because of its own ghost is a livelock — the ghost is what
+    // the reconnect would have replaced. It cost a player half an hour of
+    // "interrupted" over a room that was sitting there empty of everything but
+    // them. Displacing a member is no new power: the room code is what admits
+    // anyone at all, and whoever holds it could already have taken the seat by
+    // arriving first. What decides who plays is the room password, over a
+    // connection this service never sees.
     const duplicate = authenticated.find(
       (socket) => socket !== webSocket && this.attachment(socket).nodeId === hello.node_id,
     );
     if (duplicate) {
-      if (hello.role === "host") {
-        this.sendError(duplicate, "session_replaced", "host reconnected from another session");
-        duplicate.close(4001, "session replaced");
-      } else {
-        this.failSocket(webSocket, "duplicate_node", "node is already in the room", 4409);
-        return;
-      }
+      this.sendError(duplicate, "session_replaced", `${hello.role} reconnected from another session`);
+      duplicate.close(4001, "session replaced");
+      await this.handleSocketEnd(duplicate);
     }
 
     const attachment: SocketAttachment = {

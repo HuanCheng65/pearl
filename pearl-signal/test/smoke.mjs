@@ -142,6 +142,25 @@ assert.equal(pathReport.node_id, guestId);
 assert.equal(pathReport.peer, hostId);
 assert.equal(pathReport.best, "punched");
 
+// A guest whose network dropped comes back on a new socket while the room is
+// still holding the old one. Refusing it leaves the player watching
+// "interrupted" for as long as the ghost lasts, so the newest session wins and
+// the old one is told why.
+const rejoined = new SignalClient(webSocketUrl);
+await rejoined.opened();
+rejoined.send({
+  type: "hello",
+  node_id: guestId,
+  role: "guest",
+  display_name: "CopperVale",
+});
+const rejoinWelcome = await rejoined.next("welcome");
+assert.equal(rejoinWelcome.peers.length, 1);
+assert.equal(rejoinWelcome.peers[0].node_id, hostId);
+const replaced = await guest.next("error");
+assert.equal(replaced.code, "session_replaced");
+
 host.close();
 guest.close();
+rejoined.close();
 console.log(`Pearl signal smoke passed for room ${room.code}`);
