@@ -434,7 +434,7 @@ async fn renew_forever(
                         // explains an address that changed under a live room.
                         tracing::info!("the gateway restarted, so the port mapping was made again");
                     }
-                    Some(grant_of(mapping))
+                    Some(grant_of(mapping).await)
                 }
                 _ => None,
             }
@@ -494,7 +494,7 @@ async fn attempt(port: NonZeroU16, tidy: bool) -> Option<(Grant, Keeper)> {
             tracing::debug!("two protocols both forwarded a port; keeping the renewable one");
             spare.release().await;
         }
-        let grant = grant_of(&mapping);
+        let grant = grant_of(&mapping).await;
         return Some((grant, Keeper::Gateway(Box::new(mapping))));
     }
     match upnp {
@@ -552,16 +552,48 @@ fn renew_delay(remaining: Option<Duration>) -> Duration {
     }
 }
 
-fn grant_of(mapping: &PortMapping) -> Grant {
+async fn grant_of(mapping: &PortMapping) -> Grant {
     let (protocol, reported) = match mapping.mapping_type() {
         PortMappingType::Pcp { external_ip, .. } => (Protocol::Pcp, Some(external_ip)),
-        PortMappingType::NatPmp => (Protocol::NatPmp, None),
+        PortMappingType::NatPmp => (Protocol::NatPmp, natpmp_external_address(mapping).await),
     };
     Grant {
         external_port: mapping.external_port().get(),
         internal_port: mapping.internal_port().get(),
         reported,
         protocol,
+    }
+}
+
+/// Asks a NAT-PMP gateway what address it forwards from.
+///
+/// The reply to a mapping request carries no address, so for a long time this
+/// was the one protocol whose grants could not be checked against what STUN
+/// saw — and that check is the only thing standing between a room and an
+/// address no peer can reach. A router inside a carrier NAT grants the mapping
+/// happily; without an address to compare, its grant read as reachable, and the
+/// candidate built from it was this machine's public IP wearing a port from the
+/// middle network. Nothing is there. Every peer pays a probe timeout for it.
+///
+/// The protocol had the answer all along: RFC 6886 §3.2, opcode 0, the same
+/// one-datagram exchange against the same gateway that granted the mapping.
+async fn natpmp_external_address(mapping: &PortMapping) -> Option<IpAddr> {
+    match crab_nat::natpmp::external_address(
+        mapping.gateway(),
+        Some(crab_nat::TimeoutConfig {
+            initial_timeout: GATEWAY_FIRST_TIMEOUT,
+            max_retries: GATEWAY_RETRIES,
+            max_retry_timeout: Some(FIRST_REPORT),
+        }),
+    )
+    .await
+    {
+        Ok(address) => Some(IpAddr::V4(address)),
+        Err(error) => {
+            // Back to where this started: a grant with nothing to contradict it.
+            tracing::debug!(%error, "NAT-PMP forwarded a port but would not name its address");
+            None
+        }
     }
 }
 
@@ -907,9 +939,10 @@ mod tests {
 
     #[test]
     fn nat_pmp_is_trusted_because_it_reports_no_address_to_check() {
-        // NAT-PMP's reply carries no external address, so the only address
-        // available is the one STUN saw. A double NAT slips through here; PCP
-        // and UPnP are the ones that can catch it.
+        // A gateway that granted a mapping and then would not answer the
+        // address request — the one case left where NAT-PMP reports nothing.
+        // There is no second opinion to weigh, so the address STUN saw stands,
+        // and a double NAT still slips through here.
         let Verdict::Reachable(mapped) = accept(grant(None, Protocol::NatPmp), Some(PUBLIC)) else {
             panic!("a mapping with nothing to contradict it");
         };
