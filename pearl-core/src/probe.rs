@@ -164,10 +164,13 @@ pub struct StunObservation {
 pub enum Forwarding {
     /// Port mapping was turned off for this session.
     Off,
-    /// Asked, and no gateway granted a mapping worth announcing. Either
-    /// nothing there speaks PCP, NAT-PMP or UPnP, or what it granted was on a
-    /// middle network no peer could reach.
+    /// Asked, and nothing there speaks PCP, NAT-PMP or UPnP.
     Declined,
+    /// A gateway granted a mapping on a middle network — a home router inside
+    /// a carrier NAT. No peer can dial it, so no candidate is built from it,
+    /// but the mapping is held: it opens that port on the inner router to
+    /// sources it has not seen before, which is what punching needs from it.
+    Inner { protocol: portmap::Protocol },
     /// The gateway forwards this address to this socket for the lease.
     Granted {
         address: SocketAddr,
@@ -183,6 +186,12 @@ impl fmt::Display for Forwarding {
             // slow by design and a grant that lands later is announced then.
             Self::Declined => {
                 f.write_str("none yet · no gateway has answered PCP, NAT-PMP or UPnP")
+            }
+            Self::Inner { protocol } => {
+                write!(
+                    f,
+                    "{protocol} · on the router only · a second NAT is in the way"
+                )
             }
             Self::Granted { address, protocol } => write!(f, "{address} · {protocol}"),
         }
@@ -427,12 +436,16 @@ async fn observe<S: stun::StunSocket>(
             tracing::debug!(%joined, "the port mapping request did not finish");
             None
         });
-        if let Some(mapped) = granted.and_then(|grant| portmap::accept(grant, public_ip)) {
-            adopt_mapped_candidate(&mut candidates, mapped.external);
-            forwarded = Forwarding::Granted {
-                address: mapped.external,
-                protocol: mapped.protocol,
-            };
+        match granted.map(|grant| portmap::accept(grant, public_ip)) {
+            Some(portmap::Verdict::Reachable(mapped)) => {
+                adopt_mapped_candidate(&mut candidates, mapped.external);
+                forwarded = Forwarding::Granted {
+                    address: mapped.external,
+                    protocol: mapped.protocol,
+                };
+            }
+            Some(portmap::Verdict::Inner(protocol)) => forwarded = Forwarding::Inner { protocol },
+            Some(portmap::Verdict::Nothing) | None => {}
         }
     }
 

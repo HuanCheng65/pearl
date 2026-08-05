@@ -15,16 +15,27 @@
 //! This is the one traversal technique that needs no server anywhere, which
 //! is why it is worth doing before anything cleverer.
 //!
-//! # Why the result is checked rather than trusted
+//! # Why the address is checked but the mapping is kept
 //!
-//! A mapping is only useful if it was made by the NAT the peer's packets
-//! actually arrive at. Behind two layers — a home router inside a carrier
-//! NAT, which is the common case on mobile and on many Chinese ISPs — the
-//! router happily grants a mapping on the middle network, and the address it
-//! reports is one no peer can reach. Announcing it would cost every peer a
-//! probe timeout for an address that can never answer. So where a protocol
-//! reports the external address, it is compared against what STUN saw; where
-//! they disagree the mapping is discarded and the reason logged.
+//! A mapping is only useful *as an address* if it was made by the NAT the
+//! peer's packets actually arrive at. Behind two layers — a home router inside
+//! a carrier NAT, which is the common case on mobile and on many Chinese ISPs
+//! — the router happily grants a mapping on the middle network, and the
+//! address it reports is one no peer can reach. Announcing it would cost every
+//! peer a probe timeout for an address that can never answer. So where a
+//! protocol reports the external address, it is compared against what STUN
+//! saw, and where they disagree the address is not announced.
+//!
+//! The mapping itself is still worth holding, and is renewed either way. What
+//! it buys there is not an address but a change in how the inner router
+//! filters: a forwarded port takes packets from anyone, where the router would
+//! otherwise admit only a source this socket had already sent to. Punching
+//! against a peer whose ports cannot be predicted needs exactly that, and it is
+//! what a DMZ host gets — except per port, so every machine on the LAN can hold
+//! one at once instead of contending for the router's single DMZ slot. Whether
+//! the carrier's NAT beyond it then forwards to the router is a separate
+//! question this cannot answer, so it is a quiet improvement to the odds rather
+//! than a path anything can announce.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -464,42 +475,58 @@ async fn upnp(port: NonZeroU16) -> io::Result<(u16, Ipv4Addr)> {
     }
 }
 
-/// Decides whether a granted mapping is worth announcing.
+/// What a grant turned out to be worth, once STUN had its say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// The mapping is on the NAT a peer's packets arrive at, so the address
+    /// can be announced and dialled.
+    Reachable(Mapped),
+    /// The gateway forwarded a port on a middle network. No peer can dial the
+    /// address, so none is announced, but the mapping still opens that port to
+    /// unknown sources on the inner NAT — see the module note.
+    Inner(Protocol),
+    /// Nothing came back that can be reasoned about either way.
+    Nothing,
+}
+
+/// Decides what a granted mapping is good for.
 ///
-/// `public_ip` is what STUN observed for this socket. It is both the address
-/// the candidate is built from — NAT-PMP reports none, and the others agree
+/// `public_ip` is what STUN observed for this socket. It is both the address a
+/// candidate would be built from — NAT-PMP reports none, and the others agree
 /// with it — and the check that the mapping sits on the outermost NAT.
-pub fn accept(grant: Grant, public_ip: Option<Ipv4Addr>) -> Option<Mapped> {
+pub fn accept(grant: Grant, public_ip: Option<Ipv4Addr>) -> Verdict {
     let Grant {
         external_port,
         reported,
         protocol,
     } = grant;
     let Some(public_ip) = public_ip else {
-        // Without a STUN observation there is nothing to build an address
-        // from and nothing to check against. A forwarded port whose address
-        // is unknown is no use to a peer.
+        // Without a STUN observation there is no address to build and nothing
+        // to check one against. Which NAT this landed on is unknown, so it is
+        // not worth claiming anything about it in either direction.
         tracing::debug!(%protocol, "a mapping was granted but this socket has no public address");
-        return None;
+        return Verdict::Nothing;
     };
 
     if let Some(reported) = reported
         && reported != IpAddr::V4(public_ip)
     {
         // The gateway forwarded a port on a network that is not the one the
-        // internet sees this machine on. Peers cannot reach it.
+        // internet sees this machine on, so peers cannot dial it. The mapping
+        // is left in place regardless: it still tells the inner router to admit
+        // whoever turns up on that port, which is what punching needs from it.
         tracing::info!(
             %protocol,
             %reported,
             %public_ip,
-            "ignoring a port mapping made behind another NAT"
+            "a port mapping was made behind another NAT: holding the port open, announcing nothing"
         );
-        return None;
+        return Verdict::Inner(protocol);
     }
 
     let external = SocketAddr::from((public_ip, external_port));
     tracing::info!(%protocol, %external, "the gateway forwarded a port");
-    Some(Mapped { external, protocol })
+    Verdict::Reachable(Mapped { external, protocol })
 }
 
 /// The default gateway, and the local address that reaches it.
@@ -551,22 +578,26 @@ mod tests {
 
     #[test]
     fn a_mapping_the_internet_agrees_with_is_announced() {
-        let mapped = accept(grant(Some(IpAddr::V4(PUBLIC)), Protocol::Pcp), Some(PUBLIC))
-            .expect("the gateway and STUN name the same address");
+        let Verdict::Reachable(mapped) =
+            accept(grant(Some(IpAddr::V4(PUBLIC)), Protocol::Pcp), Some(PUBLIC))
+        else {
+            panic!("the gateway and STUN name the same address");
+        };
         assert_eq!(mapped.external, SocketAddr::from((PUBLIC, 41_000)));
         assert_eq!(mapped.protocol, Protocol::Pcp);
     }
 
     #[test]
-    fn a_mapping_on_a_middle_network_is_discarded() {
+    fn a_mapping_on_a_middle_network_is_kept_without_being_announced() {
         // A home router inside a carrier NAT grants the mapping and reports
         // its own WAN address, which is in the carrier's private space. No
-        // peer can send anything there, so announcing it would only cost
-        // every peer a probe timeout.
+        // peer can send anything there, so announcing it would only cost every
+        // peer a probe timeout — but the router now admits any source on that
+        // port, which is the whole difficulty of punching through it.
         let inner = IpAddr::V4(Ipv4Addr::new(100, 64, 3, 9));
         assert_eq!(
             accept(grant(Some(inner), Protocol::Upnp), Some(PUBLIC)),
-            None
+            Verdict::Inner(Protocol::Upnp)
         );
     }
 
@@ -575,8 +606,9 @@ mod tests {
         // NAT-PMP's reply carries no external address, so the only address
         // available is the one STUN saw. A double NAT slips through here; PCP
         // and UPnP are the ones that can catch it.
-        let mapped = accept(grant(None, Protocol::NatPmp), Some(PUBLIC))
-            .expect("a mapping with nothing to contradict it");
+        let Verdict::Reachable(mapped) = accept(grant(None, Protocol::NatPmp), Some(PUBLIC)) else {
+            panic!("a mapping with nothing to contradict it");
+        };
         assert_eq!(mapped.external, SocketAddr::from((PUBLIC, 41_000)));
     }
 
@@ -615,7 +647,12 @@ mod tests {
 
     #[test]
     fn a_mapping_is_useless_without_a_public_address() {
-        assert_eq!(accept(grant(None, Protocol::NatPmp), None), None);
+        // No address to announce, and no way to tell which NAT it landed on,
+        // so it cannot be credited with opening a port either.
+        assert_eq!(
+            accept(grant(None, Protocol::NatPmp), None),
+            Verdict::Nothing
+        );
     }
 
     #[test]

@@ -417,6 +417,12 @@ impl Live {
                 self.forwarded = Some(match forwarded {
                     Forwarding::Off => "not asked for".to_owned(),
                     Forwarding::Declined => "none · no gateway answered".to_owned(),
+                    // Worth its own line rather than reading as a refusal: the
+                    // router did forward the port, and that still helps a
+                    // punch even though the address it gave out is unreachable.
+                    Forwarding::Inner { protocol } => {
+                        format!("{protocol} · router only · a second NAT is in the way")
+                    }
                     Forwarding::Granted { address, protocol } => format!("{address} · {protocol}"),
                 });
             }
