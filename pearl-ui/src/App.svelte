@@ -10,6 +10,7 @@
   import TopBar from './components/TopBar.svelte'
   import Multiplayer from './components/Multiplayer.svelte'
   import { session } from './lib/session.svelte'
+  import { settings } from './lib/settings.svelte'
 
   /**
    * 演示后端认一个 ?demo=host|join，直接跳进那个状态。
@@ -37,7 +38,13 @@
   const hours = $derived(session.connected.length * 45)
 </script>
 
-<Backdrop {seed} {hours} />
+<Backdrop
+  {seed}
+  {hours}
+  particles={settings.particles}
+  parallax={settings.parallax}
+  away={settings.open}
+/>
 <TopBar />
 
 <main class="track">

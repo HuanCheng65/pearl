@@ -50,9 +50,17 @@
     // 呼吸：同一张画的另一个相位，用极慢的淡入淡出叠上去。以分钟为尺度，
     // 几乎不可察觉，但界面没有死住。
     paint(phase, options(), 0.85, 0.42)
-    tokens(stops, r.env, r.tMax).forEach((c, i) =>
-      document.documentElement.style.setProperty(`--c${i}`, c),
+    const palette = tokens(stops, r.env, r.tMax)
+    palette.forEach((c, i) => document.documentElement.style.setProperty(`--c${i}`, c))
+    // 支点规则的另一半：色板不光要交出颜色，还要交出压在强调色上的文字色。
+    // --c4 在深色群系或深夜会沉下去，写死深色字就会在那些时候糊掉。
+    const [cr, cg, cb] = palette[4]!.match(/\d+/g)!.map(Number)
+    const luminance = (0.2126 * cr! + 0.7152 * cg! + 0.0722 * cb!) / 255
+    document.documentElement.style.setProperty(
+      '--on-accent',
+      luminance > 0.55 ? '#0a0f12' : '#f2f5f5',
     )
+    document.documentElement.style.setProperty('--accent-glow', `rgba(${cr}, ${cg}, ${cb}, 0.3)`)
   }
 
   function startParticles() {

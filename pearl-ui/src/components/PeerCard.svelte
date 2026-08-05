@@ -42,7 +42,7 @@
   )
 </script>
 
-<article class="card" class:live={isConnected(peer)}>
+<article class="card">
   <canvas bind:this={avatar} class="avatar" aria-hidden="true"></canvas>
 
   <div class="body">
@@ -51,19 +51,17 @@
     {#if path}
       <div class="line">
         <span class="dot {quality}"></span>
-        <span class="path">{PATH_LABEL[path]}</span>
+        <!-- 中转是能玩的，但花的是中间那个人的带宽，所以要说出来是谁——
+             直接说在状态的位置，一行说完，不另起一行。 -->
+        <span class="path">{path === 'via' ? `由 ${carrierName ?? '其他玩家'} 中转` : PATH_LABEL[path]}</span>
         {#if peer.rttMs != null}
           <span class="rtt">{peer.rttMs}<i>ms</i></span>
         {/if}
       </div>
-      {#if path === 'via'}
-        <!-- 中转是能玩的，但花的是中间那个人的带宽，所以要说出来是谁。 -->
-        <div class="note">经 {carrierName ?? '另一位玩家'} 转发</div>
-      {/if}
     {:else if peer.state === 'failed' || peer.state === 'path_lost'}
       <div class="line">
         <span class="dot fail"></span>
-        <span class="path">{peer.state === 'failed' ? '连不上' : '断线重连中'}</span>
+        <span class="path">{peer.state === 'failed' ? '无法连接' : '正在重连'}</span>
       </div>
       {#if peer.detail}
         <div class="note">{peer.detail}</div>
@@ -89,17 +87,12 @@
     gap: var(--s4);
     align-items: center;
     padding: var(--s3);
-    border: 1px solid var(--line-2);
     border-radius: var(--r2);
     background: var(--glass);
     backdrop-filter: blur(18px);
-    transition:
-      border-color var(--soft),
-      transform var(--spring);
-  }
-
-  .card.live {
-    border-color: var(--line);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.05),
+      var(--shadow-1);
   }
 
   .avatar {

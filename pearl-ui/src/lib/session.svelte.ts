@@ -25,7 +25,7 @@ export interface Peer {
 export type Mode = 'idle' | 'hosting' | 'joining'
 
 /** 没有记住过名字时用的那个。第一次打开的那一屏不能是空的。 */
-const UNNAMED = '玩家'
+export const DEFAULT_NAME = '玩家'
 
 const PATH_STATES: PathState[] = ['lan', 'direct_ip6', 'mapped', 'punched', 'via']
 export const isConnected = (peer: Peer) =>
@@ -34,7 +34,7 @@ export const isConnected = (peer: Peer) =>
 class Session {
   mode = $state<Mode>('idle')
   /** 显示给房间里其他人的名字。记在配置目录里，跨次启动。 */
-  name = $state(UNNAMED)
+  name = $state(DEFAULT_NAME)
   /** 房间码，六位数字。 */
   code = $state<string | null>(null)
   invite = $state<string | null>(null)
@@ -128,7 +128,7 @@ class Session {
         this.signalDetail = event.detail ?? null
         break
       case 'error':
-        this.error = event.detail ?? event.code ?? '出了点问题'
+        this.error = event.detail ?? event.code ?? '遇到未知错误'
         break
     }
   }
@@ -167,7 +167,7 @@ class Session {
     const name = this.name.trim()
     if (!name) {
       // 清空不是一个想被记住的状态，把默认值还回去。
-      this.name = UNNAMED
+      this.name = DEFAULT_NAME
       return
     }
     this.name = name

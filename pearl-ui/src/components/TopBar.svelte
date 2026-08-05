@@ -10,7 +10,9 @@
    * 说场景数量有弹性，那这条弹性就该在代码里也是真的，而不是以后重写。
    */
   import { session } from '../lib/session.svelte'
+  import { settings } from '../lib/settings.svelte'
   import { isTauri } from '../lib/platform'
+  import SettingsPanel from './SettingsPanel.svelte'
   import WindowChrome from './WindowChrome.svelte'
 
   const SCENES = [{ key: 'play', word: '联机' }]
@@ -57,19 +59,19 @@
     {/each}
   </nav>
 
+  <!-- 右上角是身份和偏好的位置（见 UI_DESIGN.md 四）：名字就是入口，点开
+       是昵称和效果开关。信令状态那条提示在场景底部，和场景内容待在一起。 -->
   <div class="right">
-    {#if !session.signalOnline}
-      <!-- 信令断了不等于连接断了：已经连上的人还在，只是没人能再加入。
-           这条区别值得说清楚，否则玩家会以为一切都完了。 -->
-      <span class="warn">房间暂时联系不上 · 已连上的人不受影响</span>
-    {/if}
     {#if session.backendKind === 'demo'}
       <span class="demo">演示数据</span>
     {/if}
+    <button class="me" onclick={() => (settings.open = !settings.open)}>{session.name}</button>
   </div>
 
   <WindowChrome />
 </header>
+
+<SettingsPanel />
 
 <style>
   /*
@@ -134,19 +136,29 @@
     gap: var(--s4);
     font-size: var(--t-cap);
     letter-spacing: 0.08em;
-  }
-
-  .warn {
-    color: var(--ink-2);
-    padding: var(--s1) var(--s3);
-    border: 1px solid var(--line);
-    border-radius: 999px;
-    background: var(--glass);
+    /* 和窗口按钮同理：不提升就会被绝对定位的拖动面盖住。 */
+    position: relative;
   }
 
   .demo {
     color: var(--ink-3);
     text-transform: uppercase;
     letter-spacing: 0.18em;
+  }
+
+  .me {
+    padding: var(--s1) var(--s2);
+    border-radius: var(--r1);
+    color: var(--ink-2);
+    font-size: var(--t-body);
+    letter-spacing: normal;
+    transition:
+      color var(--soft),
+      background var(--soft);
+  }
+
+  .me:hover {
+    color: var(--ink);
+    background: rgba(255, 255, 255, 0.07);
   }
 </style>

@@ -63,7 +63,7 @@ export const PATH_LABEL: Record<PathState, string> = {
   lan: '局域网',
   direct_ip6: 'IPv6 直连',
   mapped: '端口映射',
-  punched: '打洞直连',
+  punched: '直连',
   via: '中转',
 }
 
@@ -77,8 +77,8 @@ export const PATH_QUALITY: Record<PathState, 'best' | 'good' | 'fallback'> = {
 }
 
 export const PUNCH_STAGE_LABEL: Record<PunchStage, string> = {
-  direct: '试直连地址',
-  mappings: '撑开映射',
-  guessing: '猜端口',
-  waiting: '等对方',
+  direct: '尝试直连',
+  mappings: '建立端口映射',
+  guessing: '探测端口',
+  waiting: '等待对方响应',
 }
