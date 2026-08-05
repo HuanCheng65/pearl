@@ -584,6 +584,12 @@ impl Live {
             SessionEvent::WatchingGameLog { path } => {
                 self.minecraft = Some(format!("watching {} for the LAN port", path.display()));
             }
+            SessionEvent::WatchingForLanWorld => {
+                self.minecraft = Some("waiting for a world opened to LAN".to_owned());
+            }
+            SessionEvent::FoundLanWorld { motd, address } => {
+                self.minecraft = Some(format!("forwarding to \"{motd}\" at {address}"));
+            }
             SessionEvent::AnnouncedToLan { motd } => {
                 self.lan_name = Some(motd);
             }
@@ -977,6 +983,12 @@ fn describe(event: &SessionEvent, who: &dyn Fn(NodeId) -> String) -> Vec<String>
         )],
         SessionEvent::WatchingGameLog { path } => {
             vec![format!("minecraft   watching {}", path.display())]
+        }
+        SessionEvent::WatchingForLanWorld => {
+            vec!["minecraft   waiting for a world opened to LAN".to_owned()]
+        }
+        SessionEvent::FoundLanWorld { motd, address } => {
+            vec![format!("minecraft   forwarding to \"{motd}\" at {address}")]
         }
         SessionEvent::AnnouncedToLan { motd } => {
             vec![format!("lan         listed as \"{motd}\"")]

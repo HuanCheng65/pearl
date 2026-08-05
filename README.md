@@ -13,14 +13,15 @@ Pearl provides P2P connectivity for Minecraft launchers. The current implementat
 - Magic socket: QUIC rides on both address families at once, so a peer is answered on whichever family it selected rather than only the one this side ranked highest.
 - End-to-end authentication: persistent Ed25519 identities, secure `pearl://` invitations carrying a 128-bit room secret and host fingerprint, TLS fingerprint verification, and an HMAC proof inside the encrypted channel.
 - TCP tunnel: one local TCP connection per QUIC bidirectional stream, with clean connection shutdown handling.
-- CLI workflow: `pearl host --mc-port <PORT>` and `pearl join '<INVITE>'` complete a host/guest session.
+- CLI workflow: `pearl host` and `pearl join '<INVITE>'` complete a host/guest session.
 - Abuse controls: Cloudflare rate-limit binding, room size limit, message validation, and host-auth backoff.
 
 A host serves several guests at once, each with its own path and tunnel.
 Joining takes twelve digits, authenticated with a password key exchange bound
 to the QUIC connection. Signaling reconnects on its own and re-announces
-candidates when the machine changes network. The host can read its LAN port out
-of the game's log, guests see the room in Minecraft's own multiplayer list, and
+candidates when the machine changes network. The host hears the game announce
+the world it opened and needs to be told nothing about it, guests see the room
+in Minecraft's own multiplayer list, and
 a launcher can drive the whole thing over JSON-RPC.
 
 Probing carries on after a connection is up. Every peer gets one stable address
@@ -135,18 +136,21 @@ The expected response is HTTP 200 with `{"status":"ok","service":"pearl-signal",
 
 ## Run A Direct Tunnel
 
-Start the local signal service first. After Minecraft prints its LAN port, run the host:
+Start the local signal service first, then run the host. Nothing has to be said
+about the game: opening a world to LAN makes it announce itself on the network,
+and Pearl listens for that. It follows the world if it is closed and reopened on
+a different port, and works whichever launcher started the game.
 
 ```bash
 cargo run -p pearl-cli -- host \
-  --mc-port 52731 \
   --signal http://127.0.0.1:8787 \
   --name Steve
 ```
 
-Or point Pearl at the game's log and skip reading the port off the chat line — it
-picks up the port when the world is opened to LAN, and follows it if the world is
-closed and reopened:
+Pass `--mc-port 52731` to forward to a port that was read off the chat line
+instead — a dedicated server announces nothing, so that is the way to reach one.
+A launcher that knows where the game's log is can point Pearl at it, which picks
+up the port the game prints and follows a reopened world the same way:
 
 ```bash
 cargo run -p pearl-cli -- host \
@@ -174,7 +178,7 @@ cargo run -p pearl-cli -- join '483920 517304' \
   --name Alex
 ```
 
-The guest command prints a loopback address such as `127.0.0.1:25566`, and announces the room on the local network so it appears in Minecraft's multiplayer screen by itself. Direct Connection with that address works too, for machines where multicast is blocked. Use `--local-port 25566` to request a stable guest port. Both commands accept repeated `--stun host:port` flags, `--udp-port`, `--stun-timeout-ms`, and `--identity <PATH>` for development and network testing.
+The guest command prints a loopback address such as `127.0.0.1:25566`, and announces the room to the game on this machine so it appears in Minecraft's multiplayer screen by itself. That announcement is sent to loopback rather than multicast, because the address the game lists is the one the announcement came from: a multicast beacon leaves through whichever interface the routing table picks, which on a machine running a VPN or a proxy in tunnel mode is the tunnel adapter, and the room would be listed at an address the tunnel does not answer. Direct Connection with the printed address works too. Use `--local-port 25566` to request a stable guest port. Both commands accept repeated `--stun host:port` flags, `--udp-port`, `--stun-timeout-ms`, and `--identity <PATH>` for development and network testing.
 
 ### Drive Pearl From A Launcher
 

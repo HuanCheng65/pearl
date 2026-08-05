@@ -54,6 +54,18 @@ impl MinecraftTarget {
         }
     }
 
+    /// A target fed by a channel somebody else owns.
+    ///
+    /// The log is not the only way the game says where it is — it also
+    /// announces itself on the network, which is the way that needs no path to
+    /// a file — and a target has to be able to come from either.
+    pub fn from_watch(receiver: watch::Receiver<Option<SocketAddr>>) -> Self {
+        Self {
+            receiver,
+            _sender: None,
+        }
+    }
+
     pub fn current(&self) -> Option<SocketAddr> {
         *self.receiver.borrow()
     }

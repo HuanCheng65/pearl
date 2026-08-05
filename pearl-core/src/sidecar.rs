@@ -321,7 +321,10 @@ impl Sidecar {
                 let minecraft = match (params.mc_port, params.mc_log) {
                     (Some(port), _) => MinecraftSource::Port(port),
                     (None, Some(path)) => MinecraftSource::Log(path),
-                    (None, None) => bail!("host_start needs either mc_port or mc_log"),
+                    // A launcher that knows where the game is can say so;
+                    // one driving a game it did not start need not, because
+                    // the game announces the world itself.
+                    (None, None) => MinecraftSource::Discovered,
                 };
                 let mut session = self.defaults.clone();
                 if let Some(name) = params.name {
@@ -605,6 +608,12 @@ fn session_event_json(event: &SessionEvent) -> Value {
         }),
         SessionEvent::WatchingGameLog { path } => json!({
             "event": "watching_log", "path": path.display().to_string(),
+        }),
+        SessionEvent::WatchingForLanWorld => json!({
+            "event": "watching_lan",
+        }),
+        SessionEvent::FoundLanWorld { motd, address } => json!({
+            "event": "lan_world", "motd": motd, "address": address.to_string(),
         }),
         SessionEvent::AnnouncedToLan { motd } => json!({
             "event": "lan_announced", "motd": motd,

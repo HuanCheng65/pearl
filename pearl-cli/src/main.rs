@@ -72,8 +72,10 @@ enum Command {
 
     /// Create a room and forward guest traffic to a local Minecraft server.
     Host {
-        /// Port printed by Minecraft after opening the world to LAN.
-        #[arg(long, value_parser = clap::value_parser!(u16).range(1..), conflicts_with = "mc_log", required_unless_present = "mc_log")]
+        /// Port printed by Minecraft after opening the world to LAN. Without
+        /// this Pearl listens for the game's own announcement of the world,
+        /// which needs no port and no path.
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..), conflicts_with = "mc_log")]
         mc_port: Option<u16>,
 
         /// Minecraft log to watch instead, usually .minecraft/logs/latest.log.
@@ -283,7 +285,9 @@ async fn run(cli: Cli) -> Result<()> {
             let minecraft = match (mc_port, mc_log) {
                 (Some(port), _) => MinecraftSource::Port(port),
                 (None, Some(path)) => MinecraftSource::Log(path),
-                (None, None) => bail!("pass either --mc-port or --mc-log"),
+                // Neither is the ordinary case: the game announces the world
+                // it opened, so nothing has to be passed at all.
+                (None, None) => MinecraftSource::Discovered,
             };
             let options = HostOptions {
                 session: session.into_options("Host")?,

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use tokio::task::JoinSet;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 use crate::auth::{AuthenticationError, RejectionReason};
@@ -97,6 +97,13 @@ pub enum MinecraftSource {
     /// The game's log file, followed for the line it prints when a world is
     /// opened to LAN.
     Log(PathBuf),
+    /// The game's own announcement of the world it opened.
+    ///
+    /// This is the one that needs to be told nothing at all. A log has to be
+    /// found first, and only whoever started the game knows where it is, so
+    /// that path belongs to a launcher; the announcement is on the network,
+    /// where any launcher's game can be heard the same way.
+    Discovered,
 }
 
 #[derive(Debug, Clone)]
@@ -232,6 +239,15 @@ pub enum SessionEvent {
     WatchingGameLog {
         path: PathBuf,
     },
+    /// The host is waiting to hear the game announce a world, which is what
+    /// opening one to LAN does. Nothing is forwarded until it does.
+    WatchingForLanWorld,
+    /// A world was heard, and this is where guests are now being forwarded.
+    /// The name is the game's own, so it is the one the player will recognise.
+    FoundLanWorld {
+        motd: String,
+        address: SocketAddr,
+    },
     /// Another player in the room is carrying this peer's packets, because no
     /// direct path could be found. It works, but it spends that player's
     /// bandwidth and adds their round trip.
@@ -265,6 +281,32 @@ struct PunchCommand {
     start_at: u64,
 }
 
+/// Turns the worlds heard on the network into somewhere to forward.
+///
+/// The watcher reports a whole world, name and all, because that is what the
+/// player is shown; the tunnel only ever wants the address. Reducing one to
+/// the other in its own task keeps a single watcher serving both, so a world
+/// that is closed and reopened on a new port moves the tunnel and the display
+/// together.
+fn target_from_worlds(
+    mut worlds: tokio::sync::watch::Receiver<Option<lan::LanWorld>>,
+) -> (MinecraftTarget, JoinHandle<()>) {
+    let (sender, receiver) = tokio::sync::watch::channel(worlds.borrow().as_ref().map(world_addr));
+    let forwarder = tokio::spawn(async move {
+        while worlds.changed().await.is_ok() {
+            let address = worlds.borrow_and_update().as_ref().map(world_addr);
+            if sender.send(address).is_err() {
+                return;
+            }
+        }
+    });
+    (MinecraftTarget::from_watch(receiver), forwarder)
+}
+
+fn world_addr(world: &lan::LanWorld) -> SocketAddr {
+    world.address
+}
+
 pub async fn run_host<F>(options: HostOptions, mut emit: F) -> Result<()>
 where
     F: FnMut(SessionEvent),
@@ -272,15 +314,22 @@ where
     let (identity, report, socket) = prepare(&options.session, &mut emit).await?;
     let endpoint = transport::host_endpoint(socket.clone(), &identity)
         .context("configure host QUIC endpoint")?;
-    let (minecraft, _log_watcher) = match &options.minecraft {
+    let (minecraft, worlds, _watchers) = match &options.minecraft {
         MinecraftSource::Port(port) => (
             MinecraftTarget::fixed(SocketAddr::from((Ipv4Addr::LOCALHOST, *port))),
             None,
+            Vec::new(),
         ),
         MinecraftSource::Log(path) => {
             let (target, handle) = gamelog::watch_log(path.clone());
             emit(SessionEvent::WatchingGameLog { path: path.clone() });
-            (target, Some(handle))
+            (target, None, vec![handle])
+        }
+        MinecraftSource::Discovered => {
+            let (worlds, listener) = lan::discover()?;
+            emit(SessionEvent::WatchingForLanWorld);
+            let (target, forwarder) = target_from_worlds(worlds.clone());
+            (target, Some(worlds), vec![listener, forwarder])
         }
     };
     let credentials = create_room(&options.session.signal_base, identity.node_id())
@@ -323,6 +372,7 @@ where
             probe: options.session.probe.clone(),
             password: invite.password(),
             minecraft,
+            worlds,
         },
         signal,
         &mut emit,
@@ -344,6 +394,30 @@ struct HostSession<'a> {
     probe: ProbeOptions,
     password: RoomPassword,
     minecraft: MinecraftTarget,
+    /// The worlds heard on the network, when that is how this host is finding
+    /// the game. Held here only to tell the player what was found: the tunnel
+    /// reads the same watcher through `minecraft`.
+    worlds: Option<tokio::sync::watch::Receiver<Option<lan::LanWorld>>>,
+}
+
+/// Waits for the next world, or forever when nothing is watching for one.
+///
+/// A host given a port outright has no watcher, and a `select!` branch still
+/// needs a future to poll. Pending is the honest answer: that host will never
+/// learn a world this way.
+async fn next_world(
+    worlds: &mut Option<tokio::sync::watch::Receiver<Option<lan::LanWorld>>>,
+) -> Option<lan::LanWorld> {
+    let Some(worlds) = worlds else {
+        std::future::pending::<()>().await;
+        unreachable!("pending never resolves");
+    };
+    // A closed channel means the watcher stopped, and there is nothing further
+    // to report; the branch parks rather than spinning on the error.
+    if worlds.changed().await.is_err() {
+        std::future::pending::<()>().await;
+    }
+    worlds.borrow_and_update().clone()
 }
 
 /// Notices the machine's addresses changing and re-probes when they do.
@@ -555,6 +629,13 @@ where
 
     loop {
         tokio::select! {
+            // The world can be opened long after the room is, and closed and
+            // reopened on a different port while guests are already connected,
+            // so this is watched for the whole session rather than only once
+            // at the start.
+            Some(world) = next_world(&mut session.worlds) => {
+                emit(SessionEvent::FoundLanWorld { motd: world.motd, address: world.address });
+            }
             message = next_signal_message(&mut signal) => {
                 heartbeat = Instant::now() + SIGNAL_IDLE_HEARTBEAT;
                 match message {
