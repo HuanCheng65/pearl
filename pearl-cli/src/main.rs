@@ -44,9 +44,10 @@ struct Cli {
 enum Command {
     /// Inspect local interfaces and classify the current NAT mapping.
     Probe {
-        /// Preferred UDP port. Pearl falls back to an ephemeral port when occupied.
-        #[arg(long, default_value_t = probe::DEFAULT_UDP_PORT)]
-        port: u16,
+        /// Preferred UDP port. Defaults to the one chosen for this machine on
+        /// first run, and falls back to an ephemeral port when occupied.
+        #[arg(long)]
+        port: Option<u16>,
 
         /// Per-server STUN timeout in milliseconds.
         #[arg(long, default_value_t = 1_500)]
@@ -136,9 +137,10 @@ struct SessionArgs {
     #[arg(long)]
     name: Option<String>,
 
-    /// Preferred UDP port. Pearl falls back to an ephemeral port when occupied.
-    #[arg(long, default_value_t = probe::DEFAULT_UDP_PORT)]
-    udp_port: u16,
+    /// Preferred UDP port. Defaults to the one chosen for this machine on
+    /// first run, and falls back to an ephemeral port when occupied.
+    #[arg(long)]
+    udp_port: Option<u16>,
 
     /// Ignore IPv6 and connect over IPv4 only. Where both players have working
     /// IPv6 the direct v6 path always wins; this is how you exercise the hole
@@ -393,14 +395,15 @@ async fn release_port_mapping() {
 }
 
 fn probe_options(
-    port: u16,
+    port: Option<u16>,
     timeout_ms: u64,
     stun_servers: Vec<String>,
     ipv6: bool,
     port_mapping: bool,
 ) -> ProbeOptions {
     let mut options = ProbeOptions {
-        port,
+        // A machine that has never run Pearl draws a port here and keeps it.
+        port: port.unwrap_or_else(probe::preferred_port),
         timeout: Duration::from_millis(timeout_ms),
         ipv6,
         port_mapping,

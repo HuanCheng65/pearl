@@ -5,6 +5,7 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use anyhow::Context;
 use if_addrs::get_if_addrs;
 use quinn::AsyncUdpSocket;
 use serde::{Deserialize, Serialize};
@@ -22,17 +23,83 @@ pub const DEFAULT_STUN_SERVERS: &[&str] = &[
     "stun.cloudflare.com:3478",
 ];
 
-/// The UDP port Pearl asks for before falling back to an ephemeral one.
+/// The bottom of the range Pearl draws its UDP port from, and the port itself
+/// on a machine that cannot remember one.
 ///
 /// Two things pin this number down. It has to sit below 32768, underneath
 /// every ephemeral range the three desktop platforms hand out, or the kernel
 /// may give it away to an unrelated program and the one reason to have a
-/// fixed port — a router forward that keeps working — is gone. And it has to
+/// settled port — a router forward that keeps working — is gone. And it has to
 /// stay clear of what popular VPNs claim: Pearl used 41641 for a while, which
 /// is both inside Linux's ephemeral range and Tailscale's default, so no
 /// machine running Tailscale ever got it. The value sits near Minecraft's
 /// 25565 to be memorable, avoiding 25575, which the game uses for RCON.
+///
+/// See [`preferred_port`] for why every machine no longer uses this one.
 pub const DEFAULT_UDP_PORT: u16 = 25_585;
+
+/// How far above [`DEFAULT_UDP_PORT`] a machine's own port may land.
+///
+/// Wide enough that a household is unlikely to draw the same number twice —
+/// five machines collide about one time in a hundred — and narrow enough that
+/// every port stays in one recognisable band below 32768.
+const PORT_SPREAD: u16 = 1_024;
+
+// Checked where the numbers are, so a later edit to either fails the build
+// rather than a test. The whole point of settling on a port is that the kernel
+// will not hand it to something else while Pearl is not running, so the top of
+// the range stays under the lowest ephemeral range of the three desktop
+// platforms — Linux starts at 32768. And nothing drawn may land on what the
+// game itself listens on: 25565 for the server, 25575 for RCON.
+const _: () = assert!(DEFAULT_UDP_PORT as u32 + PORT_SPREAD as u32 <= 32_767);
+const _: () = assert!(DEFAULT_UDP_PORT > 25_575);
+
+/// The UDP port this machine prefers, chosen once and kept.
+///
+/// A single number shared by every installation cannot work on a network where
+/// two of them run at the same time. Both would bind it locally without
+/// complaint — the contention is at the router, which can only forward its own
+/// port 25585 to one machine. The second one is refused, falls back to whatever
+/// port the gateway offers instead, and that forward is worthless behind a
+/// carrier NAT: the only thing it could have done is admit strangers to the
+/// port this socket sends from, and it is on a different one.
+///
+/// So each machine draws its own and writes it down. Drawn rather than derived
+/// from anything about the machine, because the things that identify one —
+/// interface addresses, which interface is default — are exactly the things
+/// that change when somebody moves from Wi-Fi to a cable, and the number has to
+/// outlive that to be worth having. A machine that cannot write the file gets
+/// the shared default and the old behaviour with it.
+pub fn preferred_port() -> u16 {
+    match remembered_port() {
+        Ok(port) => port,
+        Err(error) => {
+            tracing::debug!(%error, "keeping the shared default UDP port");
+            DEFAULT_UDP_PORT
+        }
+    }
+}
+
+fn remembered_port() -> anyhow::Result<u16> {
+    let path = directories::ProjectDirs::from("dev", "pearl", "Pearl")
+        .context("platform does not provide a configuration directory")?
+        .config_dir()
+        .join("udp-port");
+
+    match std::fs::read_to_string(&path) {
+        Ok(text) => return text.trim().parse().context("read the stored UDP port"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("open the stored UDP port"),
+    }
+
+    let port = DEFAULT_UDP_PORT + rand::random::<u16>() % PORT_SPREAD;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).context("create the configuration directory")?;
+    }
+    std::fs::write(&path, port.to_string()).context("store the chosen UDP port")?;
+    tracing::info!(port, "chose a UDP port for this machine");
+    Ok(port)
+}
 
 #[derive(Debug, Clone)]
 pub struct ProbeOptions {
