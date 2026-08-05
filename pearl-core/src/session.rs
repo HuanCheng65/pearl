@@ -351,13 +351,17 @@ struct AddressWatch {
     /// forwarding one. Peers were told the old address and nothing else in the
     /// session would notice it had gone stale.
     mapping: tokio::sync::watch::Receiver<Option<portmap::Grant>>,
+    /// The last report the room was told about, so a refresh that measures the
+    /// same network again can be dropped rather than republished.
+    published: ProbeReport,
 }
 
 impl AddressWatch {
-    async fn new(socket: Arc<MagicSocket>, options: ProbeOptions) -> Self {
+    async fn new(socket: Arc<MagicSocket>, options: ProbeOptions, published: ProbeReport) -> Self {
         Self {
             socket,
             options,
+            published,
             known: probe::local_addresses().unwrap_or_default(),
             next_check: Instant::now() + ADDRESS_CHECK_INTERVAL,
             refresh: JoinSet::new(),
@@ -365,21 +369,35 @@ impl AddressWatch {
         }
     }
 
-    /// Starts a re-probe if the addresses moved since the last look.
+    /// Re-measures the network, whether or not anything looks like it moved.
+    ///
+    /// The STUN queries are as much the point as their answers. A NAT holds a
+    /// mapping only while it keeps seeing traffic on it, and carrier NATs are
+    /// where the timers are shortest — thirty to sixty seconds is ordinary. The
+    /// only thing that had been keeping this socket's mapping alive was a QUIC
+    /// keepalive that does not start until a connection exists, so between the
+    /// probe that measured the public port and a peer actually arriving, the
+    /// socket went silent. A room code that sits on screen for a minute while
+    /// somebody reads it out is longer than that silence can last: peers were
+    /// given a port the carrier had already taken back, and endpoint-independent
+    /// mapping is no help, because it promises one port for the life of a
+    /// mapping and says nothing about what the next one gets.
+    ///
+    /// So this runs on every tick. A report that describes the same network as
+    /// the last one goes no further, which is what keeps a room from being
+    /// republished four times a minute.
     fn tick(&mut self) {
         self.next_check = Instant::now() + ADDRESS_CHECK_INTERVAL;
-        let Ok(addresses) = probe::local_addresses() else {
-            return;
-        };
-        if addresses == self.known {
-            return;
+        if let Ok(addresses) = probe::local_addresses()
+            && addresses != self.known
+        {
+            tracing::info!(
+                before = self.known.len(),
+                after = addresses.len(),
+                "local addresses changed; re-probing",
+            );
+            self.known = addresses;
         }
-        tracing::info!(
-            before = self.known.len(),
-            after = addresses.len(),
-            "local addresses changed; re-probing",
-        );
-        self.known = addresses;
         self.reprobe();
     }
 
@@ -414,26 +432,55 @@ async fn mapping_changed(mapping: &mut tokio::sync::watch::Receiver<Option<portm
     }
 }
 
-async fn publish_refresh(
-    joined: std::result::Result<io::Result<ProbeReport>, tokio::task::JoinError>,
-    signal: &mut Option<SignalSession>,
-) -> Option<ProbeReport> {
-    match joined {
-        Ok(Ok(report)) => {
-            if let Some(client) = signal.as_mut() {
-                let _ = client.publish(&report.candidates, &report.nat).await;
+impl AddressWatch {
+    /// Publishes a refreshed probe, if it found anything worth saying.
+    ///
+    /// Hands the report back only when it differs from the one the room already
+    /// has, so a caller can treat a return value as news.
+    async fn publish(
+        &mut self,
+        joined: std::result::Result<io::Result<ProbeReport>, tokio::task::JoinError>,
+        signal: &mut Option<SignalSession>,
+    ) -> Option<ProbeReport> {
+        let report = match joined {
+            Ok(Ok(report)) => report,
+            Ok(Err(error)) => {
+                tracing::warn!("could not re-probe: {error}");
+                return None;
             }
-            Some(report)
+            Err(error) => {
+                tracing::warn!("the re-probe task panicked: {error}");
+                return None;
+            }
+        };
+        // Most refreshes measure the network that was already there. Saying so
+        // again would republish the room and redraw the panel every fifteen
+        // seconds for no news at all.
+        if describes_the_same_network(&report, &self.published) {
+            return None;
         }
-        Ok(Err(error)) => {
-            tracing::warn!("could not re-probe after an address change: {error}");
-            None
+        if let Some(client) = signal.as_mut() {
+            let _ = client.publish(&report.candidates, &report.nat).await;
         }
-        Err(error) => {
-            tracing::warn!("the re-probe task panicked: {error}");
-            None
-        }
+        self.published = report.clone();
+        Some(report)
     }
+}
+
+/// Whether two reports say the same thing about where this machine is.
+///
+/// Candidates are compared as a set. Which STUN server answers first varies
+/// from probe to probe, and that decides the order they are collected in — a
+/// straight comparison would call the same network different every other time.
+fn describes_the_same_network(report: &ProbeReport, current: &ProbeReport) -> bool {
+    if report.nat != current.nat || report.forwarded != current.forwarded {
+        return false;
+    }
+    let mut theirs = report.candidates.clone();
+    let mut ours = current.candidates.clone();
+    theirs.sort();
+    ours.sort();
+    theirs == ours
 }
 
 /// Runs the room until the QUIC endpoint fails.
@@ -478,7 +525,12 @@ where
     let mut carried_traffic = ForwardingReport::default();
     let mut costs = JoinSet::new();
     let mut heartbeat = Instant::now() + SIGNAL_IDLE_HEARTBEAT;
-    let mut addresses = AddressWatch::new(session.socket.clone(), session.probe.clone()).await;
+    let mut addresses = AddressWatch::new(
+        session.socket.clone(),
+        session.probe.clone(),
+        session.report.clone(),
+    )
+    .await;
     let mut wrong_passwords = 0;
     // Peers with a punch in flight, and the carried paths that turned up while
     // one was. Adopting a carrier takes the peer's probe stream, which is the
@@ -761,7 +813,7 @@ where
                 addresses.reprobe();
             }
             Some(joined) = addresses.refresh.join_next() => {
-                if let Some(report) = publish_refresh(joined, &mut signal).await {
+                if let Some(report) = addresses.publish(joined, &mut signal).await {
                     emit(SessionEvent::NetworkReady {
                         listen_addr: report.listen_addr,
                         nat: report.nat.clone(),
@@ -1346,7 +1398,7 @@ where
             socket: socket.clone(),
             probe: options.session.probe.clone(),
             local: identity.node_id(),
-            nat: report.nat.clone(),
+            report: report.clone(),
             relay: relay.clone(),
             peer,
             connection,
@@ -1791,7 +1843,7 @@ struct Established {
     socket: Arc<MagicSocket>,
     probe: ProbeOptions,
     local: NodeId,
-    nat: NatProfile,
+    report: ProbeReport,
     peer: NodeId,
     connection: quinn::Connection,
     paths: tokio::sync::mpsc::Receiver<(NodeId, PathUpdate)>,
@@ -1829,7 +1881,7 @@ where
                 established.socket.clone(),
                 established.probe,
                 established.local,
-                established.nat,
+                established.report,
                 established.path_updates.clone(),
                 room_events,
             )
@@ -1898,12 +1950,13 @@ async fn maintain_signal(
     socket: Arc<MagicSocket>,
     probe_options: ProbeOptions,
     local: NodeId,
-    nat: NatProfile,
+    report: ProbeReport,
     updates: tokio::sync::mpsc::Sender<(NodeId, PathUpdate)>,
     events: tokio::sync::mpsc::Sender<SessionEvent>,
 ) {
+    let nat = report.nat.clone();
     let mut signal = Some(signal);
-    let mut addresses = AddressWatch::new(socket.clone(), probe_options).await;
+    let mut addresses = AddressWatch::new(socket.clone(), probe_options, report).await;
     let mut heartbeat = Instant::now() + SIGNAL_IDLE_HEARTBEAT;
     let mut punches = JoinSet::new();
     let mut legs = JoinSet::new();
@@ -1997,7 +2050,7 @@ async fn maintain_signal(
                 addresses.reprobe();
             }
             Some(joined) = addresses.refresh.join_next() => {
-                publish_refresh(joined, &mut signal).await;
+                addresses.publish(joined, &mut signal).await;
             }
         }
     }
@@ -2006,6 +2059,78 @@ async fn maintain_signal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn report(candidates: Vec<probe::Candidate>) -> ProbeReport {
+        ProbeReport {
+            listen_addr: "0.0.0.0:25585".parse().unwrap(),
+            candidates,
+            nat: probe::NatProfile {
+                class: probe::NatClass::Eim,
+                ip6: false,
+                udp_blocked: false,
+                ip_stable: true,
+            },
+            observations: Vec::new(),
+            port_taken: None,
+            forwarded: probe::Forwarding::Declined,
+        }
+    }
+
+    fn candidate(kind: probe::CandidateKind, addr: &str) -> probe::Candidate {
+        probe::Candidate {
+            kind,
+            addr: addr.parse().unwrap(),
+        }
+    }
+
+    #[test]
+    fn a_refresh_that_found_the_same_network_is_not_news() {
+        // The probe now runs every fifteen seconds whether or not anything
+        // moved, because its STUN queries are what keep the NAT mapping alive.
+        // Nearly all of them measure the network that was already there, and
+        // republishing on each would redraw the room four times a minute.
+        let stun = candidate(probe::CandidateKind::Stun, "203.0.113.8:41000");
+        let lan = candidate(probe::CandidateKind::Lan, "192.168.1.4:25585");
+        assert!(describes_the_same_network(
+            &report(vec![lan.clone(), stun.clone()]),
+            &report(vec![lan.clone(), stun.clone()]),
+        ));
+
+        // Which STUN server answers first decides the order they are collected
+        // in, and that varies between probes on an unchanged network.
+        assert!(describes_the_same_network(
+            &report(vec![stun.clone(), lan.clone()]),
+            &report(vec![lan.clone(), stun.clone()]),
+        ));
+    }
+
+    #[test]
+    fn a_public_port_that_moved_is_the_whole_reason_to_keep_looking() {
+        // What the carrier took back and reissued. Peers hold the old port, so
+        // this is the one refresh that has to reach the room.
+        let lan = candidate(probe::CandidateKind::Lan, "192.168.1.4:25585");
+        let before = report(vec![
+            lan.clone(),
+            candidate(probe::CandidateKind::Stun, "203.0.113.8:41000"),
+        ]);
+        let after = report(vec![
+            lan,
+            candidate(probe::CandidateKind::Stun, "203.0.113.8:41001"),
+        ]);
+        assert!(!describes_the_same_network(&after, &before));
+    }
+
+    #[test]
+    fn a_forwarded_port_appearing_is_news_even_with_the_same_addresses() {
+        // A gateway that answers after the first report changes nothing about
+        // the addresses and everything about what the panel should say.
+        let before = report(Vec::new());
+        let mut after = report(Vec::new());
+        after.forwarded = probe::Forwarding::Inner {
+            protocol: portmap::Protocol::Upnp,
+        };
+        assert!(!describes_the_same_network(&after, &before));
+    }
 
     fn peer(role: &str) -> Peer {
         Peer {
