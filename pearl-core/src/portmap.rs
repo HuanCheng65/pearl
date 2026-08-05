@@ -250,10 +250,21 @@ impl Keeper {
 pub async fn request(local_port: u16) -> Option<Grant> {
     let port = NonZeroU16::new(local_port)?;
     let mut held = HELD.lock().await;
-    if let Some(existing) = held.as_ref()
-        && existing.port == local_port
-    {
-        return *existing.grants.borrow();
+    if let Some(existing) = held.as_ref() {
+        if existing.port == local_port {
+            return *existing.grants.borrow();
+        }
+        // A different port than last time. Replacing the record alone would not
+        // end the old renewal: it holds its own clone of the sender and its own
+        // handle on the mapping, so it would go on holding a gateway to a port
+        // nothing listens on for as long as this process lives, with nothing
+        // left able to reach it.
+        tracing::debug!(
+            was = existing.port,
+            now = local_port,
+            "the socket moved to another port; giving up the old forward"
+        );
+        give_up(existing).await;
     }
 
     let (grants, _) = watch::channel(None);
@@ -335,11 +346,19 @@ async fn take_hold(made: Option<(Grant, Keeper)>, keeping: &Mutex<Keeping>) -> O
 /// next run asks for that port and the gateway refuses it — 718, conflict with
 /// a mapping it made itself, possibly on a machine that is now switched off.
 pub async fn release() {
-    let held = HELD.lock().await;
-    let Some(existing) = held.as_ref() else {
-        return;
-    };
-    let mut keeping = existing.keeping.lock().await;
+    let taken = HELD.lock().await.take();
+    if let Some(existing) = taken {
+        give_up(&existing).await;
+    }
+}
+
+/// Stops the renewal task and hands the mapping back to the gateway.
+///
+/// Order matters. The flag goes up first, because a renewal already awake would
+/// otherwise remake the mapping a moment after it was taken down — and by then
+/// nothing is left holding a handle to take it down a second time.
+async fn give_up(held: &Held) {
+    let mut keeping = held.keeping.lock().await;
     keeping.released = true;
     let Some(keeper) = keeping.keeper.take() else {
         return;
@@ -1012,6 +1031,22 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn giving_up_a_mapping_stops_it_being_made_again() {
+        // The renewal task and this share the slot, and the renewal wakes on
+        // its own schedule. Without the flag, one that was already awake would
+        // put the mapping straight back a moment after it was handed in, and
+        // the handle that could have taken it down again is gone by then.
+        let (grants, _) = watch::channel(None);
+        let held = Held {
+            port: 25_585,
+            grants,
+            keeping: Arc::default(),
+        };
+        give_up(&held).await;
+        assert!(held.keeping.lock().await.released);
     }
 
     #[test]
