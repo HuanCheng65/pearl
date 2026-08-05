@@ -267,6 +267,10 @@ async fn run(cli: Cli) -> Result<()> {
             } else {
                 print_report(&report);
             }
+            // A probe asks the gateway for a forward like a session does, and
+            // then exits with nothing listening on it. Leaving it behind is
+            // what makes the next run collide with a mapping of its own making.
+            release_port_mapping().await;
             Ok(())
         }
         Command::Host {
@@ -367,8 +371,25 @@ where
     while let Ok(event) = inbox.try_recv() {
         output.handle(event);
     }
+    release_port_mapping().await;
     output.finish();
     result
+}
+
+/// How long to spend handing a forwarded port back before quitting anyway.
+///
+/// A gateway that has stopped answering must not hold up somebody who pressed
+/// q. The mapping outlives this process either way; the worst a timeout costs
+/// is that the next run has to clear it instead.
+const RELEASE_BUDGET: Duration = Duration::from_millis(1_500);
+
+async fn release_port_mapping() {
+    if tokio::time::timeout(RELEASE_BUDGET, pearl_core::portmap::release())
+        .await
+        .is_err()
+    {
+        tracing::debug!("the gateway did not take its forwarded port back in time");
+    }
 }
 
 fn probe_options(

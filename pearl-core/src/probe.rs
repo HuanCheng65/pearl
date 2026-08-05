@@ -171,6 +171,12 @@ pub enum Forwarding {
     /// but the mapping is held: it opens that port on the inner router to
     /// sources it has not seen before, which is what punching needs from it.
     Inner { protocol: portmap::Protocol },
+    /// The same, except the gateway forwarded a port other than the one this
+    /// socket sends on, so it does not even do that. Told apart from a refusal
+    /// because it looks like a working forward from every other angle, and the
+    /// usual cause — a leftover mapping holding the port this machine wanted —
+    /// is fixable.
+    Misplaced { protocol: portmap::Protocol },
     /// The gateway forwards this address to this socket for the lease.
     Granted {
         address: SocketAddr,
@@ -192,6 +198,9 @@ impl fmt::Display for Forwarding {
                     f,
                     "{protocol} · on the router only · a second NAT is in the way"
                 )
+            }
+            Self::Misplaced { protocol } => {
+                write!(f, "{protocol} · forwarded a port this socket does not use")
             }
             Self::Granted { address, protocol } => write!(f, "{address} · {protocol}"),
         }
@@ -445,6 +454,9 @@ async fn observe<S: stun::StunSocket>(
                 };
             }
             Some(portmap::Verdict::Inner(protocol)) => forwarded = Forwarding::Inner { protocol },
+            Some(portmap::Verdict::Misplaced(protocol)) => {
+                forwarded = Forwarding::Misplaced { protocol };
+            }
             Some(portmap::Verdict::Nothing) | None => {}
         }
     }

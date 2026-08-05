@@ -40,7 +40,7 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::NonZeroU16;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use crab_nat::{
@@ -140,10 +140,29 @@ pub struct Mapped {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Grant {
     pub external_port: u16,
+    /// The port that was asked for.
+    ///
+    /// Kept beside the one that was given because a gateway may forward a
+    /// different port from the one this socket sends on, and what that is worth
+    /// depends entirely on which NAT it happened at. On the outermost one it
+    /// costs nothing: peers dial whatever port is announced. On an inner one it
+    /// costs everything, because the only thing such a mapping was ever going
+    /// to do is admit strangers to the port this socket is already using.
+    pub internal_port: u16,
     /// The external address the gateway claims, where the protocol reports one.
     pub reported: Option<IpAddr>,
     pub protocol: Protocol,
 }
+
+impl Grant {
+    /// Whether the gateway forwarded the port that was asked for.
+    fn forwards_our_port(&self) -> bool {
+        self.external_port == self.internal_port
+    }
+}
+
+/// What the description on a mapping says, so a later run can recognise its own.
+const DESCRIPTION: &str = "Pearl";
 
 /// The mapping this process holds, and a way to hear when it changes.
 ///
@@ -155,6 +174,68 @@ static HELD: LazyLock<Mutex<Option<Held>>> = LazyLock::new(|| Mutex::new(None));
 struct Held {
     port: u16,
     grants: watch::Sender<Option<Grant>>,
+    keeping: Arc<Mutex<Keeping>>,
+}
+
+/// The mapping in hand, and whether anything is still allowed to hold one.
+///
+/// Shared between the renewal task and [`release`], because the two race: a
+/// renewal in flight when the session ends would put back the mapping that was
+/// just taken down, and there would be nothing left to take it down again.
+#[derive(Default)]
+struct Keeping {
+    keeper: Option<Keeper>,
+    released: bool,
+}
+
+type UpnpGateway = igd_next::aio::Gateway<igd_next::aio::tokio::Tokio>;
+
+/// What it takes to undo a mapping.
+///
+/// A mapping outlives the process that made it, and by a long way: the lease
+/// asked for is two hours, and the fallback for a gateway that refuses leases
+/// asks for a permanent one. A router left holding those goes on forwarding a
+/// port to a machine that stopped listening — and worse, to the address that
+/// machine had at the time, which the next DHCP lease may have moved. The next
+/// run then asks for the same port and is told 718, by a mapping it made
+/// itself.
+enum Keeper {
+    /// UPnP hands back nothing to hold, so the gateway and the port it gave are
+    /// what has to be kept.
+    Upnp {
+        gateway: Box<UpnpGateway>,
+        external_port: u16,
+    },
+    /// PCP and NAT-PMP hand back a mapping that knows how to delete itself.
+    Gateway(Box<PortMapping>),
+}
+
+impl Keeper {
+    async fn release(self) {
+        match self {
+            Self::Upnp {
+                gateway,
+                external_port,
+            } => match gateway
+                .remove_port(igd_next::PortMappingProtocol::UDP, external_port)
+                .await
+            {
+                Ok(()) => tracing::info!(port = external_port, "took the forwarded port back down"),
+                Err(error) => {
+                    tracing::debug!(%error, port = external_port, "the gateway kept the mapping");
+                }
+            },
+            Self::Gateway(mapping) => {
+                let port = mapping.external_port().get();
+                match mapping.try_drop().await {
+                    Ok(()) => tracing::info!(port, "took the forwarded port back down"),
+                    Err((error, _)) => {
+                        tracing::debug!(%error, port, "the gateway kept the mapping");
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Asks the gateway to forward `local_port` and keeps the mapping alive.
@@ -176,9 +257,10 @@ pub async fn request(local_port: u16) -> Option<Grant> {
     }
 
     let (grants, _) = watch::channel(None);
+    let keeping: Arc<Mutex<Keeping>> = Arc::default();
     let mut running = tokio::spawn(async move {
-        match tokio::time::timeout(ATTEMPT_BUDGET, attempt(port)).await {
-            Ok(grant) => grant,
+        match tokio::time::timeout(ATTEMPT_BUDGET, attempt(port, true)).await {
+            Ok(made) => made,
             Err(_) => {
                 tracing::debug!("no gateway answered a port mapping request in time");
                 None
@@ -193,24 +275,26 @@ pub async fn request(local_port: u16) -> Option<Grant> {
     let settled = tokio::time::timeout(FIRST_REPORT, &mut running).await;
     let grant = match settled {
         Ok(joined) => {
-            let grant = joined.unwrap_or_default();
+            let grant = take_hold(joined.unwrap_or_default(), &keeping).await;
             if grant.is_some() {
                 let _ = grants.send(grant);
-                tokio::spawn(renew_forever(port, grants.clone()));
+                tokio::spawn(renew_forever(port, grants.clone(), keeping.clone()));
             }
             grant
         }
         Err(_) => {
             let late = grants.clone();
+            let keeping = keeping.clone();
             tokio::spawn(async move {
-                let Ok(Some(grant)) = running.await else {
+                let made = running.await.ok().flatten();
+                let Some(grant) = take_hold(made, &keeping).await else {
                     return;
                 };
                 tracing::info!(
                     "a gateway forwarded a port after the first probe; telling the room"
                 );
                 let _ = late.send(Some(grant));
-                renew_forever(port, late).await;
+                renew_forever(port, late, keeping).await;
             });
             None
         }
@@ -219,8 +303,49 @@ pub async fn request(local_port: u16) -> Option<Grant> {
     *held = Some(Held {
         port: local_port,
         grants,
+        keeping,
     });
     grant
+}
+
+/// Puts a mapping into the shared slot, or undoes it if it arrived too late.
+///
+/// A gateway that answers slowly can land a mapping after the session that
+/// wanted it has already gone. Keeping it would leave exactly the mapping
+/// [`release`] exists to prevent, on the one path where nothing is left to
+/// notice.
+async fn take_hold(made: Option<(Grant, Keeper)>, keeping: &Mutex<Keeping>) -> Option<Grant> {
+    let (grant, keeper) = made?;
+    let mut held = keeping.lock().await;
+    if held.released {
+        drop(held);
+        tracing::debug!("a mapping arrived after it was given up; taking it back down");
+        keeper.release().await;
+        return None;
+    }
+    held.keeper = Some(keeper);
+    Some(grant)
+}
+
+/// Takes down whatever mapping this process holds, and stops it coming back.
+///
+/// Nothing else does this. A lease is two hours and the fallback for a gateway
+/// that will not do leases is permanent, so without this every run leaves the
+/// router forwarding a port at the address this machine had at the time. The
+/// next run asks for that port and the gateway refuses it — 718, conflict with
+/// a mapping it made itself, possibly on a machine that is now switched off.
+pub async fn release() {
+    let held = HELD.lock().await;
+    let Some(existing) = held.as_ref() else {
+        return;
+    };
+    let mut keeping = existing.keeping.lock().await;
+    keeping.released = true;
+    let Some(keeper) = keeping.keeper.take() else {
+        return;
+    };
+    drop(keeping);
+    keeper.release().await;
 }
 
 /// Hears about a mapping that changed or went away.
@@ -264,50 +389,71 @@ fn subscribe_to(grants: &watch::Sender<Option<Grant>>) -> watch::Receiver<Option
 /// advertising an address that has stopped working, which is worse than never
 /// having had one: a peer spends a full probe timeout on it before falling
 /// back to anything else.
-async fn renew_forever(port: NonZeroU16, grants: watch::Sender<Option<Grant>>) {
-    let mut mapping: Option<PortMapping> = None;
-
+async fn renew_forever(
+    port: NonZeroU16,
+    grants: watch::Sender<Option<Grant>>,
+    keeping: Arc<Mutex<Keeping>>,
+) {
     loop {
-        let remaining = mapping.as_ref().map(|held| {
-            held.expiration()
-                .saturating_duration_since(std::time::Instant::now())
-        });
+        let remaining = match &keeping.lock().await.keeper {
+            Some(Keeper::Gateway(held)) => Some(
+                held.expiration()
+                    .saturating_duration_since(std::time::Instant::now()),
+            ),
+            _ => None,
+        };
         tokio::time::sleep(renew_delay(remaining)).await;
         if grants.is_closed() {
             return;
         }
 
-        let epoch_before = mapping.as_ref().map(PortMapping::gateway_epoch);
-        let kept = match mapping.as_mut() {
-            Some(held) => held.renew().await.is_ok(),
-            None => false,
-        };
-        if !kept {
-            // Either nothing renewable was held, or the gateway refused.
-            // Asking again covers both, and covers a gateway that quietly
-            // forgot the mapping without ever saying so.
-            mapping = gateway_protocols(port).await;
-        }
-
-        let grant = match mapping.as_ref() {
-            Some(held) => {
-                if epoch_before.is_some_and(|before| held.gateway_epoch() < before) {
-                    // RFC 6886 §3.6: an epoch that went backwards means the
-                    // gateway restarted and took every mapping with it. The
-                    // renewal above already replaced ours; saying so is what
-                    // explains an address that changed under a live room.
-                    tracing::info!("the gateway restarted, so the port mapping was made again");
-                }
-                Some(grant_of(held))
+        let renewed = {
+            let mut held = keeping.lock().await;
+            if held.released {
+                // The session gave the mapping up while this was asleep. Making
+                // another now is how a released port comes back from the dead.
+                return;
             }
-            // No PCP or NAT-PMP. The mapping in hand may have come from UPnP,
-            // which has no renewal here, so ask for the whole thing again.
-            // Nothing waits on a renewal, so it gets the full budget: cutting
-            // it short is what would drop a mapping that was still there.
-            None => tokio::time::timeout(ATTEMPT_BUDGET, attempt(port))
-                .await
-                .ok()
-                .flatten(),
+
+            // Only PCP and NAT-PMP can be renewed in place. Where that works it
+            // is one datagram, so it is tried before anything is asked again.
+            let epoch_before = match &held.keeper {
+                Some(Keeper::Gateway(mapping)) => Some(mapping.gateway_epoch()),
+                _ => None,
+            };
+            let kept = match &mut held.keeper {
+                Some(Keeper::Gateway(mapping)) => mapping.renew().await.is_ok(),
+                _ => false,
+            };
+            match (&held.keeper, kept) {
+                (Some(Keeper::Gateway(mapping)), true) => {
+                    if epoch_before.is_some_and(|before| mapping.gateway_epoch() < before) {
+                        // RFC 6886 §3.6: an epoch that went backwards means the
+                        // gateway restarted and took every mapping with it. The
+                        // renewal above already replaced ours; saying so is what
+                        // explains an address that changed under a live room.
+                        tracing::info!("the gateway restarted, so the port mapping was made again");
+                    }
+                    Some(grant_of(mapping))
+                }
+                _ => None,
+            }
+        };
+
+        // Either nothing renewable was held, or the gateway refused. Asking for
+        // the whole thing again covers both, and covers a gateway that quietly
+        // forgot the mapping without ever saying so. Nothing waits on a renewal,
+        // so it gets the full budget: cutting it short is what would drop a
+        // mapping that was still there.
+        let grant = match renewed {
+            Some(grant) => Some(grant),
+            None => {
+                let made = tokio::time::timeout(ATTEMPT_BUDGET, attempt(port, false))
+                    .await
+                    .ok()
+                    .flatten();
+                take_hold(made, &keeping).await
+            }
         };
 
         grants.send_if_modified(|current| {
@@ -329,26 +475,30 @@ async fn renew_forever(port: NonZeroU16, grants: watch::Sender<Option<Grant>>) {
     }
 }
 
-async fn attempt(port: NonZeroU16) -> Option<Grant> {
+async fn attempt(port: NonZeroU16, tidy: bool) -> Option<(Grant, Keeper)> {
     // Run against both families at once. They are unrelated protocols talking
     // to possibly different devices, and a network with neither is the common
     // case — trying them in turn would make the budget the sum of two silences
     // instead of the longer one.
-    let (gateway, upnp) = tokio::join!(gateway_protocols(port), upnp(port));
+    let (gateway, upnp) = tokio::join!(gateway_protocols(port), upnp(port, tidy));
 
     // PCP and NAT-PMP win ties. Where a router speaks both, they cost one UDP
     // exchange against UPnP's discovery, description fetch and SOAP call, and
     // they report a lease and an epoch, which is what makes a mapping keepable
     // rather than merely obtained.
     if let Some(mapping) = gateway {
-        return Some(grant_of(&mapping));
+        // Both families were asked at once, so a UPnP mapping may have been
+        // made as well. Nothing would renew it and nothing would remove it, so
+        // it goes back now rather than sitting on the router for two hours.
+        if let Ok((_, spare)) = upnp {
+            tracing::debug!("two protocols both forwarded a port; keeping the renewable one");
+            spare.release().await;
+        }
+        let grant = grant_of(&mapping);
+        return Some((grant, Keeper::Gateway(Box::new(mapping))));
     }
     match upnp {
-        Ok((external_port, reported)) => Some(Grant {
-            external_port,
-            reported: Some(IpAddr::V4(reported)),
-            protocol: Protocol::Upnp,
-        }),
+        Ok(made) => Some(made),
         Err(error) => {
             tracing::debug!(%error, "no UPnP mapping");
             None
@@ -409,6 +559,7 @@ fn grant_of(mapping: &PortMapping) -> Grant {
     };
     Grant {
         external_port: mapping.external_port().get(),
+        internal_port: mapping.internal_port().get(),
         reported,
         protocol,
     }
@@ -441,7 +592,7 @@ async fn upnp_map(
 
     for lease in LEASES {
         match gateway
-            .add_port(PROTOCOL, port.get(), local_addr, lease, "Pearl")
+            .add_port(PROTOCOL, port.get(), local_addr, lease, DESCRIPTION)
             .await
         {
             Ok(()) => {
@@ -452,7 +603,15 @@ async fn upnp_map(
                 );
                 return Ok(port.get());
             }
-            Err(error) => refused.push(format!("port {port} for {lease}s: {error}")),
+            Err(error) => {
+                // Logged as it happens, not only when everything fails. A rung
+                // that is survived is the interesting one: 718 followed by a
+                // success on the next rung is a conflicting mapping this
+                // program very likely left behind itself, and that reads as an
+                // ordinary success unless the refusal was written down.
+                tracing::debug!(%error, port = port.get(), lease, "the gateway refused a port");
+                refused.push(format!("port {port} for {lease}s: {error}"));
+            }
         }
     }
 
@@ -460,7 +619,10 @@ async fn upnp_map(
     // internally, up to twenty times on a gateway without AddAnyPortMapping,
     // and a second pass would double that to express a lease preference worth
     // far less than having a mapping at all.
-    match gateway.add_any_port(PROTOCOL, local_addr, 0, "Pearl").await {
+    match gateway
+        .add_any_port(PROTOCOL, local_addr, 0, DESCRIPTION)
+        .await
+    {
         Ok(external) => {
             tracing::debug!(external, "the gateway forwarded a port of its own choosing");
             Ok(external)
@@ -472,7 +634,7 @@ async fn upnp_map(
     }
 }
 
-async fn upnp(port: NonZeroU16) -> io::Result<(u16, Ipv4Addr)> {
+async fn upnp(port: NonZeroU16, tidy: bool) -> io::Result<(Grant, Keeper)> {
     let gateway = igd_next::aio::tokio::search_gateway(igd_next::SearchOptions {
         timeout: Some(UPNP_SEARCH),
         ..igd_next::SearchOptions::default()
@@ -482,14 +644,87 @@ async fn upnp(port: NonZeroU16) -> io::Result<(u16, Ipv4Addr)> {
 
     let local = local_ipv4_towards(gateway.addr.ip())
         .ok_or_else(|| io::Error::other("no local IPv4 address on the gateway's network"))?;
+    if tidy {
+        clear_stale(&gateway, local).await;
+    }
     let external_port = upnp_map(&gateway, SocketAddr::from((local, port.get())), port).await?;
     let reported = gateway.get_external_ip().await.map_err(io::Error::other)?;
-
-    match reported {
-        IpAddr::V4(address) => Ok((external_port, address)),
-        IpAddr::V6(_) => Err(io::Error::other(
+    let IpAddr::V4(reported) = reported else {
+        return Err(io::Error::other(
             "gateway reported an IPv6 external address",
-        )),
+        ));
+    };
+
+    Ok((
+        Grant {
+            external_port,
+            internal_port: port.get(),
+            reported: Some(IpAddr::V4(reported)),
+            protocol: Protocol::Upnp,
+        },
+        Keeper::Upnp {
+            gateway: Box::new(gateway),
+            external_port,
+        },
+    ))
+}
+
+/// How far down the gateway's table to look for mappings left over from before.
+///
+/// The table is read one entry at a time, so this is a bound on SOAP calls
+/// against a home router's web server rather than on anything interesting. A
+/// household with more than this many forwards has bigger things going on.
+const MAX_MAPPING_SCAN: u32 = 64;
+
+/// Removes forwards an earlier run of this program left behind.
+///
+/// Only the ones pointing at this machine. An entry with the same description
+/// on another address belongs to somebody else's copy of Pearl on the same
+/// network, very likely running right now, and taking it down would cut off
+/// their session — two machines would spend the evening deleting each other's
+/// mappings. Saying so is more useful anyway, because it is also the reason the
+/// gateway is about to refuse the port.
+async fn clear_stale(gateway: &UpnpGateway, local: Ipv4Addr) {
+    // Read the whole table before touching it. Entries are addressed by index,
+    // and removing one renumbers everything after it.
+    let mut ours = Vec::new();
+    for index in 0..MAX_MAPPING_SCAN {
+        let Ok(entry) = gateway.get_generic_port_mapping_entry(index).await else {
+            // The end of the table, or a gateway that will not list it. Either
+            // way there is nothing more to read.
+            break;
+        };
+        if entry.port_mapping_description != DESCRIPTION
+            || entry.protocol != igd_next::PortMappingProtocol::UDP
+        {
+            continue;
+        }
+        if entry.internal_client == local.to_string() {
+            ours.push(entry.external_port);
+        } else {
+            tracing::info!(
+                port = entry.external_port,
+                client = %entry.internal_client,
+                "another machine on this network holds a forwarded port from Pearl",
+            );
+        }
+    }
+
+    for external_port in ours {
+        match gateway
+            .remove_port(igd_next::PortMappingProtocol::UDP, external_port)
+            .await
+        {
+            Ok(()) => tracing::info!(
+                port = external_port,
+                "removed a forwarded port left behind by an earlier run"
+            ),
+            Err(error) => tracing::debug!(
+                %error,
+                port = external_port,
+                "could not remove a forwarded port left behind by an earlier run"
+            ),
+        }
     }
 }
 
@@ -499,10 +734,15 @@ pub enum Verdict {
     /// The mapping is on the NAT a peer's packets arrive at, so the address
     /// can be announced and dialled.
     Reachable(Mapped),
-    /// The gateway forwarded a port on a middle network. No peer can dial the
-    /// address, so none is announced, but the mapping still opens that port to
-    /// unknown sources on the inner NAT — see the module note.
+    /// The gateway forwarded a port on a middle network, and it is the port
+    /// this socket sends on. No peer can dial the address, so none is
+    /// announced, but the mapping still opens that port to unknown sources on
+    /// the inner NAT — see the module note.
     Inner(Protocol),
+    /// The gateway forwarded a port on a middle network, and not the one this
+    /// socket sends on. Neither an address nor an opening: nothing arrives at
+    /// a port nothing sends from.
+    Misplaced(Protocol),
     /// Nothing came back that can be reasoned about either way.
     Nothing,
 }
@@ -517,6 +757,7 @@ pub fn accept(grant: Grant, public_ip: Option<Ipv4Addr>) -> Verdict {
         external_port,
         reported,
         protocol,
+        ..
     } = grant;
     let Some(public_ip) = public_ip else {
         // Without a STUN observation there is no address to build and nothing
@@ -530,9 +771,20 @@ pub fn accept(grant: Grant, public_ip: Option<Ipv4Addr>) -> Verdict {
         && reported != IpAddr::V4(public_ip)
     {
         // The gateway forwarded a port on a network that is not the one the
-        // internet sees this machine on, so peers cannot dial it. The mapping
-        // is left in place regardless: it still tells the inner router to admit
-        // whoever turns up on that port, which is what punching needs from it.
+        // internet sees this machine on, so peers cannot dial it. Whether the
+        // mapping is worth anything at all now turns on which port it is: the
+        // only thing it can still do is admit strangers to the port this socket
+        // is already sending from, and it cannot do that for any other port.
+        if !grant.forwards_our_port() {
+            tracing::info!(
+                %protocol,
+                %reported,
+                given = external_port,
+                asked = grant.internal_port,
+                "a port mapping was made behind another NAT, on a port nothing sends from"
+            );
+            return Verdict::Misplaced(protocol);
+        }
         tracing::info!(
             %protocol,
             %reported,
@@ -589,6 +841,7 @@ mod tests {
     fn grant(reported: Option<IpAddr>, protocol: Protocol) -> Grant {
         Grant {
             external_port: 41_000,
+            internal_port: 41_000,
             reported,
             protocol,
         }
@@ -617,6 +870,39 @@ mod tests {
             accept(grant(Some(inner), Protocol::Upnp), Some(PUBLIC)),
             Verdict::Inner(Protocol::Upnp)
         );
+    }
+
+    #[test]
+    fn a_middle_network_mapping_on_the_wrong_port_does_nothing_at_all() {
+        // The fallback for a gateway that refuses the port asked for is to take
+        // whichever it offers. On the outermost NAT that costs nothing — peers
+        // dial whatever is announced. Here there is no address to announce, and
+        // the one thing left for the mapping to do is admit strangers to the
+        // port this socket sends on. It is not on that port.
+        let inner = IpAddr::V4(Ipv4Addr::new(100, 64, 3, 9));
+        let elsewhere = Grant {
+            external_port: 41_001,
+            ..grant(Some(inner), Protocol::Upnp)
+        };
+        assert_eq!(
+            accept(elsewhere, Some(PUBLIC)),
+            Verdict::Misplaced(Protocol::Upnp)
+        );
+    }
+
+    #[test]
+    fn a_reachable_mapping_may_sit_on_any_port_it_likes() {
+        // The mirror of the case above: once the address is one peers can dial,
+        // which port the gateway chose stops mattering, because the port they
+        // are told to dial is the one it chose.
+        let moved = Grant {
+            external_port: 41_001,
+            ..grant(Some(IpAddr::V4(PUBLIC)), Protocol::Upnp)
+        };
+        let Verdict::Reachable(mapped) = accept(moved, Some(PUBLIC)) else {
+            panic!("a gateway's own choice of port is still reachable");
+        };
+        assert_eq!(mapped.external, SocketAddr::from((PUBLIC, 41_001)));
     }
 
     #[test]

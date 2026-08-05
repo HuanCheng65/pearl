@@ -423,6 +423,9 @@ impl Live {
                     Forwarding::Inner { protocol } => {
                         format!("{protocol} · router only · a second NAT is in the way")
                     }
+                    Forwarding::Misplaced { protocol } => {
+                        format!("{protocol} · gave a port this socket does not use")
+                    }
                     Forwarding::Granted { address, protocol } => format!("{address} · {protocol}"),
                 });
             }
