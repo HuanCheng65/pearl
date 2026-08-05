@@ -248,11 +248,10 @@ jobs:
       # self-contained but for the WebView2 runtime, which Windows 10 and 11
       # ship with.
       #
-      # Which bundles to build is decided here rather than in tauri.conf.json
-      # because the config is shared by every platform, and a list there would
-      # have to name formats that do not exist on the machine doing the
-      # building.
-      - run: pnpm tauri build --bundles none
+      # Skipping the bundling step is its own flag rather than a value passed
+      # to --bundles, which only accepts formats that exist on the platform
+      # doing the building — on Windows, msi and nsis.
+      - run: pnpm tauri build --no-bundle
         working-directory: pearl-ui
       - name: Collect the executable
         shell: pwsh
