@@ -1,7 +1,7 @@
 # 端口映射的代码实现
 
 `pearl-core/src/portmap.rs` 全流程,以及它和 `probe.rs` / `session.rs` 的接口。
-行号对应 `8a22747`。
+行号对应 `2edc8c7`。
 
 ## 0. 四个数据类型
 
@@ -365,12 +365,28 @@ session.rs 侧:`a_refresh_that_found_the_same_network_is_not_news`、
 `a_public_port_that_moved_is_the_whole_reason_to_keep_looking`、
 `a_forwarded_port_appearing_is_news_even_with_the_same_addresses`。
 
-## 14. 代码里已知没做的事
+## 14. 每台机器自己的端口
 
-- **`DEFAULT_UDP_PORT` 对所有机器是同一个数字。** 同网段两台机器同时跑,路由器
-  WAN 侧的 25585 只能给一台,第二台必然撞 718 并落进 `add_any_port`
-  (→ `Misplaced`)。派生端口能解,但会改变"跨重启存活"的实现方式,未做。
-- **`HELD` 单槽按端口早退。** 换端口重入时旧 sender 被覆盖,但 `renew_forever`
-  持有的是 clone、旧订阅者仍握着旧 receiver,所以旧循环不会退出,两个续期循环
-  并存。当前端口固定碰不到,**改成派生端口前必须先修**。
+`probe::preferred_port()`:首次运行在 `DEFAULT_UDP_PORT ..+PORT_SPREAD(1024)`
+里随机抽一个,写进配置目录的 `udp-port` 文件,以后每次读它。写不了文件就退回
+共享的 25585,也就是旧行为。`--port` / `--udp-port` 仍可显式指定。
+
+**为什么是抽签而不是从机器特征算**:能标识一台机器的东西——网卡地址、哪块网卡
+是默认路由——正好是从 Wi-Fi 换到网线时会变的东西,而这个端口必须活过那种变化
+才有意义。
+
+范围上下界在**编译期**断言(probe.rs:54):上界要低于三个桌面平台里最低的临时
+端口范围(Linux 从 32768 起),下界要避开 25565(服务端)和 25575(RCON)。
+
+配套的前置修复在 `portmap::request`:端口和上次不同时,先 `give_up` 旧的那份。
+否则 `renew_forever` 持有的是 sender 的 clone、旧订阅者还握着 receiver,旧循环
+不会退出——两个续期循环并存,其中一个指向没人监听的端口,而且再没有东西能把它
+拆掉。端口固定时这条路够不着,派生之后就够得着了。
+
+## 15. 代码里已知没做的事
+
 - **`clear_stale` 只在 UPnP 路径上跑。** PCP/NAT-PMP 没有等价的枚举。
+- **同一台机器上两个 Pearl 进程会抢同一个 `udp-port`。** 第二个本地 bind 就失败,
+  退到临时端口(`port_taken`),那个端口不持久。
+- **抽签有碰撞概率。** 1024 个槽位,五台机器约 1%。碰上了就退回今天的行为,
+  但现在至少会显示成 `Misplaced` 而不是伪装成成功。
