@@ -22,6 +22,47 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
 
+  # The interface is its own Cargo workspace, so none of the checks above
+  # reach it: `cargo fmt --all` and `cargo clippy --workspace` stop at the
+  # root workspace's members. It is checked here instead, on a runner where
+  # the WebView libraries can be installed.
+  ui:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install WebView and packaging libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes libwebkit2gtk-4.1-dev libgtk-3-dev \
+            librsvg2-dev libayatana-appindicator3-dev libsoup-3.0-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.97.1
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: pearl-ui/src-tauri
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: pearl-ui/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+        working-directory: pearl-ui
+      # Type errors and a build failure are the same class of problem as a
+      # clippy warning, so they fail the same way.
+      - run: pnpm check
+        working-directory: pearl-ui
+      - run: pnpm build
+        working-directory: pearl-ui
+      - run: cargo fmt --check
+        working-directory: pearl-ui/src-tauri
+      - run: cargo clippy --all-targets --locked -- -D warnings
+        working-directory: pearl-ui/src-tauri
+
   signal:
     runs-on: ubuntu-latest
     defaults:

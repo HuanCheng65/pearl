@@ -60,6 +60,27 @@ jobs:
             echo "tag $TAG was pushed, but the tree says $version" >&2
             exit 1
           fi
+      - name: The interface has to carry the same version
+        shell: bash
+        run: |
+          # The interface's version is written in three places, and the one the
+          # disk image and the packages are named after is tauri.conf.json. A
+          # release with a 0.1.3 command line and a 0.1.2 application in it is
+          # worse than a failed build.
+          version="${{ steps.package.outputs.version }}"
+          for file in pearl-ui/src-tauri/tauri.conf.json pearl-ui/package.json; do
+            declared="$(jq -r '.version' "$file")"
+            if [[ "$declared" != "$version" ]]; then
+              echo "$file says $declared, but the workspace says $version" >&2
+              exit 1
+            fi
+          done
+          declared="$(cargo metadata --format-version 1 --no-deps \
+            --manifest-path pearl-ui/src-tauri/Cargo.toml | jq -r '.packages[0].version')"
+          if [[ "$declared" != "$version" ]]; then
+            echo "pearl-ui/src-tauri says $declared, but the workspace says $version" >&2
+            exit 1
+          fi
 
   linux:
     needs: [metadata, check]
@@ -196,8 +217,190 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  # The interface is packaged per platform by the platform's own installer
+  # format, so there is nothing to cross-build and nothing to make universal
+  # by hand: `tauri build` picks the bundles that apply where it runs.
+  ui-windows:
+    needs: [metadata, check]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.97.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: pearl-ui/src-tauri
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: pearl-ui/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+        working-directory: pearl-ui
+      # No installer on Windows: one executable that runs where it is put.
+      # The interface's assets are compiled into the binary, so the file is
+      # self-contained but for the WebView2 runtime, which Windows 10 and 11
+      # ship with.
+      #
+      # Which bundles to build is decided here rather than in tauri.conf.json
+      # because the config is shared by every platform, and a list there would
+      # have to name formats that do not exist on the machine doing the
+      # building.
+      - run: pnpm tauri build --bundles none
+        working-directory: pearl-ui
+      - name: Collect the executable
+        shell: pwsh
+        working-directory: pearl-ui
+        run: |
+          $name = "pearl-desktop-${{ needs.metadata.outputs.version }}-windows-x86_64.exe"
+          New-Item -ItemType Directory -Force -Path dist-bundle | Out-Null
+          # Globbed rather than named: what Tauri calls the binary follows
+          # productName, and a rename that silently matched nothing would
+          # upload an empty release. One file has to be found, and exactly one.
+          # Build scripts put their own executables under release/build, which
+          # is why this does not recurse.
+          $built = @(Get-ChildItem -Path src-tauri/target/release -Filter *.exe)
+          if ($built.Count -ne 1) {
+            throw "expected one executable, found $($built.Count)"
+          }
+          Copy-Item $built[0].FullName "dist-bundle/$name"
+          $hash = (Get-FileHash "dist-bundle/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $name" | Set-Content -NoNewline "dist-bundle/$name.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pearl-desktop-${{ needs.metadata.outputs.version }}-windows-x86_64
+          path: |
+            pearl-ui/dist-bundle/*.exe
+            pearl-ui/dist-bundle/*.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+  ui-macos:
+    needs: [metadata, check]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.97.1
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: pearl-ui/src-tauri
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: pearl-ui/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+        working-directory: pearl-ui
+      # One disk image for both architectures, the way the command line is
+      # shipped: a download page that asks which Mac somebody has is a page
+      # half its visitors answer wrong.
+      - run: pnpm tauri build --target universal-apple-darwin --bundles dmg
+        working-directory: pearl-ui
+      - name: Collect the disk image
+        shell: bash
+        working-directory: pearl-ui
+        run: |
+          name="pearl-desktop-${{ needs.metadata.outputs.version }}-macos-universal.dmg"
+          mkdir -p dist-bundle
+          # A glob rather than `find` with `mapfile`: the bash on a macOS
+          # runner is old enough not to have `mapfile`, and nullglob makes an
+          # empty match an empty array rather than a literal pattern.
+          shopt -s nullglob
+          built=(src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg)
+          if [[ ${#built[@]} -ne 1 ]]; then
+            echo "expected one disk image, found ${#built[@]}" >&2
+            exit 1
+          fi
+          cp "${built[0]}" "dist-bundle/$name"
+          cd dist-bundle
+          shasum -a 256 "$name" > "$name.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pearl-desktop-${{ needs.metadata.outputs.version }}-macos-universal
+          path: |
+            pearl-ui/dist-bundle/*.dmg
+            pearl-ui/dist-bundle/*.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+  ui-linux:
+    needs: [metadata, check]
+    # Not ubuntu-latest: an AppImage carries no glibc of its own, so the
+    # oldest distribution it runs on is the one it was built on. Building on
+    # the oldest runner that has webkit2gtk-4.1 is what makes it portable.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - name: Install WebView and packaging libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes libwebkit2gtk-4.1-dev libgtk-3-dev \
+            librsvg2-dev libayatana-appindicator3-dev libsoup-3.0-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.97.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: pearl-ui/src-tauri
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: pearl-ui/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+        working-directory: pearl-ui
+      - run: pnpm tauri build --bundles appimage,deb
+        working-directory: pearl-ui
+      - name: Collect the packages
+        shell: bash
+        working-directory: pearl-ui
+        run: |
+          version="${{ needs.metadata.outputs.version }}"
+          mkdir -p dist-bundle
+          shopt -s nullglob
+          for kind in appimage:AppImage deb:deb; do
+            dir="${kind%%:*}"
+            extension="${kind##*:}"
+            built=(src-tauri/target/release/bundle/"$dir"/*."$extension")
+            if [[ ${#built[@]} -ne 1 ]]; then
+              echo "expected one .$extension, found ${#built[@]}" >&2
+              exit 1
+            fi
+            name="pearl-desktop-$version-linux-x86_64.$extension"
+            cp "${built[0]}" "dist-bundle/$name"
+            (cd dist-bundle && sha256sum "$name" > "$name.sha256")
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pearl-desktop-${{ needs.metadata.outputs.version }}-linux-x86_64
+          path: |
+            pearl-ui/dist-bundle/*.AppImage
+            pearl-ui/dist-bundle/*.deb
+            pearl-ui/dist-bundle/*.sha256
+          if-no-files-found: error
+          retention-days: 30
+
   release:
-    needs: [metadata, check, linux, windows, macos]
+    needs: [metadata, check, linux, windows, macos, ui-windows, ui-macos, ui-linux]
     if: inputs.tag != '' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -207,7 +410,7 @@ jobs:
           merge-multiple: true
       - name: Create combined checksums
         working-directory: dist
-        run: sha256sum *.tar.gz *.zip > SHA256SUMS
+        run: sha256sum *.tar.gz *.zip *.exe *.dmg *.AppImage *.deb > SHA256SUMS
       # Attaches to the release the changelog already created. Notes are not
       # regenerated here: GitHub's automatic list of commits would replace a
       # changelog written to be read.
@@ -217,4 +420,8 @@ jobs:
           files: |
             dist/*.tar.gz
             dist/*.zip
+            dist/*.exe
+            dist/*.dmg
+            dist/*.AppImage
+            dist/*.deb
             dist/SHA256SUMS

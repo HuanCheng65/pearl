@@ -69,6 +69,29 @@ of the interface's own. Pearl's interface and somebody else's launcher then
 describe a session in the same words, and the protocol has a user who would
 notice it going wrong.
 
+## What CI builds
+
+`.github/workflows/release.yml` packages the interface for three platforms
+alongside the command line's archives. Its `workflow_dispatch` builds
+everything and publishes nothing when the tag input is left empty, which is how
+a packaging change is tried without spending a version number on it.
+
+| Platform | File |
+| --- | --- |
+| Windows | `pearl-desktop-<version>-windows-x86_64.exe` |
+| macOS | `pearl-desktop-<version>-macos-universal.dmg` |
+| Linux | `pearl-desktop-<version>-linux-x86_64.AppImage`, `.deb` |
+
+Windows gets one executable rather than an installer. The interface's assets
+are compiled into the binary, so the file runs from wherever it is put — but
+"self-contained" stops at the WebView2 runtime, which it does not carry and
+Windows 10 and 11 already have.
+
+Nothing is signed. Windows will show a SmartScreen warning on first run, and
+macOS needs the disk image opened past Gatekeeper. Fixing either means a
+certificate, which is a decision about money and an identity rather than about
+the build.
+
 ## Icon
 
 `src-tauri/icon-source.png` is the master. After editing it:

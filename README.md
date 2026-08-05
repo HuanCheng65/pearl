@@ -6,6 +6,7 @@ Pearl provides P2P connectivity for Minecraft launchers. The current implementat
 
 - `pearl-core`: the library — RFC 5389 STUN client, interface candidate collection, UDP reachability probe, EIM/EDM NAT classification, path layer, QUIC transport, and TCP tunnel.
 - `pearl-cli`: the `pearl` binary that drives `pearl-core` from the command line. Launcher integrations link the library instead.
+- `pearl-ui`: the desktop application — Tauri and Svelte over `pearl-core`, currently the multiplayer screen. See [pearl-ui/README.md](pearl-ui/README.md).
 - `pearl-signal`: Cloudflare Worker and Durable Object room service using WebSocket Hibernation, persisted room metadata, compact socket attachments, and alarm-driven expiry.
 - Room lifecycle: six-digit codes, hashed host tokens, host reconnect grace, empty-room expiry, member snapshots, and peer events.
 - Connection coordination: endpoint exchange, synchronized `punch_go`, client-owned `path_report`, and forwarding capability announcements. The service acts as a message board and performs no path arbitration.
