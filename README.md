@@ -117,23 +117,35 @@ curl -i -A pearl/0.1.3 "$PEARL_SIGNAL/health"
 
 A `workers.dev` subdomain is not inside a zone you own, so none of the rules
 below apply to it. They are only needed when the service is put on a custom
-hostname.
+hostname — which is what the service Pearl ships pointed at, `PEARL_SIGNAL`
+being how anything else is reached:
+
+```
+https://pearl.huanchengfly.top
+```
+
+A `workers.dev` subdomain was not enough for that one. Reaching it from
+mainland China works sometimes and not others, and a room code that depends on
+whose network it is asked from is worse than one that never worked.
 
 ### Cloudflare security rules
 
 The signaling hostname serves a machine-to-machine API. Cloudflare Challenge Pages return HTML and interrupt the JSON and WebSocket protocols. Configure the dedicated signaling hostname as follows:
 
-1. Create a Configuration Rule matching `(http.host eq "signal.example.com" and starts_with(http.user_agent, "pearl/"))` and set **Under Attack Mode** to **Off**.
+1. Create a Configuration Rule matching `(http.host eq "pearl.huanchengfly.top" and starts_with(http.user_agent, "pearl/"))` and set **Under Attack Mode** to **Off**.
 2. Create a WAF Custom Rule with the same expression, choose **Skip**, and select remaining custom rules, managed rules, rate limiting rules, Super Bot Fight Mode rules, Browser Integrity Check, and Security Level.
 3. Keep the Worker's `ROOM_RATE_LIMITER` binding enabled. Cloudflare network and application-layer DDoS protections remain active.
 
 Free-plan Bot Fight Mode applies zone-wide. Turn it off for a zone containing machine API clients, or use Super Bot Fight Mode with the hostname skip rule. Confirm the result with:
 
 ```bash
-curl -i -A pearl/0.1.3 https://signal.example.com/health
+curl -i -A pearl/0.1.3 https://pearl.huanchengfly.top/health
 ```
 
 The expected response is HTTP 200 with `{"status":"ok","service":"pearl-signal",...}`.
+An HTML page titled "Just a moment..." means one of these rules is missing: a
+challenge is being served to a client that cannot answer one, and every room on
+that hostname is unreachable until it stops.
 
 ## Run A Direct Tunnel
 

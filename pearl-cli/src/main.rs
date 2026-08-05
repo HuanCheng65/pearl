@@ -127,8 +127,16 @@ enum Command {
 #[derive(Debug, Args)]
 struct SessionArgs {
     /// Signaling service base URL. Set PEARL_SIGNAL once instead of passing
-    /// this to every command.
-    #[arg(long, env = "PEARL_SIGNAL", default_value = "http://127.0.0.1:8787")]
+    /// this to every command; a local `wrangler dev` is `http://127.0.0.1:8787`.
+    // The deployed service rather than a local one. A downloaded binary whose
+    // default is loopback is a binary that does nothing until its user finds
+    // out about this flag, and working on the signaling side — the case the
+    // loopback default served — is the case that already knows to override it.
+    #[arg(
+        long,
+        env = "PEARL_SIGNAL",
+        default_value = "https://pearl.huanchengfly.top"
+    )]
     signal: String,
 
     /// Ed25519 identity file. The platform configuration directory is used by default.

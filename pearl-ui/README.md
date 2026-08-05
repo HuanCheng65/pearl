@@ -39,8 +39,9 @@ sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev \
 Windows needs nothing — WebView2 ships with Windows 10 and 11 — and macOS
 needs only the Xcode command line tools.
 
-`PEARL_SIGNAL` overrides the room service, which is how it is pointed at a
-local `wrangler dev`:
+The room service it talks to by default is `https://pearl.huanchengfly.top`.
+`PEARL_SIGNAL` overrides it, which is how it is pointed at a local
+`wrangler dev`:
 
 ```bash
 PEARL_SIGNAL=http://127.0.0.1:8787 pnpm tauri dev

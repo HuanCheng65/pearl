@@ -24,7 +24,12 @@ use tokio::sync::Mutex;
 
 /// Where the room service lives. Overridable for development, because a local
 /// Worker is how the signaling side is worked on.
-const DEFAULT_SIGNAL: &str = "https://pearl-signal.workers.dev";
+///
+/// A domain of the project's own rather than a `workers.dev` subdomain: that
+/// one is reachable from mainland China only sometimes (DESIGN §附录), and a
+/// room code that works on some networks and not others is worse than one that
+/// never worked.
+const DEFAULT_SIGNAL: &str = "https://pearl.huanchengfly.top";
 const SIGNAL_ENV: &str = "PEARL_SIGNAL";
 
 /// The single running session, if any.
