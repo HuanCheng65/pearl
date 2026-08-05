@@ -1,0 +1,134 @@
+/*
+ * Token 体系（见 docs/UI_DESIGN.md 六、九）。
+ *
+ * --c0..--c4 由背景层注入，不在这里写死：任何背景源都必须交出一份色板，
+ * 其余的一切向它取色。这份文件定的是不随背景变的东西——尺度。
+ *
+ * 尺度全部离散。间距是 4 的倍数，字号是一张挑好的表，圆角三档。能选的值
+ * 少，界面才不会在一百个 13px 和 14px 之间慢慢烂掉。
+ */
+
+:root {
+  --sans: system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB',
+    'Microsoft YaHei', sans-serif;
+  --mono: ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Consolas, monospace;
+
+  /* 由当前群系注入，这里的值只是第一帧画出来之前的样子 */
+  --c0: #0a1016;
+  --c1: #12283a;
+  --c2: #1e5468;
+  --c3: #3e9aa4;
+  --c4: #a8dcd4;
+
+  --ink: #f2f5f5;
+  --ink-2: rgba(242, 245, 245, 0.62);
+  --ink-3: rgba(242, 245, 245, 0.36);
+
+  --glass: rgba(14, 18, 20, 0.58);
+  --glass-2: rgba(20, 26, 28, 0.74);
+  --line: rgba(255, 255, 255, 0.11);
+  --line-2: rgba(255, 255, 255, 0.06);
+
+  /* 间距 */
+  --s1: 4px;
+  --s2: 8px;
+  --s3: 12px;
+  --s4: 16px;
+  --s5: 24px;
+  --s6: 32px;
+  --s7: 48px;
+  --s8: 64px;
+
+  /* 字号 */
+  --t-cap: 11px;
+  --t-mono: 12px;
+  --t-body: 14px;
+  --t-lead: 16px;
+  --t-h3: 20px;
+  --t-h2: 28px;
+  --t-h1: 44px;
+
+  /* 圆角 */
+  --r1: 8px;
+  --r2: 12px;
+  --r3: 16px;
+
+  /* 栅格 */
+  --mar: 32px;
+  --top: 96px;
+  --content-max: 1180px;
+  --pad-x: max(var(--mar), calc((100vw - var(--content-max)) / 2));
+
+  /*
+   * 动效曲线。转场 200ms 以内是硬指标（PS5 的场景切换速度），所以这条
+   * 曲线前段快、尾巴长——快在体感，慢在收尾。
+   */
+  --pan: 200ms cubic-bezier(0.22, 1, 0.36, 1);
+  --soft: 340ms cubic-bezier(0.22, 1, 0.36, 1);
+  --spring: 520ms cubic-bezier(0.16, 1.06, 0.28, 1);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+}
+
+body {
+  font-family: var(--sans);
+  color: var(--ink);
+  background: #07090b;
+  font-size: var(--t-body);
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+  /* 桌面应用不是网页：文本不该能被随手拖蓝一片。可选中的地方单独开。 */
+  user-select: none;
+  cursor: default;
+}
+
+button,
+input {
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: none;
+  cursor: pointer;
+}
+
+:focus-visible {
+  outline: 1.5px solid var(--c4);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+/* 可以选中的东西：房间码、地址这类要复制出去的。 */
+.selectable {
+  user-select: text;
+  cursor: text;
+}
+
+/*
+ * 性能红线：窗口失焦立刻停掉所有动态背景和特效（见 docs/UI_DESIGN.md 八）。
+ * 用一个 class 统一关，比让每个组件各自监听可靠。
+ */
+body.paused *,
+body.paused *::before,
+body.paused *::after {
+  animation-play-state: paused !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

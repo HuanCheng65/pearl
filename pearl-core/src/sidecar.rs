@@ -464,7 +464,13 @@ where
 }
 
 /// Translates a session event into the launcher-facing shape from DESIGN §8.
-fn session_event_json(event: &SessionEvent) -> Value {
+///
+/// Public because Pearl's own interface speaks it too. That UI links the
+/// library directly and has no need of the JSON-RPC framing around this, but
+/// having it use the same vocabulary is what keeps the vocabulary honest: a
+/// field that goes wrong here goes wrong somewhere somebody looks every day,
+/// rather than in a protocol only other people's launchers exercise.
+pub fn session_event_json(event: &SessionEvent) -> Value {
     match event {
         SessionEvent::IdentityReady { node_id } => json!({
             "event": "identity", "node_id": node_id.to_string(),

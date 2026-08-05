@@ -1,0 +1,147 @@
+/**
+ * 会话的后端。
+ *
+ * 两个实现：Tauri 的进程内命令，和一个演示用的假后端。分开是为了界面能在
+ * 浏览器里单独开发和验证——设计上的问题不该等系统依赖装好才发现——但真正
+ * 的价值是它逼出了一层窄接口：界面只知道「开始、停止、事件流」，不知道
+ * QUIC、不知道信令、不知道打洞。
+ */
+
+import type { SessionEvent } from './types'
+
+export interface Backend {
+  readonly kind: 'tauri' | 'demo'
+  host(name: string): Promise<void>
+  join(invite: string, name: string): Promise<void>
+  stop(): Promise<void>
+  subscribe(listener: (event: SessionEvent) => void): () => void
+}
+
+const isTauri = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+
+class TauriBackend implements Backend {
+  readonly kind = 'tauri' as const
+  #listeners = new Set<(event: SessionEvent) => void>()
+  #unlisten: Promise<() => void> | null = null
+
+  #ensureStream() {
+    if (this.#unlisten) return
+    this.#unlisten = import('@tauri-apps/api/event').then(({ listen }) =>
+      listen<SessionEvent>('session', (message) => {
+        for (const listener of this.#listeners) listener(message.payload)
+      }),
+    )
+  }
+
+  async #invoke(command: string, args?: Record<string, unknown>) {
+    const { invoke } = await import('@tauri-apps/api/core')
+    await invoke(command, args)
+  }
+
+  async host(name: string) {
+    this.#ensureStream()
+    await this.#invoke('host', { name })
+  }
+
+  async join(invite: string, name: string) {
+    this.#ensureStream()
+    await this.#invoke('join', { invite, name })
+  }
+
+  async stop() {
+    await this.#invoke('stop')
+  }
+
+  subscribe(listener: (event: SessionEvent) => void) {
+    this.#ensureStream()
+    this.#listeners.add(listener)
+    return () => this.#listeners.delete(listener)
+  }
+}
+
+/**
+ * 假后端，按真实时序放一段会话。
+ *
+ * 时序是照着 pearl-core 的实际顺序写的：身份先出来，网络探测要几秒，房间码
+ * 立刻可读，世界要等玩家自己去开放局域网，打洞有中间态。界面上那些「等待」
+ * 的样子必须在这里就能看见，否则做出来的一定是只在瞬间完成时好看的界面。
+ */
+class DemoBackend implements Backend {
+  readonly kind = 'demo' as const
+  #listeners = new Set<(event: SessionEvent) => void>()
+  #timers: ReturnType<typeof setTimeout>[] = []
+
+  #emit(event: SessionEvent) {
+    for (const listener of this.#listeners) listener(event)
+  }
+
+  #script(steps: [number, SessionEvent][]) {
+    for (const [delay, event] of steps) {
+      this.#timers.push(setTimeout(() => this.#emit(event), delay))
+    }
+  }
+
+  async host(_name: string) {
+    this.stop()
+    this.#script([
+      [120, { event: 'identity', node_id: 'pearl1demohost0000000000000000000000000000000000000' }],
+      [
+        900,
+        {
+          event: 'network',
+          listen_addr: '0.0.0.0:25585',
+          nat: 'endpoint_independent',
+          port_taken: null,
+          forwarded: null,
+        },
+      ],
+      [1000, { event: 'watching_lan' }],
+      [1200, { event: 'room_created', code: '483920', invite: 'pearl://483920517304', spoken: '483920 517304' }],
+      [1300, { event: 'waiting' }],
+      [4200, { event: 'lan_world', motd: '星穹科技包', address: '127.0.0.1:52731' }],
+      [6000, { event: 'peer_named', peer: 'pearl1demoguest000000000000000000000000000000000000', name: 'Alex' }],
+      [6100, { event: 'peer_state', node_id: 'pearl1demoguest000000000000000000000000000000000000', state: 'connecting' }],
+      [6600, { event: 'punch_progress', peer: 'pearl1demoguest000000000000000000000000000000000000', stage: 'direct', total: 4 }],
+      [7400, { event: 'punch_progress', peer: 'pearl1demoguest000000000000000000000000000000000000', stage: 'guessing', done: 128, total: 512 }],
+      [8600, { event: 'peer_state', node_id: 'pearl1demoguest000000000000000000000000000000000000', state: 'punched', rtt_ms: 34 }],
+      [12000, { event: 'peer_named', peer: 'pearl1demofriend00000000000000000000000000000000000', name: '小明' }],
+      [12100, { event: 'peer_state', node_id: 'pearl1demofriend00000000000000000000000000000000000', state: 'connecting' }],
+      [15000, { event: 'peer_state', node_id: 'pearl1demofriend00000000000000000000000000000000000', state: 'via', via: 'pearl1demoguest000000000000000000000000000000000000', rtt_ms: 96 }],
+    ])
+  }
+
+  async join(_invite: string, _name: string) {
+    this.stop()
+    this.#script([
+      [120, { event: 'identity', node_id: 'pearl1demoguest000000000000000000000000000000000000' }],
+      [
+        900,
+        {
+          event: 'network',
+          listen_addr: '0.0.0.0:25585',
+          nat: 'endpoint_dependent',
+          port_taken: null,
+          forwarded: null,
+        },
+      ],
+      [1100, { event: 'peer_named', peer: 'pearl1demohost0000000000000000000000000000000000000', name: 'Steve' }],
+      [1200, { event: 'peer_state', node_id: 'pearl1demohost0000000000000000000000000000000000000', state: 'connecting' }],
+      [2000, { event: 'punch_progress', peer: 'pearl1demohost0000000000000000000000000000000000000', stage: 'mappings', total: 8 }],
+      [3600, { event: 'peer_state', node_id: 'pearl1demohost0000000000000000000000000000000000000', state: 'punched', rtt_ms: 34 }],
+      [3800, { event: 'lan_ready', local_port: 25566 }],
+      [3900, { event: 'lan_announced', motd: "Steve 的房间" }],
+    ])
+  }
+
+  async stop() {
+    for (const timer of this.#timers) clearTimeout(timer)
+    this.#timers = []
+  }
+
+  subscribe(listener: (event: SessionEvent) => void) {
+    this.#listeners.add(listener)
+    return () => this.#listeners.delete(listener)
+  }
+}
+
+export const backend: Backend = isTauri() ? new TauriBackend() : new DemoBackend()

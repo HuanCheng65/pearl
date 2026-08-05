@@ -1,0 +1,183 @@
+/**
+ * 会话状态：把事件流折成界面要显示的那几样东西。
+ *
+ * 事件是流水账，界面要的是当下。这一层做的就是这个折叠，而且只做这个——
+ * 它不发起连接，不知道 Tauri 存不存在，所以假后端和真后端喂进来的东西
+ * 走的是同一条路。
+ */
+
+import { backend } from './backend'
+import type { PathState, PeerState, PunchStage, SessionEvent } from './types'
+
+export interface Peer {
+  id: string
+  name: string
+  state: PeerState
+  rttMs?: number
+  /** 谁在替这条路转发。只有 state 是 via 时有值。 */
+  via?: string
+  stage?: PunchStage
+  stageDone?: number
+  stageTotal?: number
+  detail?: string
+}
+
+export type Mode = 'idle' | 'hosting' | 'joining'
+
+const PATH_STATES: PathState[] = ['lan', 'direct_ip6', 'mapped', 'punched', 'via']
+export const isConnected = (peer: Peer) =>
+  PATH_STATES.includes(peer.state as PathState) || peer.state === 'connected'
+
+class Session {
+  mode = $state<Mode>('idle')
+  /** 房间码，六位数字。 */
+  code = $state<string | null>(null)
+  invite = $state<string | null>(null)
+  spoken = $state<string | null>(null)
+  nodeId = $state<string | null>(null)
+  signalOnline = $state(true)
+  signalDetail = $state<string | null>(null)
+
+  /** 主机侧：等世界 / 已经找到的世界。 */
+  watchingLan = $state(false)
+  world = $state<{ motd: string; address: string } | null>(null)
+  /** 访客侧：本地代理端口，和游戏列表里那一条的名字。 */
+  localPort = $state<number | null>(null)
+  lanName = $state<string | null>(null)
+
+  peers = $state<Peer[]>([])
+  error = $state<string | null>(null)
+  /** 开始连接的那一刻，用来显示已经等了多久。 */
+  startedAt = $state<number | null>(null)
+
+  readonly connected = $derived(this.peers.filter(isConnected))
+  readonly relayed = $derived(this.peers.filter((p) => p.state === 'via'))
+  readonly backendKind = backend.kind
+
+  #stop: (() => void) | null = null
+
+  #peer(id: string): Peer {
+    const found = this.peers.find((p) => p.id === id)
+    if (found) return found
+    // 名字可能比状态晚到，先用一个能认的短名占位。
+    const created: Peer = { id, name: id.slice(6, 12), state: 'connecting' }
+    this.peers = [...this.peers, created]
+    return created
+  }
+
+  #update(id: string, change: Partial<Peer>) {
+    const peer = this.#peer(id)
+    this.peers = this.peers.map((p) => (p.id === peer.id ? { ...p, ...change } : p))
+  }
+
+  apply(event: SessionEvent) {
+    switch (event.event) {
+      case 'identity':
+        this.nodeId = event.node_id
+        break
+      case 'room_created':
+        this.code = event.code
+        this.invite = event.invite
+        this.spoken = event.spoken
+        break
+      case 'watching_lan':
+        this.watchingLan = true
+        break
+      case 'lan_world':
+        this.watchingLan = false
+        this.world = { motd: event.motd, address: event.address }
+        break
+      case 'lan_ready':
+        this.localPort = event.local_port
+        break
+      case 'lan_announced':
+        this.lanName = event.motd
+        break
+      case 'peer_named':
+        this.#update(event.peer, { name: event.name })
+        break
+      case 'peer_left_room':
+        this.peers = this.peers.filter((p) => p.id !== event.peer)
+        break
+      case 'peer_state':
+        this.#update(event.node_id, {
+          state: event.state,
+          rttMs: event.rtt_ms,
+          via: event.via,
+          detail: event.detail,
+          // 状态定下来了，中间过程就不必再显示。
+          stage: undefined,
+          stageDone: undefined,
+          stageTotal: undefined,
+        })
+        break
+      case 'punch_progress':
+        this.#update(event.peer, {
+          stage: event.stage,
+          stageDone: event.done,
+          stageTotal: event.total,
+        })
+        break
+      case 'signal':
+        this.signalOnline = event.connected
+        this.signalDetail = event.detail ?? null
+        break
+      case 'error':
+        this.error = event.detail ?? event.code ?? '出了点问题'
+        break
+    }
+  }
+
+  #reset(mode: Mode) {
+    this.mode = mode
+    this.code = null
+    this.invite = null
+    this.spoken = null
+    this.world = null
+    this.watchingLan = false
+    this.localPort = null
+    this.lanName = null
+    this.peers = []
+    this.error = null
+    this.signalOnline = true
+    this.startedAt = Date.now()
+    this.#stop?.()
+    this.#stop = backend.subscribe((event) => this.apply(event))
+  }
+
+  async host(name: string) {
+    this.#reset('hosting')
+    try {
+      await backend.host(name)
+    } catch (error) {
+      this.error = String(error)
+      this.mode = 'idle'
+    }
+  }
+
+  async join(invite: string, name: string) {
+    this.#reset('joining')
+    // 访客不会收到 room_created，但邀请里就带着房间码：前六位是码，后六位是
+    // 密码。取前六位，一个房间在两边就是同一张脸。后六位一个字都不要碰——
+    // 它会变成一张画在屏幕上、随手就被截图发出去的东西。
+    const digits = invite.replace(/\D/g, '')
+    if (digits.length >= 6) this.code = digits.slice(0, 6)
+    try {
+      await backend.join(invite, name)
+    } catch (error) {
+      this.error = String(error)
+      this.mode = 'idle'
+    }
+  }
+
+  async leave() {
+    await backend.stop()
+    this.#stop?.()
+    this.#stop = null
+    this.mode = 'idle'
+    this.startedAt = null
+    this.peers = []
+  }
+}
+
+export const session = new Session()

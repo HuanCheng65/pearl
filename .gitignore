@@ -3,6 +3,13 @@
 pearl-signal/node_modules/
 pearl-signal/.wrangler/
 pearl-signal/dist/
+pearl-ui/node_modules/
+pearl-ui/dist/
+# Its own workspace, so its own target directory.
+pearl-ui/src-tauri/target/
+# Written by tauri-build on every build from tauri.conf.json and the
+# capability files, which are the things worth reviewing.
+pearl-ui/src-tauri/gen/
 *.log
 .DS_Store
 # Identity files. A test run leaves its Ed25519 private keys wherever it was
