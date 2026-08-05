@@ -189,6 +189,19 @@ impl Player {
         }
     }
 
+    /// Takes the player off "interrupted" now that a path answers again.
+    ///
+    /// The outage is reported the moment it starts, which is right, but only
+    /// the path layer knows it ended: it moves the traffic and says so, and
+    /// nothing else ever will. Without this the panel keeps showing a
+    /// connection that recovered in seconds as broken for the rest of the
+    /// session, which is the one thing a player watching it cannot check.
+    fn recovered(&mut self) {
+        if self.phase == Phase::Interrupted {
+            self.phase = Phase::Connected;
+        }
+    }
+
     /// Whether the steps are still worth the room they take.
     ///
     /// They exist to explain a wait, so a connection that worked drops them and
@@ -476,6 +489,7 @@ impl Live {
                 if player.phase == Phase::Connecting {
                     player.phase = Phase::Reachable;
                 }
+                player.recovered();
                 for step in &mut player.steps[1..] {
                     if let Step::Doing(text) = step {
                         *step = Step::Done(std::mem::take(text));
@@ -486,6 +500,7 @@ impl Live {
                 let player = self.player(peer);
                 player.path = Some(to);
                 player.rtt = rtt;
+                player.recovered();
             }
             SessionEvent::PathFailed { peer, detail } => {
                 let who = self.who(peer);
@@ -959,6 +974,35 @@ mod tests {
         // network instead of an admission about the measurement.
         assert_eq!(rtt(Duration::ZERO), "measuring");
         assert_eq!(rtt(Duration::from_millis(41)), "41 ms");
+    }
+
+    /// The outage is reported once and the recovery only ever shows up as a
+    /// path, so a panel that does not read one as the end of the other tells a
+    /// player their game is broken while they are playing it.
+    #[test]
+    fn a_player_whose_path_came_back_stops_being_shown_as_interrupted() {
+        let mut player = Player::new();
+        player.phase = Phase::Connected;
+        player.phase = Phase::Interrupted;
+        player.recovered();
+        assert_eq!(player.phase, Phase::Connected);
+    }
+
+    /// Only an established connection returns to one. A path answering says
+    /// nothing about a player who never got as far as being connected.
+    #[test]
+    fn a_path_does_not_promote_a_player_who_was_never_connected() {
+        for phase in [
+            Phase::Connecting,
+            Phase::Reachable,
+            Phase::NoRoute,
+            Phase::Gone,
+        ] {
+            let mut player = Player::new();
+            player.phase = phase;
+            player.recovered();
+            assert_eq!(player.phase, phase);
+        }
     }
 
     #[test]
