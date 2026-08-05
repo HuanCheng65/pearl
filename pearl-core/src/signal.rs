@@ -1,6 +1,9 @@
 use std::path::Path;
 use std::time::Duration;
 
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, sleep_until};
+
 use anyhow::{Context, Result, bail};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
@@ -311,6 +314,19 @@ pub struct SignalSession {
     published: Option<Endpoint>,
     client: Option<SignalClient>,
     backoff: Duration,
+    /// When the next attempt may start, and the attempt itself once it has.
+    ///
+    /// Both live here rather than inside [`SignalSession::next`] because that
+    /// future is dropped and rebuilt constantly: every caller polls it in a
+    /// `select!` alongside heartbeats and address checks, and whichever of
+    /// those fires first cancels it. A wait and a dial held in the future's own
+    /// stack therefore start over every fifteen seconds, and once backoff plus
+    /// a dial no longer fits inside that window, the reconnect can never finish
+    /// — no error, no log line, just a session that stays offline for as long
+    /// as it is left running. A stored deadline is resumed rather than
+    /// restarted, and a spawned dial keeps running while nobody is watching it.
+    retry_at: Option<Instant>,
+    attaching: Option<JoinHandle<Result<(SignalClient, ServerMessage), Reconnect>>>,
 }
 
 /// Reconnect delays. The ceiling is well inside the service's ten-minute empty
@@ -352,6 +368,8 @@ impl SignalSession {
             published: None,
             client: None,
             backoff: RECONNECT_MIN_BACKOFF,
+            retry_at: None,
+            attaching: None,
         };
         let welcome = session
             .attach()
@@ -371,8 +389,7 @@ impl SignalSession {
     pub async fn next(&mut self) -> Result<ServerMessage> {
         loop {
             if self.client.is_none() {
-                tokio::time::sleep(self.backoff).await;
-                match self.attach().await {
+                match self.reattach().await {
                     Ok(welcome) => {
                         tracing::info!(room = %self.code, "signaling reconnected");
                         self.backoff = RECONNECT_MIN_BACKOFF;
@@ -380,11 +397,11 @@ impl SignalSession {
                     }
                     Err(Reconnect::Fatal(error)) => return Err(error),
                     Err(Reconnect::Transient(error)) => {
+                        self.backoff = (self.backoff * 2).min(RECONNECT_MAX_BACKOFF);
                         tracing::warn!(
                             retry_in = ?self.backoff,
                             "signaling reconnect failed: {error:#}",
                         );
-                        self.backoff = (self.backoff * 2).min(RECONNECT_MAX_BACKOFF);
                         continue;
                     }
                 }
@@ -483,47 +500,121 @@ impl SignalSession {
     }
 
     async fn attach(&mut self) -> Result<ServerMessage, Reconnect> {
-        let mut client = SignalClient::connect(&self.base, &self.code)
-            .await
-            .map_err(Reconnect::Transient)?;
-        match &self.role {
-            SignalRole::Host { token } => {
-                client
-                    .hello_host(self.node_id, token, &self.display_name)
-                    .await
-            }
-            SignalRole::Guest => client.hello_guest(self.node_id, &self.display_name).await,
-        }
-        .map_err(Reconnect::Transient)?;
-
-        let welcome = loop {
-            match client.next().await.map_err(Reconnect::Transient)? {
-                message @ ServerMessage::Welcome { .. } => break message,
-                ServerMessage::Error { code, msg, diag } => {
-                    let error = signal_error(&code, &msg, diag.as_ref());
-                    return Err(if is_fatal_signal_error(&code) {
-                        Reconnect::Fatal(error)
-                    } else {
-                        Reconnect::Transient(error)
-                    });
-                }
-                _ => {}
-            }
-        };
-
-        if let Some(endpoint) = self.published.clone() {
-            client
-                .publish_endpoint(&endpoint.candidates, &endpoint.nat)
-                .await
-                .map_err(Reconnect::Transient)?;
-            client
-                .forward_capable(&endpoint.nat)
-                .await
-                .map_err(Reconnect::Transient)?;
-        }
+        let (client, welcome) = dial(
+            self.base.clone(),
+            self.code.clone(),
+            self.role.clone(),
+            self.node_id,
+            self.display_name.clone(),
+            self.published.clone(),
+        )
+        .await?;
         self.client = Some(client);
         Ok(welcome)
     }
+
+    /// One reconnect attempt, resumed rather than restarted when the caller's
+    /// `select!` cancels this future.
+    ///
+    /// The wait is a deadline the next call arrives back at, and the dial runs
+    /// in a task that outlives being dropped. Between them, a cancellation
+    /// costs nothing at all: whatever this was waiting for is still waiting, or
+    /// still in flight.
+    async fn reattach(&mut self) -> Result<ServerMessage, Reconnect> {
+        if self.attaching.is_none() {
+            let backoff = self.backoff;
+            let until = *self
+                .retry_at
+                .get_or_insert_with(|| Instant::now() + backoff);
+            sleep_until(until).await;
+            self.retry_at = None;
+            self.attaching = Some(tokio::spawn(dial(
+                self.base.clone(),
+                self.code.clone(),
+                self.role.clone(),
+                self.node_id,
+                self.display_name.clone(),
+                self.published.clone(),
+            )));
+        }
+
+        // Held in `self` for the whole await, so a cancellation here leaves the
+        // dial running and the next call picks the same one back up.
+        let joined = {
+            let attaching = self.attaching.as_mut().expect("an attempt is in flight");
+            attaching.await
+        };
+        self.attaching = None;
+        match joined {
+            Ok(Ok((client, welcome))) => {
+                self.client = Some(client);
+                Ok(welcome)
+            }
+            Ok(Err(error)) => Err(error),
+            Err(error) => Err(Reconnect::Transient(
+                anyhow::Error::new(error).context("rejoin the signaling room"),
+            )),
+        }
+    }
+}
+
+impl Drop for SignalSession {
+    /// A dial outlives being dropped on purpose, but not the session it was
+    /// rejoining for.
+    fn drop(&mut self) {
+        if let Some(attaching) = self.attaching.take() {
+            attaching.abort();
+        }
+    }
+}
+
+/// Opens a socket, re-enters the room, and replays the last published endpoint.
+///
+/// Takes what it needs by value so it can be spawned: a reconnect has to be
+/// able to finish while nothing is polling it.
+async fn dial(
+    base: String,
+    code: String,
+    role: SignalRole,
+    node_id: NodeId,
+    display_name: String,
+    published: Option<Endpoint>,
+) -> Result<(SignalClient, ServerMessage), Reconnect> {
+    let mut client = SignalClient::connect(&base, &code)
+        .await
+        .map_err(Reconnect::Transient)?;
+    match &role {
+        SignalRole::Host { token } => client.hello_host(node_id, token, &display_name).await,
+        SignalRole::Guest => client.hello_guest(node_id, &display_name).await,
+    }
+    .map_err(Reconnect::Transient)?;
+
+    let welcome = loop {
+        match client.next().await.map_err(Reconnect::Transient)? {
+            message @ ServerMessage::Welcome { .. } => break message,
+            ServerMessage::Error { code, msg, diag } => {
+                let error = signal_error(&code, &msg, diag.as_ref());
+                return Err(if is_fatal_signal_error(&code) {
+                    Reconnect::Fatal(error)
+                } else {
+                    Reconnect::Transient(error)
+                });
+            }
+            _ => {}
+        }
+    };
+
+    if let Some(endpoint) = published {
+        client
+            .publish_endpoint(&endpoint.candidates, &endpoint.nat)
+            .await
+            .map_err(Reconnect::Transient)?;
+        client
+            .forward_capable(&endpoint.nat)
+            .await
+            .map_err(Reconnect::Transient)?;
+    }
+    Ok((client, welcome))
 }
 
 pub fn signal_error(code: &str, message: &str, diag: Option<&Value>) -> anyhow::Error {
@@ -680,6 +771,57 @@ mod tests {
         // it would let a room expire while the only member sat waiting.
         assert!(RECONNECT_MAX_BACKOFF < Duration::from_secs(60));
         assert!(RECONNECT_MIN_BACKOFF < RECONNECT_MAX_BACKOFF);
+    }
+
+    /// Every caller polls `next` in a `select!` beside heartbeats and address
+    /// checks, so it is cancelled every few seconds for the whole life of a
+    /// session. A wait rebuilt on each call is a room that can never be
+    /// rejoined once the backoff outgrows the gap between cancellations: the
+    /// attempt is dropped before it starts, forever, without so much as a log
+    /// line. Field logs have half an hour of exactly that.
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_reconnect_resumes_its_wait_rather_than_starting_over() {
+        let identity = crate::identity::Identity::generate().unwrap();
+        let mut session = SignalSession {
+            // Refused rather than routed, so an attempt that does start fails
+            // on its own without a timer.
+            base: "http://127.0.0.1:9".to_owned(),
+            code: "977819".to_owned(),
+            role: SignalRole::Guest,
+            node_id: identity.node_id(),
+            display_name: "test".to_owned(),
+            published: None,
+            client: None,
+            backoff: Duration::from_secs(16),
+            retry_at: None,
+            attaching: None,
+        };
+
+        let cancel = Duration::from_millis(50);
+        assert!(tokio::time::timeout(cancel, session.next()).await.is_err());
+        let deadline = session.retry_at.expect("the reconnect is waiting");
+        for _ in 0..20 {
+            assert!(tokio::time::timeout(cancel, session.next()).await.is_err());
+            assert_eq!(
+                session.retry_at,
+                Some(deadline),
+                "the wait moved, so it restarted rather than resumed",
+            );
+        }
+        assert_eq!(session.backoff, Duration::from_secs(16));
+
+        // Past the deadline the attempt runs, fails against a closed port, and
+        // the next wait is longer than the one that just ran out.
+        tokio::time::sleep_until(deadline + Duration::from_millis(1)).await;
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), session.next())
+                .await
+                .is_err()
+        );
+        assert!(
+            session.backoff > Duration::from_secs(16),
+            "the attempt never ran",
+        );
     }
 
     #[test]
