@@ -125,12 +125,24 @@ pub enum SessionEvent {
         code: String,
         invite: Invite,
     },
-    /// What a player calls themselves. Every other event names a peer by its
-    /// node ID, which is fifty-six characters of base32 and tells a human
-    /// nothing; this is what lets a display say who it means.
+    /// Somebody is in the room, and what they call themselves.
+    ///
+    /// Every other event names a peer by its node ID, which is fifty-six
+    /// characters of base32 and tells a human nothing; this is what lets a
+    /// display say who it means. It is also the only word a guest gets about
+    /// the players it has no connection of its own to — in a star room, that
+    /// is every guest but itself.
     PeerNamed {
         peer: NodeId,
         name: String,
+    },
+    /// Somebody is no longer in the room.
+    ///
+    /// This is about the room, not about a connection. P2P outlives signaling,
+    /// so a player whose WebSocket dropped is still playing, and one this
+    /// machine holds a path to keeps it until the path itself says otherwise.
+    PeerLeftRoom {
+        peer: NodeId,
     },
     /// How far a punch has got. It runs for the best part of twenty seconds
     /// and until now said nothing at all while it did.
@@ -501,7 +513,10 @@ where
     // gone for good, which stops new guests from arriving but must not disturb
     // the ones already connected: an established path never depended on it.
     let mut signal = Some(signal);
-    let signaled = Arc::new(Mutex::new(HashSet::new()));
+    // Who the service says is in the room, which is not the same set as who
+    // this machine has a connection to: a guest is a member from the moment it
+    // says hello, and stays one through a punch that fails.
+    let mut members: HashSet<NodeId> = HashSet::new();
     let mut punches = JoinSet::new();
     let mut handshakes = JoinSet::new();
     let mut tunnels = JoinSet::new();
@@ -544,10 +559,7 @@ where
                 heartbeat = Instant::now() + SIGNAL_IDLE_HEARTBEAT;
                 match message {
                     Ok(ServerMessage::PunchGo { session: punch_session, peer, peer_endpoint, start_at }) => {
-                        signaled
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .insert(peer);
+                        members.insert(peer);
                         // Already reachable: this is the peer's new addresses,
                         // not a reason to take apart the path that works.
                         if refresh_paths(&discoveries, peer, &peer_endpoint.candidates) {
@@ -571,16 +583,17 @@ where
                         ));
                     }
                     Ok(ServerMessage::PeerLeft { node_id }) => {
-                        signaled
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .remove(&node_id);
+                        members.remove(&node_id);
+                        emit(SessionEvent::PeerLeftRoom { peer: node_id });
                     }
                     // A reconnect starts the room's membership afresh, so the
                     // snapshot replaces what came before rather than adding to it.
                     Ok(ServerMessage::Welcome { peers, .. }) => {
-                        *signaled.lock().unwrap_or_else(PoisonError::into_inner) =
-                            peers.iter().map(|peer| peer.node_id).collect();
+                        // Whoever left while the socket was down was never
+                        // announced, and the snapshot is the only word of it.
+                        for gone in departed(&mut members, &peers) {
+                            emit(SessionEvent::PeerLeftRoom { peer: gone });
+                        }
                         for peer in &peers {
                             emit(SessionEvent::PeerNamed {
                                 peer: peer.node_id,
@@ -590,6 +603,7 @@ where
                         emit(SessionEvent::SignalOnline);
                     }
                     Ok(ServerMessage::PeerJoined { peer }) => {
+                        members.insert(peer.node_id);
                         emit(SessionEvent::PeerNamed {
                             peer: peer.node_id,
                             name: peer.display_name,
@@ -935,6 +949,19 @@ async fn adopt_relayed_path(
     true
 }
 
+/// Takes a fresh room snapshot and names whoever is no longer in it.
+///
+/// A `welcome` is the whole membership, and a reconnect is exactly when a
+/// departure went unannounced: the `peer_left` for it was broadcast to a socket
+/// that had already gone. Without this the display keeps a row for somebody who
+/// left the room minutes ago and is never coming back to it.
+fn departed(members: &mut HashSet<NodeId>, snapshot: &[Peer]) -> Vec<NodeId> {
+    let present: HashSet<NodeId> = snapshot.iter().map(|peer| peer.node_id).collect();
+    let gone = members.difference(&present).copied().collect();
+    *members = present;
+    gone
+}
+
 /// Hands a peer's freshly published addresses to the path layer already
 /// keeping it, and says whether one was there to take them.
 ///
@@ -1269,6 +1296,10 @@ where
     }
     let host = room_host(&peers)?;
     let host_name = host.display_name.clone();
+    // Everyone, not only the host. A guest connects to the host alone, but it
+    // is in a room with the rest, and a display that shows one player of five
+    // is describing the topology instead of the room.
+    let members: HashSet<NodeId> = peers.iter().map(|peer| peer.node_id).collect();
     for peer in &peers {
         emit(SessionEvent::PeerNamed {
             peer: peer.node_id,
@@ -1504,6 +1535,7 @@ where
             path_updates,
             relayed,
             discoveries,
+            members,
         },
         proxy,
         &mut emit,
@@ -1951,6 +1983,9 @@ struct Established {
     relay: Arc<Relay>,
     relayed: tokio::sync::mpsc::Receiver<CarriedPath>,
     discoveries: Discoveries,
+    /// Who the welcome said was in the room, so signaling maintenance starts
+    /// from the membership the join already knows rather than from nothing.
+    members: HashSet<NodeId>,
 }
 
 /// Runs the tunnel until it ends, keeping signaling and the path layer alive
@@ -1983,6 +2018,7 @@ where
                 updates: established.path_updates.clone(),
                 events: room_events,
                 discoveries: established.discoveries.clone(),
+                members: established.members,
             })
             .await;
         }
@@ -2051,6 +2087,9 @@ struct RoomMaintenance {
     /// The peers already being kept, so a pairing for one of them refreshes
     /// its addresses instead of punching over the path that works.
     discoveries: Discoveries,
+    /// Who was in the room at the join, so a reconnect can say who left while
+    /// nobody was listening.
+    members: HashSet<NodeId>,
 }
 
 /// Keeps the guest's room membership alive and its addresses current.
@@ -2068,6 +2107,7 @@ async fn maintain_signal(room: RoomMaintenance) {
         updates,
         events,
         discoveries,
+        mut members,
     } = room;
     let nat = report.nat.clone();
     let mut signal = Some(signal);
@@ -2081,6 +2121,11 @@ async fn maintain_signal(room: RoomMaintenance) {
                 heartbeat = Instant::now() + SIGNAL_IDLE_HEARTBEAT;
                 match message {
                     Ok(ServerMessage::Welcome { peers, .. }) => {
+                        // Whoever left while the socket was down was never
+                        // announced, and the snapshot is the only word of it.
+                        for gone in departed(&mut members, &peers) {
+                            let _ = events.send(SessionEvent::PeerLeftRoom { peer: gone }).await;
+                        }
                         for peer in peers {
                             let _ = events
                                 .send(SessionEvent::PeerNamed {
@@ -2093,12 +2138,17 @@ async fn maintain_signal(room: RoomMaintenance) {
                     // Somebody who arrived after this session did. Without
                     // this they stay a node ID on every display in the room.
                     Ok(ServerMessage::PeerJoined { peer }) => {
+                        members.insert(peer.node_id);
                         let _ = events
                             .send(SessionEvent::PeerNamed {
                                 peer: peer.node_id,
                                 name: peer.display_name,
                             })
                             .await;
+                    }
+                    Ok(ServerMessage::PeerLeft { node_id }) => {
+                        members.remove(&node_id);
+                        let _ = events.send(SessionEvent::PeerLeftRoom { peer: node_id }).await;
                     }
                     Ok(ServerMessage::PunchGo { session, peer, peer_endpoint, start_at }) => {
                         // The host is paired with this guest again every time
@@ -2210,6 +2260,26 @@ mod tests {
         }
     }
 
+    /// Somebody who leaves while this side's socket is down is announced to a
+    /// socket that has already gone. The next snapshot is the only word of it,
+    /// and without reading it that way a display keeps a row for a player who
+    /// is not in the room and never will be again.
+    #[test]
+    fn a_fresh_snapshot_names_whoever_left_unannounced() {
+        let stayed = crate::identity::Identity::generate().unwrap().node_id();
+        let left = crate::identity::Identity::generate().unwrap().node_id();
+        let arrived = crate::identity::Identity::generate().unwrap().node_id();
+        let mut members: HashSet<NodeId> = [stayed, left].into_iter().collect();
+
+        let snapshot = vec![peer_named(stayed), peer_named(arrived)];
+        assert_eq!(departed(&mut members, &snapshot), vec![left]);
+        assert_eq!(members, [stayed, arrived].into_iter().collect());
+
+        // The snapshot has replaced what came before, so seeing it again says
+        // nothing new.
+        assert!(departed(&mut members, &snapshot).is_empty());
+    }
+
     /// A peer that republishes is asking to be found at new addresses, not to
     /// have the working path pulled apart. Punching again would take its probe
     /// stream from the layer holding the connection up, and a punch that then
@@ -2292,6 +2362,16 @@ mod tests {
             protocol: portmap::Protocol::Upnp,
         };
         assert!(!describes_the_same_network(&after, &before));
+    }
+
+    fn peer_named(node_id: NodeId) -> Peer {
+        Peer {
+            node_id,
+            role: "guest".to_owned(),
+            display_name: "CopperVale".to_owned(),
+            endpoint: None,
+            forward_capable: false,
+        }
     }
 
     fn peer(role: &str) -> Peer {

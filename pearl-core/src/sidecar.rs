@@ -486,6 +486,11 @@ fn session_event_json(event: &SessionEvent) -> Value {
         SessionEvent::PeerNamed { peer, name } => json!({
             "event": "peer_named", "peer": peer.to_string(), "name": name,
         }),
+        // About the room, not about a connection: a launcher that draws a
+        // player list wants this, and one that draws connections does not.
+        SessionEvent::PeerLeftRoom { peer } => json!({
+            "event": "peer_left_room", "peer": peer.to_string(),
+        }),
         // A launcher can show the same waiting a terminal does, rather than a
         // spinner over twenty seconds of nothing.
         SessionEvent::PunchProgress { peer, stage } => json!({

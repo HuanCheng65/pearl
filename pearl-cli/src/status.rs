@@ -145,6 +145,13 @@ impl Step {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
+    /// In the room, with nothing between this machine and them yet.
+    ///
+    /// For a host this is the moment between a guest saying hello and its
+    /// punch starting. For a guest it is the whole session for every player
+    /// but the host: the room is a star, so nobody else is ever punched, and
+    /// until now the panel answered "who else is here" with silence.
+    InRoom,
     Connecting,
     /// A path is up. Whether a game tunnel runs over it is a separate
     /// question: a player who is only carrying somebody else's packets never
@@ -175,7 +182,9 @@ impl Player {
         Self {
             name: None,
             since: Instant::now(),
-            phase: Phase::Connecting,
+            // Everyone starts as somebody who is merely here. What this
+            // machine is doing about them, if anything, follows.
+            phase: Phase::InRoom,
             path: None,
             rtt: Duration::ZERO,
             carrier: None,
@@ -200,6 +209,17 @@ impl Player {
         if self.phase == Phase::Interrupted {
             self.phase = Phase::Connected;
         }
+    }
+
+    /// Whether this row exists only because the service listed them.
+    ///
+    /// If it does, the service dropping them from the room is the whole story
+    /// and the row goes with it. If anything else is known about them — a path
+    /// being punched, a connection, a connection that ended — that came from
+    /// watching the network directly, and signaling has no say in it: a player
+    /// whose WebSocket dropped is still playing.
+    fn only_a_room_member(&self) -> bool {
+        self.phase == Phase::InRoom
     }
 
     /// Whether the steps are still worth the room they take.
@@ -324,8 +344,15 @@ impl Plain {
         if matches!(event, SessionEvent::PunchProgress { .. }) {
             return;
         }
+        // Naming somebody is also the only word a guest gets about the players
+        // it has no connection to, so it is worth a line — but only the first
+        // time. Every signaling reconnect renames the whole room, and a
+        // transcript that said so each time would be reporting its own
+        // plumbing.
         if let SessionEvent::PeerNamed { peer, name } = &event {
-            self.names.insert(*peer, name.clone());
+            if self.names.insert(*peer, name.clone()).is_none() {
+                println!("in the room {name}");
+            }
             return;
         }
         for line in describe(&event, &|peer| self.who(peer)) {
@@ -448,9 +475,14 @@ impl Live {
             }
             SessionEvent::PeerNamed { peer, name } => {
                 self.names.insert(peer, name.clone());
-                if let Some(index) = self.players.iter().position(|(id, _)| *id == peer) {
-                    self.players[index].1.name = Some(name);
-                }
+                // Creates the row if this is the first word of them. Being in
+                // the room is worth a line of its own; a guest has no other
+                // reason to ever hear about the other players.
+                self.player(peer).name = Some(name);
+            }
+            SessionEvent::PeerLeftRoom { peer } => {
+                self.players
+                    .retain(|(id, player)| *id != peer || !player.only_a_room_member());
             }
             SessionEvent::WaitingForPeer => {}
             SessionEvent::Punching { peer, .. } => {
@@ -486,7 +518,7 @@ impl Live {
                 let player = self.player(peer);
                 player.path = Some(path);
                 player.rtt = rtt;
-                if player.phase == Phase::Connecting {
+                if matches!(player.phase, Phase::InRoom | Phase::Connecting) {
                     player.phase = Phase::Reachable;
                 }
                 player.recovered();
@@ -770,6 +802,7 @@ fn field(label: &str, value: &str, style: Style) -> Line<'static> {
 
 fn state_style(phase: Phase) -> Style {
     match phase {
+        Phase::InRoom => Style::new().fg(Color::DarkGray),
         Phase::Connected => Style::new().fg(Color::Green),
         Phase::Reachable => Style::new().fg(Color::Cyan),
         Phase::Connecting => Style::new().fg(Color::Yellow),
@@ -782,6 +815,16 @@ fn state_style(phase: Phase) -> Style {
 /// The state and the one thing worth saying about it.
 fn summary(player: &Player) -> (String, String) {
     match player.phase {
+        // No path of our own to them, and none wanted: in a star room a guest
+        // reaches the host and nobody else. What they are doing about the host
+        // is their business, and this machine cannot see it.
+        Phase::InRoom => (
+            match player.carrying {
+                true => "carrying".to_owned(),
+                false => "in the room".to_owned(),
+            },
+            String::new(),
+        ),
         Phase::Connected => (
             "connected".to_owned(),
             match (player.path, player.carrier.is_some()) {
@@ -947,6 +990,9 @@ fn describe(event: &SessionEvent, who: &dyn Fn(NodeId) -> String) -> Vec<String>
                 "room locked after {wrong_passwords} wrong invitations"
             )]
         }
+        SessionEvent::PeerLeftRoom { peer } => {
+            vec![format!("left room   {}", who(*peer))]
+        }
         SessionEvent::PeerNamed { .. }
         | SessionEvent::PunchProgress { .. }
         | SessionEvent::Forwarding { .. }
@@ -1002,6 +1048,33 @@ mod tests {
             player.phase = phase;
             player.recovered();
             assert_eq!(player.phase, phase);
+        }
+    }
+
+    /// A guest punches the host and nobody else, so every other player in the
+    /// room is known by name and by nothing else. That is still worth a row —
+    /// "who else is in here" is the question a lobby answers — and losing the
+    /// room is the only thing that can retire it.
+    #[test]
+    fn a_player_known_only_from_the_room_is_shown_and_dropped_with_the_room() {
+        let member = Player::new();
+        assert_eq!(member.phase, Phase::InRoom);
+        assert_eq!(summary(&member).0, "in the room");
+        assert!(member.only_a_room_member());
+
+        // Signaling drops constantly and the room forgets a member the moment
+        // its socket goes. The connection does not go with it.
+        for phase in [
+            Phase::Connecting,
+            Phase::Reachable,
+            Phase::Connected,
+            Phase::Interrupted,
+            Phase::NoRoute,
+            Phase::Gone,
+        ] {
+            let mut player = Player::new();
+            player.phase = phase;
+            assert!(!player.only_a_room_member(), "{phase:?} was thrown away");
         }
     }
 
