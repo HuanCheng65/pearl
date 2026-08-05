@@ -517,8 +517,7 @@ where
     let mut clients: std::collections::HashMap<NodeId, Arc<RelayClient>> =
         std::collections::HashMap::new();
     let (relay_paths, mut relayed) = tokio::sync::mpsc::channel::<CarriedPath>(PATH_UPDATE_QUEUE);
-    let mut discoveries: std::collections::HashMap<NodeId, tokio::sync::mpsc::Sender<Discovered>> =
-        std::collections::HashMap::new();
+    let discoveries = Discoveries::default();
     // Who carries whom, so a path report can name the player rather than
     // saying only that something in the middle is involved.
     let mut carriers: std::collections::HashMap<NodeId, NodeId> = std::collections::HashMap::new();
@@ -549,6 +548,12 @@ where
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
                             .insert(peer);
+                        // Already reachable: this is the peer's new addresses,
+                        // not a reason to take apart the path that works.
+                        if refresh_paths(&discoveries, peer, &peer_endpoint.candidates) {
+                            tracing::debug!(%peer, "a connected player republished its addresses; handing them to the path layer");
+                            continue;
+                        }
                         emit(SessionEvent::Punching { peer, session: punch_session.clone() });
                         punching.insert(peer);
                         punches.spawn(punch_task(
@@ -639,7 +644,13 @@ where
                     }
                     Err(error) => {
                         let detail = format!("{error:#}");
-                        session.socket.detach_peer(report.peer);
+                        // Not for a guest that is already playing. Detaching
+                        // takes away the address its QUIC connection is built
+                        // on, so a punch that raced a connection into place
+                        // would end it on the spot.
+                        if !connections.contains_key(&report.peer) {
+                            session.socket.detach_peer(report.peer);
+                        }
                         emit(SessionEvent::PathFailed { peer: report.peer, detail: detail.clone() });
                         report_path(&mut signal, report.peer, None, None, Some(&detail)).await;
                     }
@@ -656,7 +667,7 @@ where
                             local: session.identity.node_id(),
                             carried,
                         },
-                        &mut discoveries,
+                        &discoveries,
                         &mut paths,
                         &path_updates,
                     )
@@ -705,7 +716,7 @@ where
                         local: session.identity.node_id(),
                         carried,
                     },
-                    &mut discoveries,
+                    &discoveries,
                     &mut paths,
                     &path_updates,
                 )
@@ -784,7 +795,7 @@ where
                 if let Some(client) = clients.remove(&exit.peer) {
                     client.close();
                 }
-                discoveries.remove(&exit.peer);
+                discoveries.remove(exit.peer);
                 // The peer keeps its virtual address: a guest that comes back
                 // punches again, and holding the address costs nothing.
                 session.socket.clear_path(exit.peer);
@@ -887,7 +898,7 @@ struct RelayedPath<'a> {
 /// the other end is already sending.
 async fn adopt_relayed_path(
     found: RelayedPath<'_>,
-    discoveries: &mut std::collections::HashMap<NodeId, tokio::sync::mpsc::Sender<Discovered>>,
+    discoveries: &Discoveries,
     paths: &mut JoinSet<()>,
     updates: &tokio::sync::mpsc::Sender<(NodeId, PathUpdate)>,
 ) -> bool {
@@ -895,12 +906,9 @@ async fn adopt_relayed_path(
         addr: found.carried.address,
         kind: PathKind::Via,
     };
-    if let Some(sender) = discoveries.get(&found.carried.peer) {
-        if sender.send(discovered).await.is_ok() {
-            return true;
-        }
-        // The path task is gone; fall through and start a new one.
-        discoveries.remove(&found.carried.peer);
+    // A live path layer takes it; otherwise fall through and start one.
+    if discoveries.offer(found.carried.peer, [discovered]) {
+        return true;
     }
 
     found.socket.attach_peer(found.carried.peer);
@@ -925,6 +933,92 @@ async fn adopt_relayed_path(
         discovered: receiver,
     }));
     true
+}
+
+/// Hands a peer's freshly published addresses to the path layer already
+/// keeping it, and says whether one was there to take them.
+///
+/// The service pairs two members again whenever either republishes its
+/// endpoint, which a carrier NAT moving a public port makes routine — every
+/// ten minutes, in the field logs this comes from. Punching on that is worse
+/// than useless once a path is up: the punch takes the peer's probe stream,
+/// which ends the path layer holding the connection together, and if the punch
+/// then fails nothing is left. Nobody answers the peer's heartbeats and nobody
+/// sends any, so the peer watches every path die and drops the connection —
+/// while this side, having been told nothing, goes on showing it as connected.
+///
+/// New addresses are what the path layer is for. It probes them, keeps what
+/// answers, and switches only if one proves better than the path in use.
+fn refresh_paths(
+    discoveries: &Discoveries,
+    peer: NodeId,
+    candidates: &[crate::probe::Candidate],
+) -> bool {
+    discoveries.offer(
+        peer,
+        candidates.iter().map(|candidate| Discovered {
+            addr: candidate.addr,
+            kind: punch::path_for_candidate(candidate),
+        }),
+    )
+}
+
+/// The path layers running right now, and the way to reach them.
+///
+/// A peer with an entry here has something keeping its connection alive:
+/// answering its heartbeats, sending its own, and moving its traffic when a
+/// path fails. Handing that layer an address is therefore both how a newly
+/// found path gets tried and how the rest of the session asks whether the peer
+/// is already being kept — the two questions have the same answer.
+///
+/// Shared, because signaling maintenance runs in its own future and is where a
+/// peer's republished addresses arrive, while the session loop is where a
+/// carried one does. Both have to see the same set or they undo each other.
+#[derive(Clone, Default)]
+struct Discoveries(
+    Arc<Mutex<std::collections::HashMap<NodeId, tokio::sync::mpsc::Sender<Discovered>>>>,
+);
+
+impl Discoveries {
+    fn insert(&self, peer: NodeId, sender: tokio::sync::mpsc::Sender<Discovered>) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(peer, sender);
+    }
+
+    fn remove(&self, peer: NodeId) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&peer);
+    }
+
+    /// Offers addresses to the layer keeping `peer`, and says whether there
+    /// was one.
+    ///
+    /// A full queue still counts: the layer is there and reading, and an
+    /// address it is a moment late in hearing about is nothing like no layer
+    /// at all. Never blocks, so the caller can be a `select!` arm.
+    fn offer(&self, peer: NodeId, paths: impl IntoIterator<Item = Discovered>) -> bool {
+        use tokio::sync::mpsc::error::TrySendError;
+
+        let mut layers = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(sender) = layers.get(&peer) else {
+            return false;
+        };
+        if sender.is_closed() {
+            layers.remove(&peer);
+            return false;
+        }
+        for path in paths {
+            if let Err(TrySendError::Closed(_)) = sender.try_send(path) {
+                layers.remove(&peer);
+                return false;
+            }
+        }
+        true
+    }
 }
 
 /// Turns one path-layer update into session events.
@@ -1344,6 +1438,10 @@ where
             }
         }
     };
+    // Registered before the layer starts, so a pairing that arrives while the
+    // QUIC handshake is still running finds it rather than punching over it.
+    let discoveries = Discoveries::default();
+    discoveries.insert(peer, found);
     let path_task = tokio::spawn(path::maintain(path::PathTask {
         socket: socket.clone(),
         probes,
@@ -1405,7 +1503,7 @@ where
             paths: path_reports,
             path_updates,
             relayed,
-            discoveries: std::iter::once((peer, found)).collect(),
+            discoveries,
         },
         proxy,
         &mut emit,
@@ -1852,7 +1950,7 @@ struct Established {
     /// shown while it carries it.
     relay: Arc<Relay>,
     relayed: tokio::sync::mpsc::Receiver<CarriedPath>,
-    discoveries: std::collections::HashMap<NodeId, tokio::sync::mpsc::Sender<Discovered>>,
+    discoveries: Discoveries,
 }
 
 /// Runs the tunnel until it ends, keeping signaling and the path layer alive
@@ -1876,15 +1974,16 @@ where
     // from polling a future that has already finished.
     let maintenance = async {
         if let Some(signal) = established.signal {
-            maintain_signal(
+            maintain_signal(RoomMaintenance {
                 signal,
-                established.socket.clone(),
-                established.probe,
-                established.local,
-                established.report,
-                established.path_updates.clone(),
-                room_events,
-            )
+                socket: established.socket.clone(),
+                probe_options: established.probe,
+                local: established.local,
+                report: established.report,
+                updates: established.path_updates.clone(),
+                events: room_events,
+                discoveries: established.discoveries.clone(),
+            })
             .await;
         }
         std::future::pending::<()>().await
@@ -1920,7 +2019,7 @@ where
                         local: established.local,
                         carried,
                     },
-                    &mut established.discoveries,
+                    &established.discoveries,
                     &mut paths,
                     &established.path_updates,
                 )
@@ -1940,12 +2039,8 @@ where
     }
 }
 
-/// Keeps the guest's room membership alive and its addresses current.
-///
-/// It also answers pairings. A player who cannot reach the host asks the
-/// service to pair them with this machine, and both sides have to punch: one
-/// side sending alone opens no mapping the other can use.
-async fn maintain_signal(
+/// Everything a guest's room membership outlives its join with.
+struct RoomMaintenance {
     signal: SignalSession,
     socket: Arc<MagicSocket>,
     probe_options: ProbeOptions,
@@ -1953,7 +2048,27 @@ async fn maintain_signal(
     report: ProbeReport,
     updates: tokio::sync::mpsc::Sender<(NodeId, PathUpdate)>,
     events: tokio::sync::mpsc::Sender<SessionEvent>,
-) {
+    /// The peers already being kept, so a pairing for one of them refreshes
+    /// its addresses instead of punching over the path that works.
+    discoveries: Discoveries,
+}
+
+/// Keeps the guest's room membership alive and its addresses current.
+///
+/// It also answers pairings. A player who cannot reach the host asks the
+/// service to pair them with this machine, and both sides have to punch: one
+/// side sending alone opens no mapping the other can use.
+async fn maintain_signal(room: RoomMaintenance) {
+    let RoomMaintenance {
+        signal,
+        socket,
+        probe_options,
+        local,
+        report,
+        updates,
+        events,
+        discoveries,
+    } = room;
     let nat = report.nat.clone();
     let mut signal = Some(signal);
     let mut addresses = AddressWatch::new(socket.clone(), probe_options, report).await;
@@ -1986,6 +2101,14 @@ async fn maintain_signal(
                             .await;
                     }
                     Ok(ServerMessage::PunchGo { session, peer, peer_endpoint, start_at }) => {
+                        // The host is paired with this guest again every time
+                        // either of them republishes, which behind a carrier
+                        // NAT is every few minutes. Punching a peer that is
+                        // already reachable ends the path layer holding it.
+                        if refresh_paths(&discoveries, peer, &peer_endpoint.candidates) {
+                            tracing::debug!(%peer, "a connected player republished its addresses; handing them to the path layer");
+                            continue;
+                        }
                         tracing::info!(%peer, "another player wants to be carried; punching back");
                         socket.attach_peer(peer);
                         punches.spawn(punch_task(
@@ -2016,8 +2139,12 @@ async fn maintain_signal(
                     // nothing would point this side's traffic at the peer, and
                     // the connection it is about to open would go unanswered.
                     Ok(outcome) => {
-                        let (_found, discovered) =
+                        // Kept, not dropped: this is how the peer's later
+                        // addresses reach the layer about to keep it, and how
+                        // the next pairing knows not to punch again.
+                        let (found, discovered) =
                             tokio::sync::mpsc::channel(PATH_DISCOVERY_QUEUE);
+                        discoveries.insert(report.peer, found);
                         legs.spawn(path::maintain(path::PathTask {
                             socket: socket.clone(),
                             probes: report.probes,
@@ -2081,6 +2208,41 @@ mod tests {
             kind,
             addr: addr.parse().unwrap(),
         }
+    }
+
+    /// A peer that republishes is asking to be found at new addresses, not to
+    /// have the working path pulled apart. Punching again would take its probe
+    /// stream from the layer holding the connection up, and a punch that then
+    /// fails leaves nobody answering its heartbeats: the peer drops the
+    /// connection while this side still shows it as connected.
+    #[tokio::test]
+    async fn a_peer_that_is_already_kept_gets_addresses_rather_than_a_punch() {
+        let peer = crate::identity::Identity::generate().unwrap().node_id();
+        let discoveries = Discoveries::default();
+        let candidates = vec![
+            candidate(probe::CandidateKind::Stun, "203.0.113.8:41000"),
+            candidate(probe::CandidateKind::Lan, "192.168.1.4:25585"),
+        ];
+
+        // Nobody is keeping this peer, so the pairing has to be punched.
+        assert!(!refresh_paths(&discoveries, peer, &candidates));
+
+        let (found, mut discovered) = tokio::sync::mpsc::channel(PATH_DISCOVERY_QUEUE);
+        discoveries.insert(peer, found);
+        assert!(refresh_paths(&discoveries, peer, &candidates));
+        let offered = std::iter::from_fn(|| discovered.try_recv().ok())
+            .map(|path| path.addr)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            offered,
+            candidates.iter().map(|c| c.addr).collect::<Vec<_>>(),
+            "the path layer was not told where the peer moved to",
+        );
+
+        // The layer ended: whatever kept the peer is gone, and the next
+        // pairing is a real one again.
+        drop(discovered);
+        assert!(!refresh_paths(&discoveries, peer, &candidates));
     }
 
     #[test]

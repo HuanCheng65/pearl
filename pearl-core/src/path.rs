@@ -39,6 +39,15 @@ use crate::punch::{PathKind, PunchOutcome, path_for_candidate};
 /// reason: anyone who reaches the port can send a probe frame.
 const MAX_LEARNED_PATHS: usize = 16;
 
+/// How many addresses a peer may add by publishing new ones.
+///
+/// The same bound for the same reason, one step further out: a peer behind a
+/// carrier NAT republishes a fresh public port every few minutes for as long
+/// as the session lasts, and each one arrives here. Every address in the set
+/// is probed whenever the path in use falters, so an unbounded set turns a
+/// long session into a slower and slower recovery.
+const MAX_DISCOVERED_PATHS: usize = 16;
+
 #[derive(Debug, Clone)]
 pub struct PathConfig {
     /// How often the path in use is pinged.
@@ -247,6 +256,7 @@ pub async fn maintain(task: PathTask) {
     let mut explore_until = started + config.explore_for;
     let mut lost_since: Option<Instant> = None;
     let mut learned = 0;
+    let mut adopted = 0;
     let prober = Prober {
         socket: &socket,
         local,
@@ -317,9 +327,12 @@ pub async fn maintain(task: PathTask) {
                 receive(&prober, inbound, &mut paths, &mut sent, &mut learned).await;
             }
             Some(found) = discovered.recv() => {
-                if !paths.iter().any(|path| path.addr == found.addr) {
+                if !paths.iter().any(|path| path.addr == found.addr)
+                    && adopted < MAX_DISCOVERED_PATHS
+                {
                     tracing::info!(%peer, addr = %found.addr, kind = ?found.kind, "a new path to try");
                     paths.push(Path::new(found.addr, found.kind, Instant::now()));
+                    adopted += 1;
                     // Something changed about the network, so look again at
                     // everything rather than only at the newcomer.
                     explore_until = Instant::now() + config.explore_for;
