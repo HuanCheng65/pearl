@@ -18,6 +18,10 @@
    * 看到一眼，改一行 CSS 的代价就变成了十秒。只有假后端认这个参数，真后端
    * 那边连读都不读，所以它进不了打包出去的行为里。
    */
+  // 上次用的名字。读它是异步的，所以那个输入框会有一帧是默认值——比等一个
+  // 空白窗口好，而且没有记住过名字时那一帧就是最终状态。
+  void session.loadName()
+
   if (session.backendKind === 'demo') {
     const wanted = new URLSearchParams(location.search).get('demo')
     if (wanted === 'host') session.host('Steve')

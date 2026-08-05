@@ -47,6 +47,35 @@ The room service it talks to by default is `https://pearl.huanchengfly.top`.
 PEARL_SIGNAL=http://127.0.0.1:8787 pnpm tauri dev
 ```
 
+## The window has no system frame
+
+An opaque titlebar strip above a full-bleed background is a line drawn across
+the middle of the picture, which is the first thing "启动器是画框" loses. So
+the top row of the interface *is* the titlebar: it drags the window, it
+double-clicks to maximise, and it is where the window buttons live.
+
+How those buttons are drawn is decided per platform, because the platforms
+disagree about who draws them:
+
+- **macOS** keeps its own. `titleBarStyle: "Overlay"` with `hiddenTitle` makes
+  the titlebar transparent and lets the native traffic lights float over the
+  artwork. Drawing our own would lose their hover glyphs, the full-screen menu
+  on a long press, and every accessibility affordance attached to them — three
+  circles that look right and behave wrong.
+- **Windows and Linux** get ours, in `WindowChrome.svelte`, at the platform's
+  metrics: 46×32 hit areas, minimise / maximise / close left to right, close
+  turning red on hover. Those facts are muscle memory and none of them are
+  ours to restyle. What is ours is the glass, the stroke weight and the
+  transition.
+
+`tauri.macos.conf.json` repeats the whole window object rather than overriding
+one field of it, because a platform config file replaces arrays instead of
+merging their elements.
+
+Two costs of a frameless window on Windows worth knowing: hovering the maximise
+button no longer offers Snap Layouts, and the resize border comes from Tauri
+rather than from the system. `Win`-key snapping is unaffected.
+
 ## Why the crate is not in the root workspace
 
 Building `src-tauri` needs those WebView libraries. As a workspace member it

@@ -12,7 +12,6 @@
   import { session } from '../lib/session.svelte'
   import PeerCard from './PeerCard.svelte'
 
-  let name = $state('玩家')
   let inviteInput = $state('')
   let copied = $state<string | null>(null)
 
@@ -44,13 +43,13 @@
       </p>
 
       <div class="actions">
-        <button class="primary" onclick={() => session.host(name)}>开一个房间</button>
+        <button class="primary" onclick={() => session.host(session.name)}>开一个房间</button>
 
         <form
           class="joiner"
           onsubmit={(e) => {
             e.preventDefault()
-            if (inviteInput.trim()) session.join(inviteInput.trim(), name)
+            if (inviteInput.trim()) session.join(inviteInput.trim(), session.name)
           }}
         >
           <input
@@ -64,9 +63,16 @@
         </form>
       </div>
 
+      <!-- 离开输入框就记住。不做保存按钮：一个字段的表单不值得一个按钮。 -->
       <label class="who">
         <span>你的名字</span>
-        <input class="selectable" bind:value={name} maxlength="24" spellcheck="false" />
+        <input
+          class="selectable"
+          bind:value={session.name}
+          onblur={() => session.rememberName()}
+          maxlength="24"
+          spellcheck="false"
+        />
       </label>
     </div>
   {:else if session.mode === 'hosting'}

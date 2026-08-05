@@ -18,6 +18,7 @@ use pearl_core::probe::{self, ProbeOptions};
 use pearl_core::session::{
     self, HostOptions, JoinOptions, MinecraftSource, SessionEvent, SessionOptions,
 };
+use pearl_core::settings::{self, Settings};
 use pearl_core::sidecar::session_event_json;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::Mutex;
@@ -64,11 +65,15 @@ fn signal_base() -> String {
 }
 
 fn options(name: String) -> Result<SessionOptions, String> {
-    let display_name = name.trim().to_owned();
-    // The same bound the room service enforces. Checking it here means the
-    // interface can say so before a room is created rather than after.
-    if !(1..=48).contains(&display_name.encode_utf16().count()) {
-        return Err("名字需要 1 到 48 个字".to_owned());
+    // The same check the command line and the sidecar make, so the three of
+    // them reject the same names, and reject them before a room is created
+    // rather than after.
+    let display_name = settings::validate_display_name(&name).map_err(|error| error.to_string())?;
+    // The name a session was actually started with is the one worth
+    // remembering. Failing to write it is not a reason to refuse the session:
+    // the player would lose the room over a settings file.
+    if let Err(error) = Settings::remember_display_name(&display_name) {
+        tracing::debug!("could not remember the display name: {error:#}");
     }
     Ok(SessionOptions {
         signal_base: signal_base(),
@@ -177,6 +182,24 @@ async fn stop(sessions: State<'_, Sessions>) -> Result<(), String> {
     Ok(())
 }
 
+/// The name this machine last went by, if it has ever gone by one.
+#[tauri::command]
+fn remembered_name() -> Option<String> {
+    Settings::load().display_name
+}
+
+/// Remembers a name the player typed without starting a session with it.
+///
+/// Starting one remembers it too, but a name typed and then thought better of
+/// should still be there tomorrow — losing it because the room was never opened
+/// would make the field feel like it forgets at random.
+#[tauri::command]
+fn remember_name(name: String) -> Result<(), String> {
+    Settings::remember_display_name(&name)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run_app() {
     tracing_subscriber::fmt()
@@ -190,7 +213,13 @@ pub fn run_app() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .manage(Sessions::default())
-        .invoke_handler(tauri::generate_handler![host, join, stop])
+        .invoke_handler(tauri::generate_handler![
+            host,
+            join,
+            stop,
+            remembered_name,
+            remember_name
+        ])
         .on_window_event(|window, event| {
             // Closing the window ends the session with it. A tunnel that
             // outlived its interface would keep a world open with nothing on

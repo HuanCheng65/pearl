@@ -1,11 +1,16 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "What the interface is allowed to ask of the system. Kept to the two things it actually does: put an address on the clipboard, and open a link in the browser.",
+  "description": "What the interface is allowed to ask of the system: put an address on the clipboard, open a link in the browser, and work its own window, which it has to because the window has no system frame to work it with.",
   "windows": ["main"],
   "permissions": [
     "core:default",
     "opener:default",
-    "clipboard-manager:allow-write-text"
+    "clipboard-manager:allow-write-text",
+    "core:window:allow-start-dragging",
+    "core:window:allow-minimize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-is-maximized",
+    "core:window:allow-close"
   ]
 }

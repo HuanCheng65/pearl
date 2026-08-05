@@ -7,6 +7,7 @@
  * QUIC、不知道信令、不知道打洞。
  */
 
+import { isTauri } from './platform'
 import type { SessionEvent } from './types'
 
 export interface Backend {
@@ -15,9 +16,10 @@ export interface Backend {
   join(invite: string, name: string): Promise<void>
   stop(): Promise<void>
   subscribe(listener: (event: SessionEvent) => void): () => void
+  /** The name this machine last went by, if it has ever gone by one. */
+  rememberedName(): Promise<string | null>
+  rememberName(name: string): Promise<void>
 }
-
-const isTauri = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 
 class TauriBackend implements Backend {
   readonly kind = 'tauri' as const
@@ -33,9 +35,23 @@ class TauriBackend implements Backend {
     )
   }
 
-  async #invoke(command: string, args?: Record<string, unknown>) {
+  async #invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
     const { invoke } = await import('@tauri-apps/api/core')
-    await invoke(command, args)
+    return invoke<T>(command, args)
+  }
+
+  /**
+   * 名字存在配置目录里，和身份密钥、控制 token 放在一起——不是存在 WebView 的
+   * 本地存储里。理由在 pearl-core/src/settings.rs 的模块注释里：一台机器应该
+   * 只有一个名字，命令行、sidecar 和界面问的是同一个地方；而 WebView 的存储
+   * 会被跟 Pearl 无关的事情清掉。
+   */
+  async rememberedName() {
+    return (await this.#invoke<string | null>('remembered_name')) ?? null
+  }
+
+  async rememberName(name: string) {
+    await this.#invoke('remember_name', { name })
   }
 
   async host(name: string) {
@@ -142,6 +158,15 @@ class DemoBackend implements Backend {
     this.#listeners.add(listener)
     return () => this.#listeners.delete(listener)
   }
+
+  // 浏览器里没有配置目录，用 localStorage 顶上。只影响开发时的演示后端。
+  async rememberedName() {
+    return localStorage.getItem('pearl.name')
+  }
+
+  async rememberName(name: string) {
+    localStorage.setItem('pearl.name', name)
+  }
 }
 
-export const backend: Backend = isTauri() ? new TauriBackend() : new DemoBackend()
+export const backend: Backend = isTauri ? new TauriBackend() : new DemoBackend()

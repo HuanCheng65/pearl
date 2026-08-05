@@ -4,13 +4,14 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use pearl_core::invite::Invite;
 use pearl_core::probe::{self, ProbeOptions};
 use pearl_core::session::{
     self, HostOptions, JoinOptions, MinecraftSource, SessionEvent, SessionOptions,
 };
+use pearl_core::settings;
 use pearl_core::sidecar::{self, Sidecar};
 use tracing_subscriber::EnvFilter;
 
@@ -180,14 +181,19 @@ struct SessionArgs {
 
 impl SessionArgs {
     fn into_options(self, default_name: &str) -> Result<SessionOptions> {
+        // The name the interface remembered, when this run did not name one.
+        // A machine that has been given a name should go by it whichever way
+        // Pearl is started; `default_name` is only for a machine that never
+        // has been.
+        //
+        // Read but not written: a name passed here is usually a throwaway for
+        // a test — the two ends of one are told apart by being Steve and Alex —
+        // and remembering those would overwrite a real choice made elsewhere.
         let display_name = self
             .name
-            .unwrap_or_else(|| default_name.to_owned())
-            .trim()
-            .to_owned();
-        if !(1..=48).contains(&display_name.encode_utf16().count()) {
-            bail!("display name must contain 1 to 48 characters");
-        }
+            .or_else(|| settings::Settings::load().display_name)
+            .unwrap_or_else(|| default_name.to_owned());
+        let display_name = settings::validate_display_name(&display_name)?;
 
         Ok(SessionOptions {
             signal_base: self.signal,

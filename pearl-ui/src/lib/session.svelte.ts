@@ -24,12 +24,17 @@ export interface Peer {
 
 export type Mode = 'idle' | 'hosting' | 'joining'
 
+/** 没有记住过名字时用的那个。第一次打开的那一屏不能是空的。 */
+const UNNAMED = '玩家'
+
 const PATH_STATES: PathState[] = ['lan', 'direct_ip6', 'mapped', 'punched', 'via']
 export const isConnected = (peer: Peer) =>
   PATH_STATES.includes(peer.state as PathState) || peer.state === 'connected'
 
 class Session {
   mode = $state<Mode>('idle')
+  /** 显示给房间里其他人的名字。记在配置目录里，跨次启动。 */
+  name = $state(UNNAMED)
   /** 房间码，六位数字。 */
   code = $state<string | null>(null)
   invite = $state<string | null>(null)
@@ -143,6 +148,30 @@ class Session {
     this.startedAt = Date.now()
     this.#stop?.()
     this.#stop = backend.subscribe((event) => this.apply(event))
+  }
+
+  /** 读回上次用的名字。没有就保持默认，不算失败。 */
+  async loadName() {
+    const remembered = await backend.rememberedName().catch(() => null)
+    if (remembered?.trim()) this.name = remembered.trim()
+  }
+
+  /**
+   * 记住当前的名字。
+   *
+   * 开房和加入时后端也会记一次——那是名字真正被用出去的时刻。这一条是给「改了
+   * 名字但没开房」的情况：那样的一次输入明天还应该在，因为房间没开就把它丢掉，
+   * 这个输入框会显得记性随机。
+   */
+  async rememberName() {
+    const name = this.name.trim()
+    if (!name) {
+      // 清空不是一个想被记住的状态，把默认值还回去。
+      this.name = UNNAMED
+      return
+    }
+    this.name = name
+    await backend.rememberName(name).catch(() => {})
   }
 
   async host(name: string) {
