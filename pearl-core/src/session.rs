@@ -1160,6 +1160,13 @@ where
             _ = sleep_until(addresses.next_check) => {
                 if addresses.tick() {
                     discoveries.network_changed();
+                    // The signaling connection was dialled from the network
+                    // that just went away; the republish the re-probe is about
+                    // to send must not be written into it. See
+                    // `SignalSession::redial`.
+                    if let Some(client) = signal.as_mut() {
+                        client.redial();
+                    }
                 }
             }
             // The forwarded port moved or lapsed. Peers hold the old address,
@@ -2837,6 +2844,13 @@ async fn maintain_signal(room: RoomMaintenance) {
             _ = sleep_until(addresses.next_check) => {
                 if addresses.tick() {
                     discoveries.network_changed();
+                    // The signaling connection was dialled from the network
+                    // that just went away; the republish the re-probe is about
+                    // to send must not be written into it. See
+                    // `SignalSession::redial`.
+                    if let Some(client) = signal.as_mut() {
+                        client.redial();
+                    }
                 }
             }
             // The forwarded port moved or lapsed. Peers hold the old address,

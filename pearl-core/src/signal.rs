@@ -546,6 +546,33 @@ impl SignalSession {
         self.unanswered_pings = 0;
     }
 
+    /// Hangs up and dials afresh, without waiting for the socket to notice.
+    ///
+    /// For the caller who knows more than the kernel does: this connection was
+    /// dialled from a network that just went away, so everything written into
+    /// it lands in a send buffer the far end will never read — and the writes
+    /// still succeed. Left to itself, the kernel takes a minute or more to
+    /// notice, and that minute falls exactly when it hurts: the address change
+    /// that doomed the connection is the news the republish it swallows was
+    /// carrying, so every peer keeps probing addresses that no longer exist
+    /// while the correction sits in a black hole.
+    ///
+    /// Any dial already in flight went out over the same dead network, so it
+    /// is abandoned too, and the backoff is reset — this is fresh news, not
+    /// another failure of the service. [`Self::next`] sees the missing client
+    /// and reconnects, replaying the published endpoint as always.
+    pub fn redial(&mut self) {
+        if let Some(attempt) = self.attaching.take() {
+            attempt.abort();
+        }
+        if self.client.is_some() {
+            tracing::info!(room = %self.code, "the network changed; redialling signaling");
+        }
+        self.detach();
+        self.backoff = RECONNECT_MIN_BACKOFF;
+        self.retry_at = None;
+    }
+
     /// Tells the room where this machine is, now that there is a room again.
     ///
     /// Read at this moment rather than captured when the reconnect started: a
@@ -823,6 +850,41 @@ mod tests {
         ] {
             assert!(!is_fatal_signal_error(code), "{code} is worth retrying");
         }
+    }
+
+    /// A network change dooms the connection before the kernel notices, and
+    /// any backoff accumulated against the old network is not owed by the new
+    /// one. A redial must drop both, so the next poll dials immediately.
+    #[tokio::test(start_paused = true)]
+    async fn a_redial_hangs_up_and_forgets_the_backoff() {
+        let identity = crate::identity::Identity::generate().unwrap();
+        let mut session = SignalSession {
+            base: "http://127.0.0.1:9".to_owned(),
+            code: "977819".to_owned(),
+            role: SignalRole::Guest,
+            node_id: identity.node_id(),
+            display_name: "test".to_owned(),
+            published: None,
+            unanswered_pings: 0,
+            client: None,
+            backoff: RECONNECT_MAX_BACKOFF,
+            retry_at: Some(Instant::now() + RECONNECT_MAX_BACKOFF),
+            attaching: None,
+        };
+
+        session.redial();
+        assert!(session.client.is_none());
+        assert_eq!(session.backoff, RECONNECT_MIN_BACKOFF);
+        assert_eq!(session.retry_at, None, "the old network's wait was kept");
+
+        // The next poll starts a fresh dial at once: it fails against the
+        // closed port well inside the backoff it would otherwise have waited.
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), session.next())
+                .await
+                .is_err()
+        );
+        assert!(session.backoff > RECONNECT_MIN_BACKOFF, "the dial never ran");
     }
 
     #[test]

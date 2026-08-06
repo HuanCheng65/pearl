@@ -31,7 +31,6 @@ use tokio::time::{Instant, sleep_until, timeout};
 use crate::frame::{FrameKind, ProbeFrame};
 use crate::identity::NodeId;
 use crate::magicsock::{InboundProbe, MagicSocket, ProbeStream};
-use crate::probe::{Candidate, CandidateKind};
 use crate::punch::{PathKind, PunchOutcome, path_for_candidate};
 
 /// How many addresses a peer may add to its own path set by answering from
@@ -47,6 +46,16 @@ const MAX_LEARNED_PATHS: usize = 16;
 /// is probed whenever the path in use falters, so an unbounded set turns a
 /// long session into a slower and slower recovery.
 const MAX_DISCOVERED_PATHS: usize = 16;
+
+/// Stray pongs in a row after which an address is retired.
+///
+/// One misrouted answer can be a network mid-change; three in a row is a
+/// pattern, and it is a pattern that never resolves on its own — a peer with
+/// two addresses answers probes to the unpreferred one from the preferred one
+/// for as long as both exist. Matches the heartbeat-miss tolerance: the path
+/// would be declared dead after this many silent probes anyway, so retiring on
+/// the same count gives up no patience the path was owed.
+const MAX_STRAY_PONGS: u32 = 3;
 
 /// How long a probe may wait for a socket that will not take it yet.
 ///
@@ -189,6 +198,18 @@ struct Path {
     /// is only ever a way back after the path in use has died, never a reason
     /// to leave one that is working. See `settle`.
     learned: bool,
+    /// Pongs in a row that answered this path's probes from a different
+    /// address, reset by any answer that matched.
+    stray_pongs: u32,
+    /// Given up on: everything sent to this address is answered from somewhere
+    /// else, so it is another path's alias — a NAT mapping that stopped
+    /// applying, or the unpreferred one of a peer's two addresses — not a route
+    /// of its own. It can never prove itself, so probing it on the standby
+    /// schedule would go on forever. A retired path is not probed at all; it
+    /// comes back only if the peer announces the address afresh or this
+    /// machine's own network changes, either of which may change how answers
+    /// route.
+    retired: bool,
     next_probe: Instant,
 }
 
@@ -202,6 +223,8 @@ impl Path {
             confirmations: 0,
             alive: false,
             learned: false,
+            stray_pongs: 0,
+            retired: false,
             next_probe,
         }
     }
@@ -222,8 +245,19 @@ impl Path {
             None => sample,
         });
         self.misses = 0;
+        self.stray_pongs = 0;
         self.confirmations = self.confirmations.saturating_add(1);
         self.alive = true;
+    }
+
+    /// Gives a retired address another chance, because something about the
+    /// world it was judged in has changed.
+    fn revive(&mut self, now: Instant) {
+        if self.retired {
+            self.retired = false;
+            self.stray_pongs = 0;
+            self.next_probe = now;
+        }
     }
 
     fn record_miss(&mut self, tolerated: u32) {
@@ -393,15 +427,11 @@ pub async fn maintain(task: PathTask) {
             }
             Some(news) = discovered.recv() => match news {
                 PathNews::Found(found) => {
-                    if !paths.iter().any(|path| path.addr == found.addr)
-                        && adopted < MAX_DISCOVERED_PATHS
-                    {
-                        tracing::info!(%peer, addr = %found.addr, kind = ?found.kind, "a new path to try");
-                        paths.push(Path::new(found.addr, found.kind, Instant::now()));
-                        adopted += 1;
+                    let now = Instant::now();
+                    if adopt(peer, &mut paths, &mut adopted, &found, now) {
                         // Something changed about the network, so look again at
                         // everything rather than only at the newcomer.
-                        explore_until = Instant::now() + config.explore_for;
+                        explore_until = now + config.explore_for;
                     }
                 }
                 PathNews::NetworkChanged => {
@@ -409,11 +439,75 @@ pub async fn maintain(task: PathTask) {
                     let now = Instant::now();
                     explore_until = now + config.explore_for;
                     for path in &mut paths {
+                        // Answers route differently on a different network, so
+                        // a retired alias gets its chance back too.
+                        path.revive(now);
                         path.next_probe = now;
                     }
                 }
             }
         }
+    }
+}
+
+/// Folds a discovered candidate into the path set. Says whether anything
+/// changed that is worth reopening the exploration window over.
+///
+/// An address that is already known is not simply dropped: the announcement
+/// may know something the path set only guessed. A learned path's kind came
+/// from the shape of its address alone, and the wrong guess is sticky — the
+/// dedup here used to discard the very candidate carrying the correction, so a
+/// same-subnet address once mislabelled could never outrank the path in use,
+/// however many times the peer said otherwise. The peer vouching for an
+/// address also ends its probation (see `settle` on learned paths), and gives
+/// a retired alias another chance.
+fn adopt(
+    peer: NodeId,
+    paths: &mut Vec<Path>,
+    adopted: &mut usize,
+    found: &Discovered,
+    now: Instant,
+) -> bool {
+    if let Some(path) = paths.iter_mut().find(|path| path.addr == found.addr) {
+        let corrected = found.kind.priority() > path.kind.priority();
+        if corrected {
+            tracing::info!(
+                %peer,
+                addr = %path.addr,
+                was = ?path.kind,
+                kind = ?found.kind,
+                "the peer's announcement corrected a guessed path kind",
+            );
+            path.kind = found.kind;
+        }
+        let revived = path.retired;
+        path.revive(now);
+        path.learned = false;
+        return corrected || revived;
+    }
+    if *adopted >= MAX_DISCOVERED_PATHS {
+        return false;
+    }
+    tracing::info!(%peer, addr = %found.addr, kind = ?found.kind, "a new path to try");
+    paths.push(Path::new(found.addr, found.kind, now));
+    *adopted += 1;
+    true
+}
+
+/// What kind of path a source address the peer never announced looks like.
+///
+/// The shape of the address is all there is to go on. A private or link-local
+/// IPv4 source is a machine on this network — calling it Punched, as this once
+/// did, priced a same-subnet route below a direct IPv6 one, and a guest whose
+/// host walked over to the same Wi-Fi sat on the slower label forever. Any
+/// other IPv4 source arrived through somebody's NAT, which is what Punched
+/// means. The socket is dual-stack, so a v4 source can arrive in v6-mapped
+/// clothes; `to_canonical` undresses it.
+fn learned_kind(source: SocketAddr) -> PathKind {
+    match source.ip().to_canonical() {
+        std::net::IpAddr::V6(_) => PathKind::DirectIpv6,
+        std::net::IpAddr::V4(ip) if ip.is_private() || ip.is_link_local() => PathKind::Lan,
+        std::net::IpAddr::V4(_) => PathKind::Punched,
     }
 }
 
@@ -502,6 +596,12 @@ async fn probe_due(
                 // stays worth acting on when the path in use fails.
                 (false, false) => prober.config.standby_interval,
             };
+        // The schedule moves, the probe is withheld: a retired address would
+        // answer from somewhere else again, and asking forever is what
+        // retirement ended.
+        if path.retired {
+            continue;
+        }
         due.push(index);
     }
     for index in due {
@@ -599,14 +699,7 @@ async fn receive(
             )
             .await;
             if !paths.iter().any(|path| path.addr == source) && *learned < MAX_LEARNED_PATHS {
-                let kind = path_for_candidate(&Candidate {
-                    kind: if source.is_ipv6() {
-                        CandidateKind::Ip6
-                    } else {
-                        CandidateKind::Stun
-                    },
-                    addr: source,
-                });
+                let kind = learned_kind(source);
                 let peer = prober.peer;
                 tracing::debug!(%peer, %source, ?kind, "learned a path the peer never announced");
                 // A tag the peer's key produced is proof this address really
@@ -635,11 +728,24 @@ async fn receive(
             // miss it is.
             let index = outstanding.path;
             if paths[index].addr != source {
-                tracing::debug!(
-                    %source,
-                    probed = %paths[index].addr,
-                    "dropped a pong that came back from somewhere else",
-                );
+                let path = &mut paths[index];
+                path.stray_pongs = path.stray_pongs.saturating_add(1);
+                if path.stray_pongs >= MAX_STRAY_PONGS && !path.retired {
+                    path.retired = true;
+                    path.alive = false;
+                    tracing::info!(
+                        peer = %prober.peer,
+                        addr = %path.addr,
+                        answers_from = %source,
+                        "every answer comes from another address; retiring this one",
+                    );
+                } else {
+                    tracing::debug!(
+                        %source,
+                        probed = %path.addr,
+                        "dropped a pong that came back from somewhere else",
+                    );
+                }
                 return;
             }
             let sample = outstanding.sent_at.elapsed();
@@ -780,6 +886,8 @@ mod tests {
             confirmations: 0,
             alive,
             learned: false,
+            stray_pongs: 0,
+            retired: false,
             next_probe: Instant::now(),
         }
     }
@@ -825,6 +933,106 @@ mod tests {
         };
         receive(&prober, inbound, &mut paths, &mut sent, &mut learned).await;
         assert!(!socket.recognizes(claimed));
+    }
+
+    /// The shape of the address is the only witness for a source the peer
+    /// never announced, and a private IPv4 neighbour must not be priced as a
+    /// hole-punched route: a host that walks onto the guest's own Wi-Fi
+    /// arrives from exactly such an address, and the mislabel kept the
+    /// same-subnet route from ever outranking a direct IPv6 one.
+    #[test]
+    fn a_learned_source_is_classified_by_its_address() {
+        assert_eq!(learned_kind("192.168.1.9:1".parse().unwrap()), PathKind::Lan);
+        assert_eq!(learned_kind("[::ffff:10.0.0.2]:1".parse().unwrap()), PathKind::Lan);
+        assert_eq!(learned_kind("169.254.7.7:1".parse().unwrap()), PathKind::Lan);
+        assert_eq!(learned_kind("203.0.113.9:1".parse().unwrap()), PathKind::Punched);
+        assert_eq!(learned_kind("[2001:db8::1]:1".parse().unwrap()), PathKind::DirectIpv6);
+    }
+
+    /// A learned path's kind is a guess, and the guess used to be sticky: the
+    /// announcement that knew better was thrown away as a duplicate, so the
+    /// wrong label could outlive any number of corrections. An announcement
+    /// upgrades the record; it never downgrades it, and repeating it is not
+    /// news.
+    #[test]
+    fn the_peers_announcement_corrects_a_guessed_kind() {
+        let peer = peer_id();
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 4_300));
+        let now = Instant::now();
+        let mut paths = vec![Path::learned(addr, PathKind::Punched, now)];
+        let mut adopted = 0;
+
+        let news = Discovered {
+            addr,
+            kind: PathKind::Lan,
+        };
+        assert!(adopt(peer, &mut paths, &mut adopted, &news, now));
+        assert_eq!(paths[0].kind, PathKind::Lan);
+        assert!(!paths[0].learned, "announced now, so no longer on probation");
+        assert_eq!(adopted, 0, "a correction is not a new path");
+
+        assert!(!adopt(peer, &mut paths, &mut adopted, &news, now));
+        let worse = Discovered {
+            addr,
+            kind: PathKind::Punched,
+        };
+        assert!(!adopt(peer, &mut paths, &mut adopted, &worse, now));
+        assert_eq!(paths[0].kind, PathKind::Lan);
+    }
+
+    /// A NAT mapping that stopped applying, or the unpreferred of a peer's two
+    /// addresses, answers every probe from somewhere else. Each answer is
+    /// rightly dropped — but the address used to be probed on the standby
+    /// schedule forever. Three strays in a row retire it, and the peer
+    /// announcing the address afresh gives it another chance.
+    #[tokio::test]
+    async fn an_address_that_answers_from_somewhere_else_is_retired() {
+        let socket = socket().await;
+        let (local, peer) = (peer_id(), peer_id());
+        socket.attach_peer(peer);
+        let config = PathConfig::default();
+        let prober = Prober {
+            socket: &socket,
+            local,
+            peer,
+            config: &config,
+        };
+
+        let probed = SocketAddr::from((Ipv4Addr::LOCALHOST, 4_200));
+        let elsewhere = SocketAddr::from((Ipv4Addr::LOCALHOST, 4_201));
+        let mut paths = vec![Path::new(probed, PathKind::DirectIpv6, Instant::now())];
+        let mut sent = HashMap::new();
+        let mut learned = 0;
+
+        for id in 0..u64::from(MAX_STRAY_PONGS) {
+            assert!(!paths[0].retired);
+            sent.insert(
+                id,
+                Outstanding {
+                    path: 0,
+                    sent_at: Instant::now(),
+                    expires_at: Instant::now() + Duration::from_secs(3),
+                },
+            );
+            let pong = ProbeFrame::ping(local, peer, id).pong(peer);
+            let inbound = InboundProbe {
+                source: elsewhere,
+                frame: pong,
+                authenticated: true,
+            };
+            receive(&prober, inbound, &mut paths, &mut sent, &mut learned).await;
+        }
+        assert!(paths[0].retired);
+        assert!(!paths[0].alive);
+
+        let mut adopted = 0;
+        let announced = Discovered {
+            addr: probed,
+            kind: PathKind::DirectIpv6,
+        };
+        assert!(adopt(peer, &mut paths, &mut adopted, &announced, Instant::now()));
+        assert!(!paths[0].retired);
+        assert_eq!(paths[0].stray_pongs, 0);
     }
 
     fn peer_id() -> NodeId {
@@ -1183,6 +1391,8 @@ mod tests {
             confirmations: config.switch_confirmations,
             alive: true,
             learned: false,
+            stray_pongs: 0,
+            retired: false,
             next_probe: Instant::now(),
         }];
         let mut sent = HashMap::new();
