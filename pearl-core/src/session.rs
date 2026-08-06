@@ -1504,7 +1504,67 @@ fn protocol_rejection(detail: anyhow::Error) -> AuthenticationError {
     }
 }
 
+/// How long a failed handshake waits for the path layer to move the peer's
+/// traffic somewhere new before giving up.
+///
+/// Noticing a dead path takes the layer heartbeat × misses plus a probe
+/// timeout — about eighteen seconds — and if nothing is alive to switch to,
+/// recovery re-probes everything for ten more. The handshake that just failed
+/// already sat through fifteen of those seconds, so this only needs to cover
+/// the tail of that schedule, not the whole of it.
+const PATH_SWITCH_WINDOW: Duration = Duration::from_secs(15);
+
+/// How often to look in on the path layer while waiting for that switch.
+const PATH_SWITCH_POLL: Duration = Duration::from_millis(250);
+
+/// Connects to a peer, giving the path layer one chance to redeem a failure.
+///
+/// The dial rides whatever real path currently backs the peer's virtual
+/// address, retransmissions included. The punch proved that path moments ago,
+/// so a handshake that still times out means it died in between — the exact
+/// case the path layer notices on its own clock, which runs a few seconds
+/// behind the handshake deadline. Redialing before traffic has actually moved
+/// would spend another deadline shouting down the same dead route, so the
+/// second attempt waits for the switch.
 async fn connect_authenticated(
+    socket: &Arc<MagicSocket>,
+    endpoint: &quinn::Endpoint,
+    address: SocketAddr,
+    identity: &Identity,
+    password: RoomPassword,
+    expected_peer: NodeId,
+) -> Result<(quinn::Connection, AuthenticatedPeer)> {
+    let error = match connect_once(endpoint, address, identity, password, expected_peer).await {
+        Ok(connected) => return Ok(connected),
+        Err(error) => error,
+    };
+    // Only silence is worth waiting out. A definite answer — a wrong
+    // password, a different member — proves the peer was reached, and no
+    // change of path improves on being refused.
+    if !error
+        .chain()
+        .any(|cause| cause.is::<tokio::time::error::Elapsed>())
+    {
+        return Err(error);
+    }
+
+    let stale = socket.active_path(expected_peer);
+    let deadline = Instant::now() + PATH_SWITCH_WINDOW;
+    while Instant::now() < deadline {
+        sleep(PATH_SWITCH_POLL).await;
+        let current = socket.active_path(expected_peer);
+        if current.is_some() && current != stale {
+            tracing::info!(
+                peer = %expected_peer,
+                "traffic moved off the path the handshake died on; dialing again",
+            );
+            return connect_once(endpoint, address, identity, password, expected_peer).await;
+        }
+    }
+    Err(error)
+}
+
+async fn connect_once(
     endpoint: &quinn::Endpoint,
     address: SocketAddr,
     identity: &Identity,
@@ -1756,8 +1816,8 @@ where
         };
         let carried = async {
             // A direct path that is going to work has almost always answered
-            // by now: the punch settles within a second or so of the first
-            // reply. Asking another player to carry before then would spend
+            // by now: the punch returns the moment one of its probes is
+            // answered. Asking another player to carry before then would spend
             // their bandwidth and a pairing on every join that never needed
             // one. Past that point the punch is into its slow phase and then
             // its guessing phase, where it may still be minutes from giving
@@ -1871,6 +1931,7 @@ where
         discovered,
     }));
     let (connection, authenticated) = connect_authenticated(
+        &socket,
         &endpoint,
         host_addr,
         &identity,
@@ -2125,6 +2186,7 @@ async fn try_relay_through(
     // The same room password: a player who cannot prove they belong here is not
     // one this machine will trust to carry, nor one that will carry for it.
     let (connection, _) = connect_authenticated(
+        search.socket,
         search.endpoint,
         address,
         search.identity,

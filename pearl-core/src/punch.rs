@@ -178,18 +178,6 @@ pub struct PunchConfig {
     pub fast_phase: Duration,
     pub fast_interval: Duration,
     pub slow_interval: Duration,
-    /// How long to keep looking after the best path a peer could possibly
-    /// offer has answered. Nothing better can arrive, so this only exists to
-    /// let a second answer of the same class improve the round trip.
-    pub selection_grace: Duration,
-    /// How long to keep looking after a *worse* path has answered.
-    ///
-    /// Paths do not answer in order of quality: a local network reply can
-    /// easily arrive after an IPv6 one, because the two travel different
-    /// stacks. Settling on the first answer therefore picks by luck rather
-    /// than by quality. This window is what a better class of path gets to
-    /// show up in.
-    pub selection_settle: Duration,
     pub birthday_socket_count: usize,
     pub birthday_guess_count: usize,
     pub birthday_guess_rounds: usize,
@@ -221,8 +209,6 @@ impl Default for PunchConfig {
             fast_phase: Duration::from_secs(2),
             fast_interval: Duration::from_millis(50),
             slow_interval: Duration::from_millis(200),
-            selection_grace: Duration::from_millis(150),
-            selection_settle: Duration::from_millis(1_200),
             birthday_socket_count: 256,
             birthday_guess_count: 256,
             // The two birthday windows only overlap as well as `punch_go`
@@ -330,87 +316,35 @@ struct BestPath {
     source: ProbeSource,
 }
 
-/// Decides when there is nothing left worth waiting for.
+/// One-way evidence: the best address the peer has been heard from while no
+/// probe of ours was ever answered.
 ///
-/// The window depends on what has already answered. Once the best class a
-/// peer could possibly offer has replied, waiting longer cannot improve the
-/// choice and only delays the game; until then, a worse path that answered
-/// first must not be allowed to win by being early.
-#[derive(Debug)]
-struct Selection {
-    best: Option<BestPath>,
-    /// The highest priority any announced candidate could reach.
-    ceiling: u8,
-    deadline: Option<Instant>,
-    grace: Duration,
-    settle: Duration,
-}
+/// A ping that arrives proves the peer's packets reach this machine and
+/// nothing more. The pong sent back may be vanishing into a route that only
+/// works one way — cross-carrier IPv6 does exactly that — so this never
+/// competes with a path a pong has proven: a field run selected an IPv6 path
+/// on the strength of inbound pings alone, and the QUIC handshake spent its
+/// whole deadline in the dead direction while a proven IPv4 path sat unused.
+/// It is what the punch settles for when the entire window ends without a
+/// single answer, which is a real failure mode of its own: another field run
+/// had four pings arrive, every pong sent back was lost, and the peer
+/// connected while this side reported that punching had failed.
+#[derive(Debug, Default)]
+struct Heard(Option<BestPath>);
 
-impl Selection {
-    fn new(candidates: &[Candidate], config: &PunchConfig) -> Self {
-        Self {
-            best: None,
-            ceiling: candidate_ceiling(candidates),
-            deadline: None,
-            grace: config.selection_grace,
-            settle: config.selection_settle,
+impl Heard {
+    fn note(&mut self, candidate: BestPath) {
+        let better = self
+            .0
+            .is_none_or(|current| candidate.path.priority() > current.path.priority());
+        if better {
+            self.0 = Some(candidate);
         }
     }
 
-    /// Widens the ceiling when a peer turns out to have a path it never
-    /// announced, so a learned local address is still worth waiting for.
-    fn note_candidate(&mut self, candidate: &Candidate) {
-        self.ceiling = self.ceiling.max(path_for_candidate(candidate).priority());
+    fn into_fallback(self) -> Option<BestPath> {
+        self.0
     }
-
-    fn record(&mut self, candidate: BestPath) {
-        let improved = self.best.is_none_or(|current| {
-            match candidate.path.priority().cmp(&current.path.priority()) {
-                std::cmp::Ordering::Greater => true,
-                // Nothing separates two paths of a kind but the round trip, and
-                // both of these were measured moments apart in the same window.
-                // This is a single choice rather than a running one, so unlike
-                // the resident path layer there is no flapping to guard against
-                // and no margin to require — and without it the grace window
-                // below waits for an improvement it would then refuse.
-                std::cmp::Ordering::Equal => candidate.rtt < current.rtt,
-                std::cmp::Ordering::Less => false,
-            }
-        });
-        if improved {
-            self.best = Some(candidate);
-        }
-        // A carried path is not something that turned up: it is always there
-        // and it always answers. Letting it start the clock would end the
-        // search a second after a third player appeared, every time, while
-        // the direct attempt it is meant to be a fallback for still had most
-        // of its window left.
-        if candidate.path == PathKind::Via {
-            return;
-        }
-        let settled = self
-            .best
-            .is_some_and(|best| best.path.priority() >= self.ceiling);
-        let window = if settled { self.grace } else { self.settle };
-        let deadline = Instant::now() + window;
-        // A better answer can shorten the wait but never lengthen it.
-        self.deadline = Some(match self.deadline {
-            Some(current) => current.min(deadline),
-            None => deadline,
-        });
-    }
-
-    fn expired(&self, now: Instant) -> bool {
-        self.deadline.is_some_and(|deadline| now >= deadline)
-    }
-}
-
-fn candidate_ceiling(candidates: &[Candidate]) -> u8 {
-    candidates
-        .iter()
-        .map(|candidate| path_for_candidate(candidate).priority())
-        .max()
-        .unwrap_or(0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -557,15 +491,22 @@ pub async fn punch_with_nat(
         local,
         peer,
     };
-    if let Some(best) =
-        direct_window(&mut puncher, &mut candidates, &config, &mut diagnostics).await
+    let mut heard = Heard::default();
+    if let Some(best) = direct_window(
+        &mut puncher,
+        &mut candidates,
+        &config,
+        &mut heard,
+        &mut diagnostics,
+    )
+    .await
     {
         return Ok(outcome(best, &candidates));
     }
 
-    tracing::warn!(%peer, %diagnostics, "direct paths did not answer");
+    tracing::warn!(%peer, %diagnostics, "no direct path was proven inside the window");
     let Some(role) = birthday_role else {
-        return Err(PunchError::Timeout(diagnostics));
+        return settle_for_heard(heard, &candidates, diagnostics);
     };
 
     // One birthday phase at a time, and only the phase — the direct window
@@ -580,22 +521,47 @@ pub async fn punch_with_nat(
         return Err(PunchError::Busy(diagnostics));
     };
 
-    match role {
+    let proven = match role {
         BirthdayRole::Edm => {
-            birthday_edm(&mut puncher, &candidates, &config, &mut diagnostics).await
+            birthday_edm(
+                &mut puncher,
+                &mut candidates,
+                &config,
+                &mut heard,
+                &mut diagnostics,
+            )
+            .await?
         }
         BirthdayRole::Eim => {
-            birthday_eim(&mut puncher, &mut candidates, &config, &mut diagnostics).await
+            birthday_eim(
+                &mut puncher,
+                &mut candidates,
+                &config,
+                &mut heard,
+                &mut diagnostics,
+            )
+            .await
         }
+    };
+    match proven {
+        Some(best) => Ok(outcome(best, &candidates)),
+        None => settle_for_heard(heard, &candidates, diagnostics),
     }
 }
 
-/// Probes every candidate for the full window, and returns the highest
-/// priority path that answered.
+/// Probes every candidate until a pong proves one, and returns it at once.
+///
+/// The first completed round trip ends the window: choosing a *better* path
+/// is the resident path layer's job (DESIGN §5.0), done underneath the QUIC
+/// connection after it exists. Waiting here for a higher class to answer
+/// would keep the player staring at "connecting" over a path that already
+/// works — and, worse, meant trusting whatever ranking this one window could
+/// improvise from partial evidence.
 async fn direct_window(
     puncher: &mut Puncher<'_>,
     candidates: &mut Vec<Candidate>,
     config: &PunchConfig,
+    heard: &mut Heard,
     diagnostics: &mut PunchDiagnostics,
 ) -> Option<BestPath> {
     report(
@@ -612,16 +578,14 @@ async fn direct_window(
     let deadline = started + config.duration;
     let mut next_send = started;
     let mut sent = HashMap::<u64, SentProbe>::new();
-    let mut selection = Selection::new(candidates, config);
     let mut peer_reflexive_count = 0;
 
     loop {
-        let wake_at = selection.deadline.unwrap_or(deadline).min(next_send);
         tokio::select! {
-            _ = sleep_until(wake_at) => {
+            _ = sleep_until(next_send.min(deadline)) => {
                 let now = Instant::now();
-                if selection.expired(now) || now >= deadline {
-                    return selection.best;
+                if now >= deadline {
+                    return None;
                 }
                 if now >= next_send {
                     for candidate in candidates.iter() {
@@ -643,17 +607,20 @@ async fn direct_window(
                 }
             }
             inbound = puncher.probes.recv() => {
-                let Some(inbound) = inbound else { return selection.best };
-                handle_probe(
+                let inbound = inbound?;
+                let proven = handle_probe(
                     puncher,
                     inbound,
                     &mut sent,
-                    &mut selection,
+                    heard,
                     candidates,
                     &mut peer_reflexive_count,
                     diagnostics,
                 )
                 .await;
+                if proven.is_some() {
+                    return proven;
+                }
             }
         }
     }
@@ -671,6 +638,30 @@ fn outcome(best: BestPath, candidates: &[Candidate]) -> PunchOutcome {
         path: best.path,
         rtt: best.rtt,
         candidates: candidates.to_vec(),
+    }
+}
+
+/// What the punch returns when its whole window produced no pong at all.
+///
+/// Only now is one-way evidence worth acting on: the peer may genuinely be
+/// reachable while every answer it sends is being lost, and handing QUIC the
+/// address it was heard from is the one way left to find out. The round trip
+/// is unknown, so it is left at zero for the path layer's first heartbeat to
+/// measure.
+fn settle_for_heard(
+    heard: Heard,
+    candidates: &[Candidate],
+    diagnostics: PunchDiagnostics,
+) -> Result<PunchOutcome, PunchError> {
+    match heard.into_fallback() {
+        Some(best) => {
+            tracing::info!(
+                peer_addr = %best.address,
+                "no probe of ours was answered; taking the address the peer was heard from"
+            );
+            Ok(outcome(best, candidates))
+        }
+        None => Err(PunchError::Timeout(diagnostics)),
     }
 }
 
@@ -698,13 +689,14 @@ fn rounds_in(window: Duration, interval: Duration) -> usize {
 
 async fn birthday_edm(
     puncher: &mut Puncher<'_>,
-    candidates: &[Candidate],
+    candidates: &mut Vec<Candidate>,
     config: &PunchConfig,
+    heard: &mut Heard,
     diagnostics: &mut PunchDiagnostics,
-) -> Result<PunchOutcome, PunchError> {
+) -> Result<Option<BestPath>, PunchError> {
     let targets = stun_ipv4_targets(candidates);
     if targets.is_empty() || config.birthday_socket_count == 0 {
-        return Err(PunchError::Timeout(*diagnostics));
+        return Ok(None);
     }
 
     let mut sockets = Vec::with_capacity(config.birthday_socket_count);
@@ -729,20 +721,30 @@ async fn birthday_edm(
         "opening birthday mappings as the EDM side"
     );
 
-    birthday_edm_with_sockets(puncher, sockets, candidates, &targets, config, diagnostics).await
+    birthday_edm_with_sockets(
+        puncher,
+        sockets,
+        candidates,
+        &targets,
+        config,
+        heard,
+        diagnostics,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn birthday_edm_with_sockets(
     puncher: &mut Puncher<'_>,
     mut sockets: Vec<UdpSocket>,
-    announced: &[Candidate],
+    candidates: &mut Vec<Candidate>,
     targets: &[SocketAddr],
     config: &PunchConfig,
+    heard: &mut Heard,
     diagnostics: &mut PunchDiagnostics,
-) -> Result<PunchOutcome, PunchError> {
+) -> Result<Option<BestPath>, PunchError> {
     if sockets.is_empty() || targets.is_empty() {
-        return Err(PunchError::Timeout(*diagnostics));
+        return Ok(None);
     }
 
     let started = Instant::now();
@@ -750,8 +752,6 @@ async fn birthday_edm_with_sockets(
     let mut sent = HashMap::<u64, SentProbe>::new();
     let mut reciprocal_sources = HashSet::new();
     let mut receive = RoundRobinReceive::default();
-    let mut candidates = announced.to_vec();
-    let mut selection = Selection::new(&candidates, config);
     let mut peer_reflexive_count = 0;
 
     // Every probe of the phase owns an instant, the same shape the guessing
@@ -784,12 +784,11 @@ async fn birthday_edm_with_sockets(
         } else {
             deadline
         };
-        let wake_at = selection.deadline.unwrap_or(deadline).min(pending);
         tokio::select! {
-            _ = sleep_until(wake_at) => {
+            _ = sleep_until(pending.min(deadline)) => {
                 let now = Instant::now();
-                if selection.expired(now) || now >= deadline {
-                    break;
+                if now >= deadline {
+                    return Ok(None);
                 }
                 // Whatever is due goes out, but never more than a batch at a
                 // time: paying a long debt all at once would put back the very
@@ -808,17 +807,20 @@ async fn birthday_edm_with_sockets(
             // The peer may still complete an ordinary path while this side
             // works the mapping problem, so the shared socket stays in play.
             inbound = puncher.probes.recv() => {
-                let Some(inbound) = inbound else { break };
-                handle_probe(
+                let Some(inbound) = inbound else { return Ok(None) };
+                let proven = handle_probe(
                     puncher,
                     inbound,
                     &mut sent,
-                    &mut selection,
-                    &mut candidates,
+                    heard,
+                    candidates,
                     &mut peer_reflexive_count,
                     diagnostics,
                 )
                 .await;
+                if let Some(best) = proven {
+                    return Ok(Some(adopt_if_birthday(puncher, &mut sockets, best)?));
+                }
             }
             received = receive.next(&sockets) => {
                 let (index, length, source) = received?;
@@ -861,34 +863,38 @@ async fn birthday_edm_with_sockets(
                         let Some(probe) = sent.remove(&frame.transaction_id) else {
                             continue;
                         };
-                        selection.record(BestPath {
+                        let best = BestPath {
                             address: source,
                             path: PathKind::Punched,
                             rtt: probe.sent_at.elapsed(),
                             source: probe.source,
-                        });
+                        };
+                        return Ok(Some(adopt_if_birthday(puncher, &mut sockets, best)?));
                     }
                 }
             }
         }
     }
+}
 
-    let Some(best) = selection.best else {
-        return Err(PunchError::Timeout(*diagnostics));
-    };
+/// Moves a winning birthday socket into the magic socket. Only that socket
+/// carries a mapping the peer can reach, so QUIC has to send through it too.
+fn adopt_if_birthday(
+    puncher: &Puncher<'_>,
+    sockets: &mut Vec<UdpSocket>,
+    best: BestPath,
+) -> Result<BestPath, PunchError> {
     if let ProbeSource::Birthday(index) = best.source {
         tracing::info!(
             peer_addr = %best.address,
             rtt_ms = best.rtt.as_millis(),
             "selected a birthday mapping as the EDM side"
         );
-        // Only this socket carries a mapping the peer can reach, so QUIC has
-        // to send through it too.
         puncher
             .socket
             .adopt(sockets.swap_remove(index), best.address)?;
     }
-    Ok(outcome(best, &candidates))
+    Ok(best)
 }
 
 async fn send_birthday_probe(
@@ -986,12 +992,13 @@ async fn birthday_eim(
     puncher: &mut Puncher<'_>,
     candidates: &mut Vec<Candidate>,
     config: &PunchConfig,
+    heard: &mut Heard,
     diagnostics: &mut PunchDiagnostics,
-) -> Result<PunchOutcome, PunchError> {
+) -> Option<BestPath> {
     let peer_ips = stun_ipv4_addresses(candidates);
     if peer_ips.is_empty() || config.birthday_guess_count == 0 || config.birthday_guess_rounds == 0
     {
-        return Err(PunchError::Timeout(*diagnostics));
+        return None;
     }
 
     let guesses: Vec<_> = (0..config.birthday_guess_rounds)
@@ -1010,7 +1017,16 @@ async fn birthday_eim(
         window_ms = window.as_millis(),
         "guessing peer mappings as the EIM side"
     );
-    birthday_eim_paced(puncher, candidates, guesses, window, config, diagnostics).await
+    birthday_eim_paced(
+        puncher,
+        candidates,
+        guesses,
+        window,
+        config,
+        heard,
+        diagnostics,
+    )
+    .await
 }
 
 /// Sends the guesses one at a time, evenly spread across `window`.
@@ -1026,14 +1042,16 @@ async fn birthday_eim(
 /// The total number of guesses and the time they span are unchanged; only the
 /// shape is. Success depends on how many guesses land inside the peer's
 /// window, so trading burst for an even rate costs nothing in probability.
+#[allow(clippy::too_many_arguments)]
 async fn birthday_eim_paced(
     puncher: &mut Puncher<'_>,
     candidates: &mut Vec<Candidate>,
     guesses: Vec<SocketAddr>,
     window: Duration,
     config: &PunchConfig,
+    heard: &mut Heard,
     diagnostics: &mut PunchDiagnostics,
-) -> Result<PunchOutcome, PunchError> {
+) -> Option<BestPath> {
     let started = Instant::now();
     let deadline = started + config.birthday_duration;
     let pace = window
@@ -1049,7 +1067,6 @@ async fn birthday_eim_paced(
     let mut next_announced = started;
     let mut fired = 0;
     let mut sent = HashMap::<u64, SentProbe>::new();
-    let mut selection = Selection::new(candidates, config);
     let mut peer_reflexive_count = 0;
 
     loop {
@@ -1058,16 +1075,11 @@ async fn birthday_eim_paced(
         } else {
             next_announced
         };
-        let wake_at = selection
-            .deadline
-            .unwrap_or(deadline)
-            .min(pending)
-            .min(deadline);
         tokio::select! {
-            _ = sleep_until(wake_at) => {
+            _ = sleep_until(pending.min(deadline)) => {
                 let now = Instant::now();
-                if selection.expired(now) || now >= deadline {
-                    break;
+                if now >= deadline {
+                    return None;
                 }
 
                 // The peer's announced addresses stay in rotation. Guessing
@@ -1121,24 +1133,22 @@ async fn birthday_eim_paced(
                 );
             }
             inbound = puncher.probes.recv() => {
-                let Some(inbound) = inbound else { break };
-                handle_probe(
+                let inbound = inbound?;
+                let proven = handle_probe(
                     puncher,
                     inbound,
                     &mut sent,
-                    &mut selection,
+                    heard,
                     candidates,
                     &mut peer_reflexive_count,
                     diagnostics,
                 )
                 .await;
+                if proven.is_some() {
+                    return proven;
+                }
             }
         }
-    }
-
-    match selection.best {
-        Some(best) => Ok(outcome(best, candidates)),
-        None => Err(PunchError::Timeout(*diagnostics)),
     }
 }
 
@@ -1233,15 +1243,22 @@ async fn send_probe(
     }
 }
 
+/// Answers the peer's probe frames and says what they proved.
+///
+/// Only a pong proves a path: it is the round trip itself, made of the two
+/// legs QUIC is about to depend on. A ping is answered and noted as one-way
+/// evidence — see [`Heard`] — and a ping arriving through a carrier is not
+/// even that: the relay machinery keeps that path itself, and evidence of it
+/// here would report a relayed connection as a direct one.
 async fn handle_probe(
     puncher: &Puncher<'_>,
     inbound: InboundProbe,
     sent: &mut HashMap<u64, SentProbe>,
-    selection: &mut Selection,
+    heard: &mut Heard,
     candidates: &mut Vec<Candidate>,
     peer_reflexive_count: &mut usize,
     diagnostics: &mut PunchDiagnostics,
-) {
+) -> Option<BestPath> {
     let InboundProbe { source, frame, .. } = inbound;
     if source.is_ipv4() {
         diagnostics.received_ipv4 += 1;
@@ -1251,7 +1268,7 @@ async fn handle_probe(
     // The socket only routes frames addressed to this peer pair, but a stale
     // frame from a previous session could still arrive.
     if frame.source != puncher.peer || frame.destination != puncher.local {
-        return;
+        return None;
     }
 
     match frame.kind {
@@ -1273,12 +1290,8 @@ async fn handle_probe(
 
             // A carried path stands for a third player forwarding, and it
             // arrives as one of this layer's own synthetic addresses rather
-            // than as anything a NAT produced. Learning it as a candidate
-            // would file it under the only kind that fits an unknown source —
-            // punched — and a player watching would be told a relayed
-            // connection was direct, at a round trip that includes the
-            // detour. Its own path task already keeps it; all that is wanted
-            // here is to say what it is.
+            // than as anything a NAT produced. Its own path task already
+            // keeps it; here it is only answered, never learned or counted.
             let relayed = crate::magicsock::is_relay(source);
 
             // What kind of path this is otherwise comes from the announcement.
@@ -1306,42 +1319,25 @@ async fn handle_probe(
                 )
                 .await;
                 tracing::debug!(%source, "learned a peer-reflexive candidate");
-                selection.note_candidate(&candidate);
                 candidates.push(candidate);
                 *peer_reflexive_count += 1;
                 diagnostics.learned_reflexive += 1;
             }
 
-            // A ping that arrived is proof this path carries traffic from the
-            // peer, and the pong just sent goes back down the same pair of
-            // mappings, so it is proof of the return leg too. Waiting for a
-            // pong to one of our own pings instead would throw that away: the
-            // peer declares the path ready off the back of our answer while we
-            // report failure, which is exactly what a field run produced —
-            // four pings received, no pong for our guesses, one side connected
-            // and the other giving up.
-            //
-            // The round trip is unknown here, so it is left at zero for the
-            // path layer's first heartbeat to measure. Selection ranks by path
-            // kind, not by this number.
-            if answered {
-                selection.record(BestPath {
+            if answered && !relayed {
+                heard.note(BestPath {
                     address: source,
-                    path: match relayed {
-                        true => PathKind::Via,
-                        false => path_for_candidate(&Candidate { kind, addr: source }),
-                    },
+                    path: path_for_candidate(&Candidate { kind, addr: source }),
                     rtt: Duration::ZERO,
                     source: ProbeSource::Magic,
                 });
             }
+            None
         }
         FrameKind::Pong => {
             diagnostics.valid_pong += 1;
-            let Some(probe) = sent.remove(&frame.transaction_id) else {
-                return;
-            };
-            let candidate = BestPath {
+            let probe = sent.remove(&frame.transaction_id)?;
+            let proven = BestPath {
                 address: source,
                 path: probe.path,
                 rtt: probe.sent_at.elapsed(),
@@ -1349,11 +1345,11 @@ async fn handle_probe(
             };
             tracing::debug!(
                 %source,
-                path = ?candidate.path,
-                rtt_ms = candidate.rtt.as_millis(),
-                "candidate path answered"
+                path = ?proven.path,
+                rtt_ms = proven.rtt.as_millis(),
+                "a pong proved the path"
             );
-            selection.record(candidate);
+            Some(proven)
         }
     }
 }
@@ -1399,101 +1395,27 @@ mod tests {
         }
     }
 
-    fn best(kind: CandidateKind, rtt_ms: u64) -> BestPath {
+    fn best(kind: CandidateKind) -> BestPath {
         BestPath {
             address: SocketAddr::from((Ipv4Addr::LOCALHOST, 1)),
             path: path_for_candidate(&candidate(kind, 1)),
-            rtt: Duration::from_millis(rtt_ms),
+            rtt: Duration::ZERO,
             source: ProbeSource::Magic,
         }
     }
 
-    /// The bug this replaced: whichever path answered first won, so a local
-    /// network path that replied a moment after an IPv6 one lost by luck.
+    /// One-way evidence keeps only the best class it has heard from, so the
+    /// fallback claims the most it can honestly claim and nothing more.
     #[test]
-    fn a_worse_path_answering_first_does_not_win() {
-        let config = PunchConfig::default();
-        let candidates = [
-            candidate(CandidateKind::Ip6, 1),
-            candidate(CandidateKind::Lan, 2),
-        ];
-        let mut selection = Selection::new(&candidates, &config);
-
-        selection.record(best(CandidateKind::Ip6, 20));
-        let after_worse = selection
-            .deadline
-            .expect("a window opens on the first answer");
-        assert!(
-            after_worse >= Instant::now() + config.selection_settle - Duration::from_millis(50),
-            "a path that is not the best on offer gets the longer window",
-        );
-        assert!(!selection.expired(Instant::now()));
-
-        selection.record(best(CandidateKind::Lan, 40));
+    fn heard_evidence_keeps_the_best_class() {
+        let mut heard = Heard::default();
+        heard.note(best(CandidateKind::Stun));
+        heard.note(best(CandidateKind::Lan));
+        heard.note(best(CandidateKind::Stun));
         assert_eq!(
-            selection.best.unwrap().path,
-            PathKind::Lan,
-            "the better class wins even though it answered later and slower",
+            heard.into_fallback().map(|best| best.path),
+            Some(PathKind::Lan)
         );
-        assert!(
-            selection.deadline.unwrap() <= after_worse,
-            "reaching the best possible path shortens the wait, never extends it",
-        );
-    }
-
-    /// The grace window exists so a second answer of the same class can improve
-    /// the round trip, which it could not do while only a higher class counted
-    /// as an improvement — the punch waited out the window and then refused
-    /// what arrived in it.
-    #[test]
-    fn a_closer_path_of_the_same_class_wins_inside_the_grace_window() {
-        let config = PunchConfig::default();
-        let candidates = [
-            candidate(CandidateKind::Lan, 1),
-            candidate(CandidateKind::Lan, 2),
-        ];
-        let mut selection = Selection::new(&candidates, &config);
-
-        selection.record(best(CandidateKind::Lan, 30));
-        selection.record(best(CandidateKind::Lan, 1));
-        assert_eq!(
-            selection.best.unwrap().rtt,
-            Duration::from_millis(1),
-            "a dual-homed peer answering on both links should be reached by the closer one",
-        );
-
-        selection.record(best(CandidateKind::Lan, 12));
-        assert_eq!(
-            selection.best.unwrap().rtt,
-            Duration::from_millis(1),
-            "and a later, slower answer of the same class does not undo that",
-        );
-    }
-
-    /// Nothing better can arrive once the best class on offer has answered, so
-    /// the game should not be kept waiting.
-    #[test]
-    fn the_best_path_on_offer_settles_quickly() {
-        let config = PunchConfig::default();
-        let candidates = [candidate(CandidateKind::Stun, 1)];
-        let mut selection = Selection::new(&candidates, &config);
-        selection.record(best(CandidateKind::Stun, 30));
-        assert!(
-            selection.deadline.unwrap() < Instant::now() + config.selection_settle,
-            "a punched path is the ceiling when it is all the peer announced",
-        );
-    }
-
-    /// A peer can answer from an address it never announced. That address may
-    /// be better than anything on the list, so the ceiling has to follow.
-    #[test]
-    fn a_learned_local_path_raises_what_is_worth_waiting_for() {
-        let config = PunchConfig::default();
-        let announced = [candidate(CandidateKind::Stun, 1)];
-        let mut selection = Selection::new(&announced, &config);
-        assert_eq!(selection.ceiling, PathKind::Punched.priority());
-        selection.note_candidate(&candidate(CandidateKind::Lan, 2));
-        assert_eq!(selection.ceiling, PathKind::Lan.priority());
     }
 
     /// The two kinds of switch would be treated oppositely, so a switch
@@ -1627,13 +1549,17 @@ mod tests {
         let outcome = birthday_edm_with_sockets(
             &mut puncher,
             sockets,
-            &[],
+            &mut Vec::new(),
             &[target],
             &config,
+            &mut Heard::default(),
             &mut diagnostics,
         )
         .await;
-        assert!(outcome.is_err(), "nothing answered, so no path was found");
+        assert!(
+            matches!(outcome, Ok(None)),
+            "nothing answered, so no path was proven"
+        );
         counting.abort();
 
         let arrivals = arrivals.lock().unwrap();
@@ -1654,35 +1580,135 @@ mod tests {
         );
     }
 
-    /// A carried path answering must not stand in for a direct one, in what
-    /// gets reported or in how long the search runs. A field log had a player
-    /// told the connection was punched at zero milliseconds while every packet
-    /// went through somebody else's machine, and the search that would have
-    /// found a real path stopped a second after the carrier appeared.
-    #[test]
-    fn a_carried_path_neither_wins_nor_ends_the_search() {
-        let config = PunchConfig::default();
-        let mut selection = Selection::new(&[candidate(CandidateKind::Stun, 25_585)], &config);
+    /// The field bug this replaced: an IPv6 path that only ever *pinged* us —
+    /// its leg from here was black-holed by cross-carrier routing — outranked
+    /// an IPv4 path that answered twenty probes, and the QUIC handshake then
+    /// spent its whole deadline in the dead direction. One-way evidence must
+    /// lose to any completed round trip, whatever the classes say.
+    #[tokio::test]
+    async fn a_proven_path_beats_a_better_class_that_only_pings() {
+        let local = Identity::generate().unwrap();
+        let peer = Identity::generate().unwrap();
+        let socket = MagicSocket::new(SocketSet::bind(0).await.unwrap()).unwrap();
+        let _endpoint = crate::transport::host_endpoint(socket.clone(), &local).unwrap();
+        let listening = SocketAddr::from((Ipv4Addr::LOCALHOST, local_ipv4_port(&socket)));
 
-        selection.record(BestPath {
-            address: SocketAddr::from(([241, 0, 0, 1], 41_641)),
-            path: PathKind::Via,
-            rtt: Duration::ZERO,
-            source: ProbeSource::Magic,
+        // Pings and never answers, like a route that only works one way.
+        let one_way = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let one_way_addr =
+            SocketAddr::from((Ipv4Addr::LOCALHOST, one_way.local_addr().unwrap().port()));
+        let (from, to) = (peer.node_id(), local.node_id());
+        let pinging = tokio::spawn(async move {
+            loop {
+                let frame = ProbeFrame::ping(from, to, rand::random::<u64>());
+                let _ = one_way.send_to(&frame.encode(None), listening).await;
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
         });
-        assert_eq!(selection.best.map(|best| best.path), Some(PathKind::Via));
-        assert!(
-            selection.deadline.is_none(),
-            "a carrier is always there; it cannot be what ends the search",
-        );
 
-        // And anything direct outranks it the moment it answers.
-        selection.record(best(CandidateKind::Stun, 40));
-        assert_eq!(
-            selection.best.map(|best| best.path),
-            Some(PathKind::Punched)
+        let (answering, answering_addr) = answering_socket(peer.node_id()).await;
+
+        let mut probes = socket.subscribe(peer.node_id());
+        let outcome = punch(
+            socket.clone(),
+            &mut probes,
+            local.node_id(),
+            peer.node_id(),
+            &[
+                // The one-way address is announced as the better class.
+                Candidate {
+                    kind: CandidateKind::Lan,
+                    addr: one_way_addr,
+                },
+                Candidate {
+                    kind: CandidateKind::Stun,
+                    addr: answering_addr,
+                },
+            ],
+            0,
+            PunchConfig {
+                start_delay: Duration::ZERO,
+                duration: Duration::from_secs(3),
+                ..PunchConfig::default()
+            },
+        )
+        .await
+        .expect("an answering path is there to be found");
+        pinging.abort();
+        answering.abort();
+
+        assert_eq!(outcome.peer_addr, answering_addr);
+        assert_eq!(outcome.path, PathKind::Punched);
+        assert!(
+            !outcome.rtt.is_zero(),
+            "a proven path carries a measured round trip"
         );
-        assert!(selection.deadline.is_some());
+    }
+
+    /// The first completed round trip ends the punch. Choosing a better class
+    /// is the resident path layer's job, underneath the connection it keeps —
+    /// waiting here would keep the player staring at "connecting" over a path
+    /// that already works.
+    #[tokio::test]
+    async fn the_first_pong_ends_the_window() {
+        let local = Identity::generate().unwrap();
+        let peer = Identity::generate().unwrap();
+        let socket = MagicSocket::new(SocketSet::bind(0).await.unwrap()).unwrap();
+        let _endpoint = crate::transport::host_endpoint(socket.clone(), &local).unwrap();
+        let (answering, answering_addr) = answering_socket(peer.node_id()).await;
+
+        let mut probes = socket.subscribe(peer.node_id());
+        let started = Instant::now();
+        let outcome = punch(
+            socket.clone(),
+            &mut probes,
+            local.node_id(),
+            peer.node_id(),
+            &[Candidate {
+                kind: CandidateKind::Stun,
+                addr: answering_addr,
+            }],
+            0,
+            PunchConfig {
+                start_delay: Duration::ZERO,
+                ..PunchConfig::default()
+            },
+        )
+        .await
+        .expect("the answering path is found");
+        answering.abort();
+
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the punch kept waiting after its answer arrived",
+        );
+        assert_eq!(outcome.peer_addr, answering_addr);
+    }
+
+    /// A socket that answers every ping with a pong, standing in for a peer
+    /// the probes genuinely round-trip to.
+    async fn answering_socket(peer: NodeId) -> (tokio::task::JoinHandle<()>, SocketAddr) {
+        let socket = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, socket.local_addr().unwrap().port()));
+        let answering = tokio::spawn(async move {
+            let mut buffer = [0_u8; RECV_BUFFER_LEN];
+            loop {
+                let Ok((length, source)) = socket.recv_from(&mut buffer).await else {
+                    return;
+                };
+                let Some((frame, _)) = ProbeFrame::decode(&buffer[..length], None) else {
+                    continue;
+                };
+                if matches!(frame.kind, FrameKind::Ping) {
+                    let _ = socket.send_to(&frame.pong(peer).encode(None), source).await;
+                }
+            }
+        });
+        (answering, address)
     }
 
     #[test]
@@ -1759,7 +1785,7 @@ mod tests {
             },
         )
         .await
-        .expect("an answered ping is proof enough that the path carries traffic");
+        .expect("a heard peer is still worth handing to QUIC when nothing answers");
         pinging.abort();
 
         assert_eq!(outcome.peer_addr, deaf_addr);
