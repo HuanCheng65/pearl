@@ -64,8 +64,26 @@ pub struct PathConfig {
     /// How long alternatives keep being probed after a path is established.
     /// A network that is going to offer something better offers it early.
     pub explore_for: Duration,
+    /// How often an alternative is probed once that window has closed.
+    ///
+    /// They used to stop being probed at all, which made their liveness a
+    /// record of the last time anyone looked — a path that died an hour ago
+    /// still counted as somewhere to fail over to, and failing over to it cost
+    /// the outage all over again. Slowly is enough to keep the answer roughly
+    /// current, and it keeps the NAT mapping on a path worth falling back to
+    /// from closing while it waits.
+    pub standby_interval: Duration,
     /// Consecutive answers a better path needs before traffic moves to it.
     pub switch_confirmations: u32,
+    /// How much faster a path of the *same* class has to be before traffic
+    /// moves to it, as a fixed margin the relative test below is measured
+    /// against.
+    ///
+    /// Class says which kind of path is likely to hold up, and that ranks
+    /// first. Between two of a kind only the round trip separates them, and
+    /// without a margin the smoothing noise on two similar paths would be
+    /// enough to keep swapping between them.
+    pub switch_margin: Duration,
     /// How long a probe may go unanswered before it counts as a miss.
     pub probe_timeout: Duration,
     /// How long to keep re-probing everything once no path is left, before
@@ -80,7 +98,9 @@ impl Default for PathConfig {
             heartbeat_misses: 3,
             explore_interval: Duration::from_secs(5),
             explore_for: Duration::from_secs(30),
+            standby_interval: Duration::from_secs(30),
             switch_confirmations: 3,
+            switch_margin: Duration::from_millis(15),
             probe_timeout: Duration::from_secs(3),
             recovery: Duration::from_secs(10),
         }
@@ -322,10 +342,13 @@ pub async fn maintain(task: PathTask) {
                 }
 
                 // The path did not change, but what is known about it may
-                // have. Saying so once is what turns an unmeasured path into
-                // a number on somebody's screen.
-                if paths[active].rtt != reported
-                    && let Some(rtt) = paths[active].rtt
+                // have. Saying so is what turns an unmeasured path into a
+                // number on somebody's screen — and then only when the number
+                // would read differently. The smoother works in nanoseconds, so
+                // testing that it moved at all made this fire on every single
+                // heartbeat, for every peer, for the whole session.
+                if let Some(rtt) = paths[active].rtt
+                    && worth_reporting(rtt, reported)
                 {
                     reported = Some(rtt);
                     let update = PathUpdate::Active {
@@ -437,16 +460,14 @@ async fn probe_due(
         // skipped but keeps a due time in the past leaves `next_wake` pinned
         // there, and the loop stops sleeping for the rest of the session.
         path.next_probe = now
-            + if index == active {
-                prober.config.heartbeat
-            } else {
-                prober.config.explore_interval
+            + match (index == active, exploring) {
+                (true, _) => prober.config.heartbeat,
+                (false, true) => prober.config.explore_interval,
+                // Once exploration is over the alternatives are watched slowly
+                // rather than not at all, so that what is known about them
+                // stays worth acting on when the path in use fails.
+                (false, false) => prober.config.standby_interval,
             };
-        // Once exploration is over, only the path in use is still watched. The
-        // rest come back the moment it fails.
-        if index != active && !exploring {
-            continue;
-        }
         due.push(index);
     }
     for index in due {
@@ -569,6 +590,36 @@ async fn receive(
     }
 }
 
+/// The smallest change in round trip a display would show differently.
+///
+/// Anything finer is the smoother settling rather than the network moving, and
+/// reporting it is one event per heartbeat per peer that says nothing.
+const REPORTABLE_RTT_STEP: Duration = Duration::from_millis(1);
+
+/// Whether a fresh round trip is worth telling the session about.
+fn worth_reporting(rtt: Duration, reported: Option<Duration>) -> bool {
+    match reported {
+        // The first measurement always is: without it a display has nothing to
+        // show but "measuring" for the rest of the session.
+        None => true,
+        Some(reported) => rtt.abs_diff(reported) >= REPORTABLE_RTT_STEP,
+    }
+}
+
+/// Whether one path beats another by enough to be worth moving a game onto.
+///
+/// Both a fixed margin and a proportion have to be cleared, because either
+/// alone misjudges one end of the range this runs across: on a local network
+/// everything is within a millisecond or two of everything else, where a
+/// proportion alone would keep swapping on smoothing noise, and on a slow link
+/// the same fixed margin is a rounding error.
+fn meaningfully_faster(candidate: &Path, current: &Path, config: &PathConfig) -> bool {
+    let (Some(candidate), Some(current)) = (candidate.rtt, current.rtt) else {
+        return false;
+    };
+    candidate + config.switch_margin <= current && candidate * 4 <= current * 3
+}
+
 /// Decides which path traffic should be on, and reports a change.
 fn settle(
     socket: &Arc<MagicSocket>,
@@ -609,15 +660,32 @@ fn settle(
     // path in use and, after a few answers the sender is free to give, take a
     // live session onto an address nobody proved belonged to the peer. It can
     // still be fallen back to below, which is the job it is kept for.
-    let proven = !paths[best].learned
-        && paths[best].kind.priority() > paths[*active].kind.priority()
-        && paths[best].confirmations >= config.switch_confirmations;
+    let better = match paths[best]
+        .kind
+        .priority()
+        .cmp(&paths[*active].kind.priority())
+    {
+        std::cmp::Ordering::Greater => true,
+        // Two paths of a kind are separated by nothing but the round trip, and
+        // a class that ranks first cannot express "the same, but forty
+        // milliseconds closer". Without this a session that punched to a slow
+        // address stayed on it for as long as it kept answering, however much
+        // better the address beside it turned out to be.
+        std::cmp::Ordering::Equal => meaningfully_faster(&paths[best], &paths[*active], config),
+        std::cmp::Ordering::Less => false,
+    };
+    let proven =
+        !paths[best].learned && better && paths[best].confirmations >= config.switch_confirmations;
     // A better path has to earn the switch; a broken one gives it away.
     if !(failed || recovered || proven) {
         return None;
     }
 
-    let previous = paths[*active].kind;
+    // Recovering onto the path that was already in use is not a change of
+    // path, and reporting one makes the launcher say "ip4 to ip4" and costs a
+    // switch measurement — which is meant to be how the price of a real switch
+    // is known, not a number polluted by switches that never happened.
+    let previous = (best != *active).then(|| paths[*active].kind);
     *active = best;
     let path = &paths[best];
     tracing::info!(
@@ -634,8 +702,8 @@ fn settle(
         addr: path.addr,
         kind: path.kind,
         rtt: path.rtt.unwrap_or_default(),
-        previous: Some(previous),
-        stale_state: true,
+        previous,
+        stale_state: previous.is_some(),
     })
 }
 
@@ -1030,6 +1098,108 @@ mod tests {
             "a refused send books nothing, so nothing can ever expire",
         );
         assert!(!paths[0].alive, "a path that cannot be sent on has failed");
+    }
+
+    /// An alternative that stopped being probed is not an alternative, it is a
+    /// record of the last time anyone looked. Failing over to one that died
+    /// half an hour ago costs the outage a second time.
+    #[tokio::test]
+    async fn alternatives_are_still_watched_after_exploration_closes() {
+        let socket = socket().await;
+        let config = PathConfig::default();
+        let prober = Prober {
+            socket: &socket,
+            local: peer_id(),
+            peer: peer_id(),
+            config: &config,
+        };
+        let mut paths = vec![
+            path(PathKind::Punched, 1, true, 5),
+            path(PathKind::Lan, 2, true, 5),
+        ];
+        let mut sent = HashMap::new();
+
+        let now = Instant::now();
+        probe_due(&prober, &mut paths, &mut sent, 0, false, now).await;
+
+        assert_eq!(sent.len(), 2, "the standby was not probed at all");
+        assert_eq!(
+            paths[1].next_probe,
+            now + config.standby_interval,
+            "and slowly, so watching it costs almost nothing",
+        );
+    }
+
+    /// Class ranks first because it says which kind of path holds up, but it
+    /// cannot express "the same, only much closer". Two paths of a kind are
+    /// separated by nothing else, so the round trip has to be able to win —
+    /// with enough of a margin that two similar paths do not swap forever.
+    #[tokio::test]
+    async fn a_much_faster_path_of_the_same_class_takes_over() {
+        let socket = socket().await;
+        let peer = peer_id();
+        let config = PathConfig::default();
+
+        let settle_between = |active_ms: u64, candidate_ms: u64| {
+            let mut paths = vec![
+                path(PathKind::Punched, 1, true, active_ms),
+                path(PathKind::Punched, 2, true, candidate_ms),
+            ];
+            paths[1].confirmations = config.switch_confirmations;
+            let mut active = 0;
+            let mut lost = None;
+            let update = settle(
+                &socket,
+                &mut paths,
+                &mut active,
+                &mut lost,
+                peer,
+                Instant::now(),
+                &config,
+            );
+            (update.is_some(), active)
+        };
+
+        assert_eq!(
+            settle_between(100, 20),
+            (true, 1),
+            "a path five times closer has to be able to win",
+        );
+        assert_eq!(
+            settle_between(100, 90),
+            (false, 0),
+            "ten milliseconds on a hundred is smoothing noise, not a better path",
+        );
+        assert_eq!(
+            settle_between(100, 80),
+            (false, 0),
+            "clearing the fixed margin is not enough on a slow link",
+        );
+        assert_eq!(
+            settle_between(3, 2),
+            (false, 0),
+            "nor is a proportion enough when everything is within a millisecond",
+        );
+    }
+
+    /// The smoother works in nanoseconds, so "has it changed at all" is true on
+    /// essentially every heartbeat. A launcher subscribing to these would be
+    /// told the path was ready thousands of times a session instead of once.
+    #[test]
+    fn a_round_trip_is_reported_when_it_would_read_differently() {
+        assert!(worth_reporting(Duration::from_millis(12), None));
+        assert!(!worth_reporting(
+            Duration::from_micros(12_004),
+            Some(Duration::from_millis(12)),
+        ));
+        assert!(worth_reporting(
+            Duration::from_millis(15),
+            Some(Duration::from_millis(12)),
+        ));
+        assert!(
+            worth_reporting(Duration::from_millis(9), Some(Duration::from_millis(12))),
+            "a path getting faster is news too",
+        );
     }
 
     #[test]
