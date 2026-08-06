@@ -165,11 +165,17 @@ fn handle_stream_completion(
 
 fn connection_close_result(error: quinn::ConnectionError) -> Result<()> {
     match error {
+        // A peer that stopped on purpose ended this as cleanly as one that
+        // never started: the player quit, which is not a failure to report.
         quinn::ConnectionError::ApplicationClosed(close)
-            if close.error_code == VarInt::from_u32(0) =>
+            if close.error_code == VarInt::from_u32(0)
+                || close.error_code == VarInt::from_u32(crate::session::STOPPED_CLOSE_CODE) =>
         {
             Ok(())
         }
+        // Closed from this side, which this end already knows the reason for —
+        // the variant carries no code to recover it from anyway. Whoever closed
+        // it reports why; the tunnel only reports that it ended.
         quinn::ConnectionError::LocallyClosed => Ok(()),
         error => Err(error).context("QUIC tunnel connection closed"),
     }

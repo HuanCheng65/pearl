@@ -308,9 +308,9 @@ async fn run(cli: Cli) -> Result<()> {
                 minecraft,
             };
             let name = options.session.display_name.clone();
-            run_until_interrupt(with_status("hosting", name, |emit| {
-                session::run_host(options, emit)
-            }))
+            run_session(|stop| {
+                with_status("hosting", name, |emit| session::run_host(options, stop, emit))
+            })
             .await
         }
         Command::Join {
@@ -324,9 +324,9 @@ async fn run(cli: Cli) -> Result<()> {
                 local_port,
             };
             let name = options.session.display_name.clone();
-            run_until_interrupt(with_status("joined", name, |emit| {
-                session::run_join(options, emit)
-            }))
+            run_session(|stop| {
+                with_status("joined", name, |emit| session::run_join(options, stop, emit))
+            })
             .await
         }
         Command::Serve {
@@ -444,6 +444,38 @@ where
         interrupted = tokio::signal::ctrl_c() => {
             interrupted.context("listen for Ctrl-C")?;
             println!("Pearl session stopped");
+            Ok(())
+        }
+    }
+}
+
+/// Runs a session, and on Ctrl-C asks it to stop rather than dropping it.
+///
+/// Dropping the session would end the process without telling anybody: the
+/// other players' games would sit there until their connections timed out. Ctrl
+/// -C twice still leaves immediately, because a stop that will not finish must
+/// not take away the way out.
+async fn run_session<B, S>(build: B) -> Result<()>
+where
+    B: FnOnce(session::StopSignal) -> S,
+    S: Future<Output = Result<()>>,
+{
+    let (handle, signal) = session::stop_channel();
+    let session = build(signal);
+    tokio::pin!(session);
+
+    tokio::select! {
+        result = &mut session => return result,
+        interrupted = tokio::signal::ctrl_c() => interrupted.context("listen for Ctrl-C")?,
+    }
+
+    println!("Leaving the room, so the other players are told rather than left waiting...");
+    handle.stop();
+    tokio::select! {
+        result = &mut session => result,
+        interrupted = tokio::signal::ctrl_c() => {
+            interrupted.context("listen for Ctrl-C")?;
+            println!("Stopped without waiting");
             Ok(())
         }
     }

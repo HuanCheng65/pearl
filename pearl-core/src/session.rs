@@ -29,10 +29,55 @@ const SIGNAL_IDLE_HEARTBEAT: Duration = Duration::from_secs(30);
 const REJECTED_GUEST_CLOSE_CODE: u32 = 1;
 /// Closing because every path to the peer is gone, which is not the peer's
 /// fault and says nothing about whether it was welcome.
-const UNREACHABLE_PEER_CLOSE_CODE: u32 = 2;
+pub(crate) const UNREACHABLE_PEER_CLOSE_CODE: u32 = 2;
 /// Closing because the same guest opened a newer connection, so this one is
 /// the stale half of a reconnect rather than a guest being turned away.
 const REPLACED_GUEST_CLOSE_CODE: u32 = 3;
+/// Closing because this node is shutting down on purpose. The peer can say so
+/// rather than showing a player the timeout of a session nobody is still in.
+pub(crate) const STOPPED_CLOSE_CODE: u32 = 4;
+/// How long a stopping session waits for its goodbye to reach the peers.
+///
+/// One packet each, so this is almost always over in a round trip. The bound
+/// exists because a peer that has already vanished must not be able to hold the
+/// process open — the point of saying goodbye is to be quicker than the
+/// timeout, not to wait out a different one.
+const GOODBYE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Asks a running session to stop.
+///
+/// Stopping used to mean aborting the task, which drops it wherever it happens
+/// to be waiting. Nothing gets closed, so the peers are told nothing at all: a
+/// guest whose host quit sits in a world that has stopped responding until
+/// QUIC's idle timeout notices, a minute later, and a host keeps showing a
+/// guest who left. A session that is *asked* to stop instead returns through
+/// its own cleanup, tells its peers why, and waits for that to reach them.
+#[derive(Debug, Clone)]
+pub struct StopHandle(tokio::sync::watch::Sender<bool>);
+
+/// A session's side of [`StopHandle`].
+#[derive(Debug, Clone)]
+pub struct StopSignal(tokio::sync::watch::Receiver<bool>);
+
+/// A session that is never asked to stop runs until it ends by itself.
+pub fn stop_channel() -> (StopHandle, StopSignal) {
+    let (sender, receiver) = tokio::sync::watch::channel(false);
+    (StopHandle(sender), StopSignal(receiver))
+}
+
+impl StopHandle {
+    pub fn stop(&self) {
+        let _ = self.0.send(true);
+    }
+}
+
+impl StopSignal {
+    /// Resolves once stopping has been asked for, including when it was asked
+    /// for before this was awaited.
+    pub async fn requested(&mut self) {
+        let _ = self.0.wait_for(|stopping| *stopping).await;
+    }
+}
 /// Wrong-password attempts a room tolerates before it stops admitting guests
 /// (DESIGN §3.2). Six digits are only safe because guessing is online and
 /// bounded; this is that bound. It is also a denial-of-service surface —
@@ -310,7 +355,7 @@ fn world_addr(world: &lan::LanWorld) -> SocketAddr {
     world.address
 }
 
-pub async fn run_host<F>(options: HostOptions, mut emit: F) -> Result<()>
+pub async fn run_host<F>(options: HostOptions, stop: StopSignal, mut emit: F) -> Result<()>
 where
     F: FnMut(SessionEvent),
 {
@@ -378,10 +423,11 @@ where
             worlds,
         },
         signal,
+        stop,
         &mut emit,
     )
     .await;
-    endpoint.close(quinn::VarInt::from_u32(0), b"Pearl host stopped");
+    say_goodbye(&endpoint, b"Pearl host stopped").await;
     result
 }
 
@@ -581,6 +627,7 @@ fn describes_the_same_network(report: &ProbeReport, current: &ProbeReport) -> bo
 async fn serve_guests<F>(
     mut session: HostSession<'_>,
     signal: SignalSession,
+    mut stop: StopSignal,
     emit: &mut F,
 ) -> Result<()>
 where
@@ -640,6 +687,24 @@ where
 
     loop {
         tokio::select! {
+            // Returning rather than being aborted is the whole point: the
+            // cleanup after this loop is what tells the guests the room has
+            // closed, instead of leaving each of them to time out alone.
+            _ = stop.requested() => {
+                tracing::info!(guests = connections.len(), "the room was asked to close");
+                // Closed here, while they are still in scope. Dropping a
+                // connection closes it too, but with code zero and no reason —
+                // indistinguishable from an ordinary end — and the map goes out
+                // of scope before the endpoint is closed below, so leaving it
+                // to the drop is leaving the guests without the reason.
+                for connection in connections.values() {
+                    connection.close(
+                        quinn::VarInt::from_u32(STOPPED_CLOSE_CODE),
+                        b"the host closed the room",
+                    );
+                }
+                return Ok(());
+            }
             // The world can be opened long after the room is, and closed and
             // reopened on a different port while guests are already connected,
             // so this is watched for the whole session rather than only once
@@ -1218,6 +1283,14 @@ fn apply_path_update<F>(
         PathUpdate::Lost => emit(SessionEvent::PathLost { peer }),
         PathUpdate::Unreachable => {
             socket.clear_path(peer);
+            // Said here because closing the connection cannot say it: the other
+            // side of a local close has no code to read a reason out of, so
+            // without this the session simply ended and a player was left to
+            // guess whether they had been dropped or had quit.
+            emit(SessionEvent::PathFailed {
+                peer,
+                detail: "every path to this player stopped answering".to_owned(),
+            });
             if let Some(connection) = connections.get(&peer) {
                 connection.close(
                     quinn::VarInt::from_u32(UNREACHABLE_PEER_CLOSE_CODE),
@@ -1441,6 +1514,19 @@ struct TunnelExit {
     result: Result<()>,
 }
 
+/// Closes an endpoint and waits for the peers to hear about it.
+///
+/// `close` only queues the frame that says so; whether it reaches anyone
+/// depends on the endpoint getting one more turn to run, which a process on its
+/// way out does not otherwise give it. Waiting for the connections to drain is
+/// the difference between a peer being told and a peer timing out.
+async fn say_goodbye(endpoint: &quinn::Endpoint, reason: &[u8]) {
+    endpoint.close(quinn::VarInt::from_u32(STOPPED_CLOSE_CODE), reason);
+    if timeout(GOODBYE_TIMEOUT, endpoint.wait_idle()).await.is_err() {
+        tracing::debug!("stopped without every peer acknowledging the goodbye");
+    }
+}
+
 /// Gives this peer's probe frames something to be proved by.
 ///
 /// Called wherever a connection finishes authenticating, because that is the
@@ -1502,7 +1588,7 @@ impl Drop for EndpointGuard {
     }
 }
 
-pub async fn run_join<F>(options: JoinOptions, mut emit: F) -> Result<()>
+pub async fn run_join<F>(options: JoinOptions, stop: StopSignal, mut emit: F) -> Result<()>
 where
     F: FnMut(SessionEvent),
 {
@@ -1773,9 +1859,14 @@ where
             members,
         },
         proxy,
+        stop,
         &mut emit,
     )
     .await;
+    // Before `_endpoint_guard`, which closes without waiting: this is what
+    // gives the host the chance to hear that the guest left rather than
+    // discovering it when the connection times out.
+    say_goodbye(&endpoint, b"Pearl guest stopped").await;
     // `background`, `links` and `legs` abort what they hold as they go out of
     // scope, and `_endpoint_guard` closes the endpoint, on this path and on
     // every early return above it.
@@ -2221,7 +2312,12 @@ struct Established {
 
 /// Runs the tunnel until it ends, keeping signaling and the path layer alive
 /// underneath it.
-async fn run_established<T, F>(mut established: Established, tunnel: T, emit: &mut F) -> Result<()>
+async fn run_established<T, F>(
+    mut established: Established,
+    tunnel: T,
+    mut stop: StopSignal,
+    emit: &mut F,
+) -> Result<()>
 where
     T: Future<Output = Result<()>>,
     F: FnMut(SessionEvent),
@@ -2260,8 +2356,34 @@ where
 
     loop {
         tokio::select! {
+            // Returning rather than being aborted: the cleanup after this is
+            // what tells the host the guest is leaving.
+            _ = stop.requested() => {
+                tracing::info!("the session was asked to stop");
+                // Same reason as the host side: a dropped connection closes
+                // with no reason attached, and the host would show the guest as
+                // having vanished rather than left.
+                established.connection.close(
+                    quinn::VarInt::from_u32(STOPPED_CLOSE_CODE),
+                    b"the guest left the room",
+                );
+                return Ok(());
+            }
             Some(event) = from_room.recv() => emit(event),
-            result = &mut tunnel => return result,
+            result = &mut tunnel => {
+                // The host side says this for every guest that goes. Without
+                // it here, a guest whose host quit — or whose paths all died —
+                // ended with nothing said at all, which a launcher cannot tell
+                // apart from the player having left on purpose.
+                emit(SessionEvent::Disconnected {
+                    peer: established.peer,
+                    detail: match &result {
+                        Ok(()) => None,
+                        Err(error) => Some(format!("{error:#}")),
+                    },
+                });
+                return result;
+            }
             _ = &mut maintenance => {}
             Some((peer, update)) = established.paths.recv() => {
                 apply_path_update(
@@ -2660,6 +2782,66 @@ mod tests {
     fn rejects_ambiguous_host_snapshots() {
         let peers = [peer("host"), peer("host")];
         assert!(room_host(&peers).is_err());
+    }
+
+    /// Stopping has to reach the peers, not just this process.
+    ///
+    /// `close` only queues the frame that carries it, so a session that exits
+    /// without draining leaves every peer to discover the departure through the
+    /// idle timeout a minute later — the player sees a world that stopped
+    /// responding rather than a room that closed. The peer here has a timeout
+    /// far shorter than the connection's own, so it can only pass if the
+    /// goodbye actually went out.
+    #[tokio::test]
+    async fn stopping_tells_the_peers_rather_than_leaving_them_to_time_out() {
+        use crate::network::SocketSet;
+
+        let host_identity = Identity::generate().unwrap();
+        let guest_identity = Identity::generate().unwrap();
+        let host_socket = MagicSocket::new(SocketSet::bind(0).await.unwrap()).unwrap();
+        let guest_socket = MagicSocket::new(SocketSet::bind(0).await.unwrap()).unwrap();
+        let host = transport::host_endpoint(host_socket, &host_identity).unwrap();
+        let guest = transport::client_endpoint(guest_socket, &guest_identity).unwrap();
+        let host_addr =
+            SocketAddr::from((Ipv4Addr::LOCALHOST, host.local_addr().unwrap().port()));
+
+        let accepting = host.clone();
+        let accepted = tokio::spawn(async move { transport::accept_one(&accepting).await });
+        let connection = timeout(
+            Duration::from_secs(5),
+            transport::connect_one(&guest, host_addr),
+        )
+        .await
+        .expect("the guest connects")
+        .unwrap();
+        let _served = accepted.await.unwrap().expect("the host accepts");
+
+        say_goodbye(&host, b"Pearl host stopped").await;
+
+        let closed = timeout(Duration::from_secs(5), connection.closed())
+            .await
+            .expect("the guest is told, rather than waiting out the idle timeout");
+        match closed {
+            quinn::ConnectionError::ApplicationClosed(ref close) => assert_eq!(
+                close.error_code,
+                quinn::VarInt::from_u32(STOPPED_CLOSE_CODE),
+                "the reason has to survive the trip, or the guest cannot tell \
+                 a room that closed from one that broke",
+            ),
+            other => panic!("the guest saw {other} instead of a stopped host"),
+        }
+        assert!(
+            tunnel_close_is_clean(&closed),
+            "a host that stopped on purpose is not a session failure",
+        );
+    }
+
+    fn tunnel_close_is_clean(error: &quinn::ConnectionError) -> bool {
+        matches!(
+            error,
+            quinn::ConnectionError::ApplicationClosed(close)
+                if close.error_code == quinn::VarInt::from_u32(STOPPED_CLOSE_CODE)
+        )
     }
 
     /// A guest that restarts its app comes back with the same node id, and the

@@ -40,6 +40,10 @@ const TOKEN_BYTES: usize = 32;
 /// history, small enough that a launcher which never reads cannot grow it.
 const EVENT_BACKLOG: usize = 64;
 const EVENT_REPLAY: usize = 32;
+/// How long a launcher's stop waits for the session to say goodbye to its
+/// peers. Comfortably past the session's own bound on that, so a session that
+/// finishes normally is never cut short here.
+const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Reads the local control token, creating it on first use.
 ///
@@ -148,6 +152,23 @@ struct State {
 struct Running {
     kind: &'static str,
     task: tokio::task::JoinHandle<()>,
+    /// Asking beats aborting: a session that is asked to stop tells its peers
+    /// why before it goes, so a guest sees the room close instead of a world
+    /// that quietly stopped answering.
+    stop: session::StopHandle,
+}
+
+impl Running {
+    /// Stops the session, waiting for it to say goodbye to its peers.
+    ///
+    /// Falls back to aborting, because a stop that hangs must not leave the
+    /// launcher unable to start anything else.
+    async fn stop(self) {
+        self.stop.stop();
+        if tokio::time::timeout(STOP_TIMEOUT, self.task).await.is_err() {
+            tracing::warn!(kind = self.kind, "a session did not stop in time");
+        }
+    }
 }
 
 /// A Pearl process a launcher can drive.
@@ -331,7 +352,7 @@ impl Sidecar {
                     session.display_name = name;
                 }
                 let options = HostOptions { session, minecraft };
-                self.start("host", |emit| session::run_host(options, emit))
+                self.start("host", |stop, emit| session::run_host(options, stop, emit))
                     .await
             }
             "join" => {
@@ -347,15 +368,19 @@ impl Sidecar {
                     invite,
                     local_port: params.local_port,
                 };
-                self.start("join", |emit| session::run_join(options, emit))
+                self.start("join", |stop, emit| session::run_join(options, stop, emit))
                     .await
             }
             "host_stop" | "leave" => {
-                let mut state = self.state.lock().await;
-                match state.running.take() {
+                // Taken out from under the lock: stopping waits for the
+                // session's goodbye, and holding the lock across that would
+                // block every status call the launcher makes meanwhile.
+                let running = self.state.lock().await.running.take();
+                match running {
                     Some(running) => {
-                        running.task.abort();
-                        Ok(json!({ "stopped": running.kind }))
+                        let kind = running.kind;
+                        running.stop().await;
+                        Ok(json!({ "stopped": kind }))
                     }
                     None => Ok(json!({ "stopped": Value::Null })),
                 }
@@ -367,22 +392,26 @@ impl Sidecar {
     /// Starts a session, replacing whatever was running.
     async fn start<F, S>(self: &Arc<Self>, kind: &'static str, build: F) -> Result<Value>
     where
-        F: FnOnce(Box<dyn FnMut(SessionEvent) + Send>) -> S,
+        F: FnOnce(session::StopSignal, Box<dyn FnMut(SessionEvent) + Send>) -> S,
         S: Future<Output = Result<()>> + Send + 'static,
     {
-        let mut state = self.state.lock().await;
-        if let Some(running) = state.running.take() {
-            running.task.abort();
+        if let Some(running) = self.state.lock().await.running.take() {
+            running.stop().await;
         }
+        let mut state = self.state.lock().await;
         // A new session's events describe a different room, so what came
         // before would only confuse a launcher that attaches later.
         state.history.clear();
 
         let sidecar = self.clone();
         let emitter = self.clone();
-        let session = build(Box::new(move |event| {
-            emitter.publish(session_event_json(&event));
-        }));
+        let (stop, signal) = session::stop_channel();
+        let session = build(
+            signal,
+            Box::new(move |event| {
+                emitter.publish(session_event_json(&event));
+            }),
+        );
         let task = tokio::spawn(async move {
             if let Err(error) = session.await {
                 sidecar.publish(json!({
@@ -392,7 +421,7 @@ impl Sidecar {
                 }));
             }
         });
-        state.running = Some(Running { kind, task });
+        state.running = Some(Running { kind, task, stop });
         Ok(json!({ "started": kind }))
     }
 
