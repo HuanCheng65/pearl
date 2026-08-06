@@ -176,6 +176,7 @@ fn connection_close_result(error: quinn::ConnectionError) -> Result<()> {
 }
 
 async fn bridge(tcp: TcpStream, mut send: SendStream, mut recv: RecvStream) -> Result<()> {
+    configure_tcp(&tcp)?;
     let (mut tcp_read, mut tcp_write) = tcp.into_split();
     let upload = async {
         copy(&mut tcp_read, &mut send)
@@ -193,6 +194,11 @@ async fn bridge(tcp: TcpStream, mut send: SendStream, mut recv: RecvStream) -> R
     };
     tokio::try_join!(upload, download)?;
     Ok(())
+}
+
+fn configure_tcp(tcp: &TcpStream) -> Result<()> {
+    tcp.set_nodelay(true)
+        .context("enable low-latency TCP forwarding")
 }
 
 #[cfg(test)]
@@ -248,6 +254,18 @@ mod tests {
         };
         assert!(connection_close_result(quinn::ConnectionError::ApplicationClosed(close)).is_ok());
         assert!(connection_close_result(quinn::ConnectionError::LocallyClosed).is_ok());
+    }
+
+    #[tokio::test]
+    async fn configures_tcp_for_low_latency() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap());
+        let (accepted, connected) = tokio::join!(listener.accept(), client);
+        let (accepted, _) = accepted.unwrap();
+        connected.unwrap();
+
+        configure_tcp(&accepted).unwrap();
+        assert!(accepted.nodelay().unwrap());
     }
 
     #[tokio::test]

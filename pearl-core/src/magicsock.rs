@@ -53,6 +53,7 @@ use std::task::{Context, Poll, Waker};
 
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, Runtime, TokioRuntime, UdpPoller};
+use socket2::SockRef;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
@@ -91,6 +92,10 @@ const RELAY_PREFIX: u8 = 241;
 /// Packets waiting to come in through a forwarding link. Overflow drops, which
 /// is what a UDP socket would do with the same burst.
 const INJECT_QUEUE_DEPTH: usize = 256;
+
+/// Kernel buffering for bursts of QUIC packets. Operating systems may cap the
+/// value, so startup logs both the request and the effective sizes.
+const UDP_BUFFER_SIZE: usize = 4 * 1024 * 1024;
 
 /// A probe frame that arrived for a subscribed peer.
 #[derive(Debug, Clone, Copy)]
@@ -848,7 +853,24 @@ impl Drop for StunStream {
 fn wrap(socket: UdpSocket) -> io::Result<Arc<dyn AsyncUdpSocket>> {
     let socket = socket.into_std()?;
     socket.set_nonblocking(true)?;
+    tune_udp_buffers(&socket);
     TokioRuntime.wrap_udp_socket(socket)
+}
+
+fn tune_udp_buffers(socket: &std::net::UdpSocket) {
+    let socket = SockRef::from(socket);
+    if let Err(error) = socket.set_recv_buffer_size(UDP_BUFFER_SIZE) {
+        tracing::warn!(%error, "could not enlarge the UDP receive buffer");
+    }
+    if let Err(error) = socket.set_send_buffer_size(UDP_BUFFER_SIZE) {
+        tracing::warn!(%error, "could not enlarge the UDP send buffer");
+    }
+    tracing::debug!(
+        requested = UDP_BUFFER_SIZE,
+        receive = ?socket.recv_buffer_size().ok(),
+        send = ?socket.send_buffer_size().ok(),
+        "configured UDP kernel buffers",
+    );
 }
 
 /// Returns the address in the family its socket actually speaks, undoing the

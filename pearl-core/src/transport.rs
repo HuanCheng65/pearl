@@ -1,10 +1,14 @@
+use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
-use quinn::{ClientConfig, Endpoint, EndpointConfig, ServerConfig, TransportConfig, VarInt};
+use quinn::{
+    AckFrequencyConfig, ClientConfig, Endpoint, EndpointConfig, ServerConfig, TransportConfig,
+    VarInt, ZeroRttAccepted,
+};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -16,6 +20,16 @@ use crate::magicsock::MagicSocket;
 
 const ALPN: &[u8] = b"pearl/1";
 const MAX_UDP_PAYLOAD_SIZE: u16 = 1_200;
+const STREAM_WINDOW: u32 = 4 * 1024 * 1024;
+const CONNECTION_WINDOW: u32 = 8 * 1024 * 1024;
+const MAX_ACK_DELAY: Duration = Duration::from_millis(5);
+
+/// Rustls permits resumption across configs only when their certificate
+/// verifier and client credential resolver are the same Arc instances. Keep
+/// the full client config per process identity so recreated endpoints retain
+/// that security policy together with rustls's bounded session cache.
+static CLIENT_CONFIGS: LazyLock<Mutex<HashMap<NodeId, ClientConfig>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Accepts any well-formed Ed25519 self-signed certificate.
 ///
@@ -172,19 +186,33 @@ pub fn client_endpoint(socket: Arc<MagicSocket>, identity: &Identity) -> Result<
 }
 
 pub fn server_config(identity: &Identity) -> Result<ServerConfig> {
+    server_config_with_alpn(identity, ALPN)
+}
+
+fn server_config_with_alpn(identity: &Identity, alpn: &[u8]) -> Result<ServerConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = PeerVerifier::new(provider.clone());
     let mut tls = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(verifier)
         .with_single_cert(vec![identity.certificate()], identity.private_key())?;
-    tls.alpn_protocols = vec![ALPN.to_vec()];
+    tls.alpn_protocols = vec![alpn.to_vec()];
+    tls.max_early_data_size = u32::MAX;
     let mut config = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
     config.transport = transport_config();
     Ok(config)
 }
 
 pub fn client_config(identity: &Identity) -> Result<ClientConfig> {
+    let node_id = identity.node_id();
+    if let Some(config) = CLIENT_CONFIGS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&node_id)
+    {
+        return Ok(config.clone());
+    }
+
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = PeerVerifier::new(provider.clone());
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)
@@ -193,9 +221,15 @@ pub fn client_config(identity: &Identity) -> Result<ClientConfig> {
         .with_custom_certificate_verifier(verifier)
         .with_client_auth_cert(vec![identity.certificate()], identity.private_key())?;
     tls.alpn_protocols = vec![ALPN.to_vec()];
+    tls.enable_early_data = true;
     let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
     config.transport_config(transport_config());
-    Ok(config)
+    Ok(CLIENT_CONFIGS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .entry(node_id)
+        .or_insert(config)
+        .clone())
 }
 
 fn transport_config() -> Arc<TransportConfig> {
@@ -206,6 +240,16 @@ fn transport_config() -> Arc<TransportConfig> {
     ));
     config.max_concurrent_bidi_streams(VarInt::from_u32(64));
     config.max_concurrent_uni_streams(VarInt::from_u32(0));
+    config.stream_receive_window(VarInt::from_u32(STREAM_WINDOW));
+    config.receive_window(VarInt::from_u32(CONNECTION_WINDOW));
+    config.send_window(u64::from(CONNECTION_WINDOW));
+
+    let mut acknowledgements = AckFrequencyConfig::default();
+    acknowledgements.max_ack_delay(Some(MAX_ACK_DELAY));
+    config.ack_frequency_config(Some(acknowledgements));
+
+    // A single connection can move between direct and forwarded paths. The
+    // common 1200-byte ceiling keeps every queued packet valid after a switch.
     config.initial_mtu(MAX_UDP_PAYLOAD_SIZE);
     config.min_mtu(MAX_UDP_PAYLOAD_SIZE);
     config.mtu_discovery_config(None);
@@ -254,6 +298,37 @@ pub async fn connect_one(
         .context("start QUIC connection")?
         .await
         .context("complete QUIC connection")
+}
+
+/// An outgoing connection that either completed its handshake or can already
+/// carry replay-safe early data from a cached TLS session.
+pub enum ClientConnection {
+    Established(quinn::Connection),
+    ZeroRtt {
+        connection: quinn::Connection,
+        accepted: ZeroRttAccepted,
+    },
+}
+
+pub async fn connect_one_0rtt(
+    endpoint: &Endpoint,
+    peer: std::net::SocketAddr,
+    expected_peer: NodeId,
+) -> Result<ClientConnection> {
+    let server_name = format!("{expected_peer}.pearl.local");
+    let connecting = endpoint
+        .connect(peer, &server_name)
+        .context("start QUIC connection")?;
+    match connecting.into_0rtt() {
+        Ok((connection, accepted)) => Ok(ClientConnection::ZeroRtt {
+            connection,
+            accepted,
+        }),
+        Err(connecting) => connecting
+            .await
+            .map(ClientConnection::Established)
+            .context("complete QUIC connection"),
+    }
 }
 
 impl fmt::Display for PeerVerifier {
@@ -315,6 +390,27 @@ mod tests {
         assert_eq!(unmapped(connected.remote_address()), host_addr);
         accepted.close(VarInt::from_u32(0), b"test complete");
         connected.close(VarInt::from_u32(0), b"test complete");
+    }
+
+    #[tokio::test]
+    async fn a_different_protocol_major_is_rejected_during_handshake() {
+        let host_identity = Identity::generate().unwrap();
+        let guest_identity = Identity::generate().unwrap();
+        let host = endpoint(
+            bound_socket().await,
+            Some(server_config_with_alpn(&host_identity, b"pearl/other").unwrap()),
+        )
+        .unwrap();
+        let guest = guest_for(&guest_identity).await;
+        let host_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, host.local_addr().unwrap().port()));
+
+        let (accepted, connected) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(accept_one(&host), connect_one(&guest, host_addr))
+        })
+        .await
+        .unwrap();
+        assert!(accepted.is_err());
+        assert!(connected.is_err());
     }
 
     /// Binding `[::]` succeeds even where IPv6 is administratively disabled

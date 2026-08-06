@@ -10,7 +10,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 
-use crate::auth::{AuthenticationError, RejectionReason};
+use crate::auth::{AuthenticatedPeer, AuthenticationError, RejectionReason};
 use crate::gamelog::{self, MinecraftTarget};
 use crate::identity::{Identity, NodeId};
 use crate::invite::{Invite, RoomPassword};
@@ -30,6 +30,9 @@ const REJECTED_GUEST_CLOSE_CODE: u32 = 1;
 /// Closing because every path to the peer is gone, which is not the peer's
 /// fault and says nothing about whether it was welcome.
 const UNREACHABLE_PEER_CLOSE_CODE: u32 = 2;
+/// Closing because the same guest opened a newer connection, so this one is
+/// the stale half of a reconnect rather than a guest being turned away.
+const REPLACED_GUEST_CLOSE_CODE: u32 = 3;
 /// Wrong-password attempts a room tolerates before it stops admitting guests
 /// (DESIGN §3.2). Six digits are only safe because guessing is online and
 /// bounded; this is that bound. It is also a denial-of-service surface —
@@ -610,6 +613,14 @@ where
     // Who carries whom, so a path report can name the player rather than
     // saying only that something in the middle is involved.
     let mut carriers: std::collections::HashMap<NodeId, NodeId> = std::collections::HashMap::new();
+    // Which connection each guest is currently on. A guest keeps its node id
+    // across a restart, so a second connection can be authenticated while the
+    // first one's tunnel task is still winding down — up to a full idle
+    // timeout later. Every table here is keyed by node id alone, so without
+    // something to tell the two apart the older task's exit would clear the
+    // newer connection's state and report a playing guest as gone.
+    let mut generations: std::collections::HashMap<NodeId, u64> = std::collections::HashMap::new();
+    let mut connected_so_far: u64 = 0;
     let mut carried_traffic = ForwardingReport::default();
     let mut costs = JoinSet::new();
     let mut heartbeat = Instant::now() + SIGNAL_IDLE_HEARTBEAT;
@@ -839,7 +850,21 @@ where
                         emit(SessionEvent::Connected {
                             peer: authenticated.node_id,
                         });
-                        connections.insert(authenticated.node_id, connection.clone());
+                        connected_so_far += 1;
+                        let generation = connected_so_far;
+                        generations.insert(authenticated.node_id, generation);
+                        // Replacing rather than joining: one guest is one
+                        // connection. Closing the old one now, instead of
+                        // leaving it to idle out a minute from here, is what
+                        // stops a reconnecting guest from holding two.
+                        if let Some(previous) =
+                            connections.insert(authenticated.node_id, connection.clone())
+                        {
+                            previous.close(
+                                quinn::VarInt::from_u32(REPLACED_GUEST_CLOSE_CODE),
+                                b"replaced by a newer connection",
+                            );
+                        }
                         // The guest can now be one end of a forwarded path, and
                         // can carry one for someone else.
                         session.relay.add_peer(authenticated.node_id, connection.clone());
@@ -853,9 +878,14 @@ where
                                 relay_paths.clone(),
                             ),
                         };
-                        clients.insert(authenticated.node_id, services.client.clone());
+                        if let Some(previous) =
+                            clients.insert(authenticated.node_id, services.client.clone())
+                        {
+                            previous.close();
+                        }
                         tunnels.spawn(tunnel_task(
                             authenticated.node_id,
+                            generation,
                             connection,
                             session.minecraft.clone(),
                             services,
@@ -884,6 +914,16 @@ where
             }
             Some(joined) = tunnels.join_next() => {
                 let exit = joined.context("guest tunnel task panicked")?;
+                // Only the tunnel a guest is currently on may clear that
+                // guest's state.
+                if !still_current(&generations, &exit) {
+                    tracing::debug!(
+                        peer = %exit.peer,
+                        "a connection that had already been replaced finished",
+                    );
+                    continue;
+                }
+                generations.remove(&exit.peer);
                 connections.remove(&exit.peer);
                 // A route through a peer that has gone is a route to nowhere.
                 session.relay.remove_peer(exit.peer);
@@ -1299,12 +1339,15 @@ async fn handshake(
     password: RoomPassword,
     locked: bool,
 ) -> std::result::Result<(quinn::Connection, crate::auth::AuthenticatedPeer), AuthenticationError> {
-    let connection = timeout(QUIC_HANDSHAKE_TIMEOUT, incoming)
+    let connecting = incoming.accept().map_err(|error| {
+        protocol_rejection(anyhow::Error::new(error).context("accept a guest QUIC connection"))
+    })?;
+    let (connection, established) = connecting
+        .into_0rtt()
+        .expect("servers can always enter 0.5-RTT while the handshake completes");
+    let _early_data_accepted = timeout(QUIC_HANDSHAKE_TIMEOUT, established)
         .await
-        .map_err(|_| protocol_rejection(anyhow!("the guest QUIC handshake timed out")))?
-        .map_err(|error| {
-            protocol_rejection(anyhow::Error::new(error).context("accept a guest QUIC connection"))
-        })?;
+        .map_err(|_| protocol_rejection(anyhow!("the guest QUIC handshake timed out")))?;
     let authenticated = timeout(
         CHANNEL_AUTH_TIMEOUT,
         crate::auth::authenticate_host(&connection, &identity, password, locked),
@@ -1339,20 +1382,103 @@ fn protocol_rejection(detail: anyhow::Error) -> AuthenticationError {
     }
 }
 
+async fn connect_authenticated(
+    endpoint: &quinn::Endpoint,
+    address: SocketAddr,
+    identity: &Identity,
+    password: RoomPassword,
+    expected_peer: NodeId,
+) -> Result<(quinn::Connection, AuthenticatedPeer)> {
+    let connecting = timeout(
+        QUIC_HANDSHAKE_TIMEOUT,
+        transport::connect_one_0rtt(endpoint, address, expected_peer),
+    )
+    .await
+    .context("wait for the peer QUIC handshake")??;
+
+    let (connection, authenticated) = match connecting {
+        transport::ClientConnection::Established(connection) => {
+            let authenticated = timeout(
+                CHANNEL_AUTH_TIMEOUT,
+                crate::auth::authenticate_guest(&connection, identity, password),
+            )
+            .await
+            .context("wait for channel authentication")??;
+            (connection, authenticated)
+        }
+        transport::ClientConnection::ZeroRtt {
+            connection,
+            accepted,
+        } => {
+            let authenticated = timeout(
+                QUIC_HANDSHAKE_TIMEOUT + CHANNEL_AUTH_TIMEOUT,
+                crate::auth::authenticate_guest_0rtt(
+                    &connection,
+                    identity,
+                    password,
+                    expected_peer,
+                    accepted,
+                ),
+            )
+            .await
+            .context("wait for early channel authentication")??;
+            (connection, authenticated)
+        }
+    };
+
+    if authenticated.node_id != expected_peer {
+        bail!("the authenticated connection reached a different room member");
+    }
+    Ok((connection, authenticated))
+}
+
 struct TunnelExit {
     peer: NodeId,
+    /// Which of the peer's connections this was, so an exit that arrives after
+    /// the same guest has reconnected can be told from the current one's.
+    generation: u64,
     result: Result<()>,
+}
+
+/// Whether an ended tunnel is still the one its guest is on.
+///
+/// Everything a guest owns here is keyed by node id, and a guest keeps its node
+/// id across a restart. So an exit can arrive after a newer connection has
+/// already replaced all of it, and acting on that exit would take a guest that
+/// is playing off the air.
+fn still_current(generations: &std::collections::HashMap<NodeId, u64>, exit: &TunnelExit) -> bool {
+    generations.get(&exit.peer) == Some(&exit.generation)
 }
 
 async fn tunnel_task(
     peer: NodeId,
+    generation: u64,
     connection: quinn::Connection,
     minecraft: MinecraftTarget,
     services: PeerServices,
 ) -> TunnelExit {
     TunnelExit {
         peer,
+        generation,
         result: tunnel::run_host_proxy(connection, minecraft, Some(services)).await,
+    }
+}
+
+/// Closes a join's endpoint however the join ends.
+///
+/// Dropping a `JoinHandle` detaches its task rather than stopping it, and an
+/// endpoint nobody closes goes on answering. A join has several ways to fail
+/// after both exist — a wrong password, a local port already taken — and each
+/// one used to leave a relay accept loop and a path heartbeat running for the
+/// life of the process, one more set for every retry the launcher makes.
+/// Tying the cleanup to a scope rather than to one return path is what makes
+/// that true of every return path, including the ones added later.
+struct EndpointGuard(quinn::Endpoint);
+
+impl Drop for EndpointGuard {
+    fn drop(&mut self) {
+        self.0
+            .close(quinn::VarInt::from_u32(0), b"Pearl guest stopped");
     }
 }
 
@@ -1393,6 +1519,10 @@ where
     // their packets, and the only way in is a connection they open here.
     let endpoint = transport::peer_endpoint(socket.clone(), &identity)
         .context("configure guest QUIC endpoint")?;
+    let _endpoint_guard = EndpointGuard(endpoint.clone());
+    // A `JoinSet` aborts what it holds when it is dropped, which is what makes
+    // the background tasks below end with the join rather than outlive it.
+    let mut background = JoinSet::new();
 
     signal
         .publish(&report.candidates, &report.nat)
@@ -1419,7 +1549,7 @@ where
     let relay = Relay::new(identity.node_id());
     let mut links = JoinSet::new();
     let mut legs = JoinSet::new();
-    let serving = tokio::spawn(serve_relay_peers(
+    background.spawn(serve_relay_peers(
         endpoint.clone(),
         identity.clone(),
         options.invite.password(),
@@ -1554,7 +1684,7 @@ where
     // QUIC handshake is still running finds it rather than punching over it.
     let discoveries = Discoveries::default();
     discoveries.insert(peer, found);
-    let path_task = tokio::spawn(path::maintain(path::PathTask {
+    background.spawn(path::maintain(path::PathTask {
         socket: socket.clone(),
         probes,
         local: identity.node_id(),
@@ -1564,18 +1694,15 @@ where
         updates: path_updates.clone(),
         discovered,
     }));
-    let connection = timeout(
-        QUIC_HANDSHAKE_TIMEOUT,
-        transport::connect_one(&endpoint, host_addr),
+    let (connection, authenticated) = connect_authenticated(
+        &endpoint,
+        host_addr,
+        &identity,
+        options.invite.password(),
+        peer,
     )
     .await
-    .context("wait for host QUIC handshake")??;
-    let authenticated = timeout(
-        CHANNEL_AUTH_TIMEOUT,
-        crate::auth::authenticate_guest(&connection, &identity, options.invite.password()),
-    )
-    .await
-    .context("wait for channel authentication")??;
+    .context("connect and authenticate with the host")?;
 
     emit(SessionEvent::Connected {
         peer: authenticated.node_id,
@@ -1590,7 +1717,13 @@ where
     // The room now looks like a LAN world to the game, so it shows up in the
     // multiplayer list instead of having to be typed into Direct Connection.
     let motd = lan_room_name(&host_name);
-    let announcer = tokio::spawn(lan::announce(motd.clone(), local_addr.port()));
+    let announced = motd.clone();
+    let announce_port = local_addr.port();
+    background.spawn(async move {
+        if let Err(error) = lan::announce(announced, announce_port).await {
+            tracing::warn!("stopped announcing the room to the local network: {error:#}");
+        }
+    });
     emit(SessionEvent::AnnouncedToLan { motd });
 
     // A guest forwards too: another player in the room may have no way to
@@ -1622,12 +1755,9 @@ where
         &mut emit,
     )
     .await;
-    path_task.abort();
-    announcer.abort();
-    serving.abort();
-    links.abort_all();
-    legs.abort_all();
-    endpoint.close(quinn::VarInt::from_u32(0), b"Pearl guest stopped");
+    // `background`, `links` and `legs` abort what they hold as they go out of
+    // scope, and `_endpoint_guard` closes the endpoint, on this path and on
+    // every early return above it.
     result
 }
 
@@ -1809,20 +1939,17 @@ async fn try_relay_through(
         discovered,
     }));
 
-    let connection = timeout(
-        QUIC_HANDSHAKE_TIMEOUT,
-        transport::connect_one(search.endpoint, address),
-    )
-    .await
-    .context("wait for the carrying player's QUIC handshake")??;
     // The same room password: a player who cannot prove they belong here is not
     // one this machine will trust to carry, nor one that will carry for it.
-    timeout(
-        CHANNEL_AUTH_TIMEOUT,
-        crate::auth::authenticate_guest(&connection, search.identity, search.password),
+    let (connection, _) = connect_authenticated(
+        search.endpoint,
+        address,
+        search.identity,
+        search.password,
+        peer,
     )
     .await
-    .context("wait for the carrying player's authentication")??;
+    .context("connect and authenticate with the carrying player")?;
 
     search.relay.add_peer(peer, connection.clone());
     let client = RelayClient::new(
@@ -2510,6 +2637,50 @@ mod tests {
     fn rejects_ambiguous_host_snapshots() {
         let peers = [peer("host"), peer("host")];
         assert!(room_host(&peers).is_err());
+    }
+
+    /// A guest that restarts its app comes back with the same node id, and the
+    /// host's tables are keyed by that alone. The old connection can idle on
+    /// for a minute after the new one is already carrying the game, so its
+    /// eventual exit must not be allowed to clear the new one's path, relay
+    /// registration and client, or report a playing guest as disconnected.
+    #[test]
+    fn an_old_connection_ending_does_not_disconnect_a_guest_that_came_back() {
+        let peer = Identity::generate().unwrap().node_id();
+        let other = Identity::generate().unwrap().node_id();
+        let mut generations = std::collections::HashMap::from([(peer, 1), (other, 2)]);
+
+        let first = TunnelExit {
+            peer,
+            generation: 1,
+            result: Ok(()),
+        };
+        assert!(
+            still_current(&generations, &first),
+            "the only connection a guest has is the current one",
+        );
+
+        // The guest restarts and authenticates again while the first tunnel is
+        // still winding down.
+        generations.insert(peer, 3);
+        assert!(
+            !still_current(&generations, &first),
+            "the superseded tunnel must not clear what replaced it",
+        );
+
+        let second = TunnelExit {
+            peer,
+            generation: 3,
+            result: Ok(()),
+        };
+        assert!(
+            still_current(&generations, &second),
+            "the connection the guest is actually on still cleans up after itself",
+        );
+        assert!(
+            !still_current(&std::collections::HashMap::new(), &second),
+            "a guest with nothing registered has nothing left to clear",
+        );
     }
 
     /// Anyone who learns the punched address can open a QUIC connection, so a

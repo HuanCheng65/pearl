@@ -29,7 +29,7 @@
 use std::fmt;
 
 use anyhow::{Context, Result, bail};
-use quinn::{Connection, RecvStream, SendStream};
+use quinn::{Connection, RecvStream, SendStream, ZeroRttAccepted};
 use ring::hkdf;
 use spake2::{Ed25519Group, Identity as PakeIdentity, Password, Spake2};
 use subtle::ConstantTimeEq;
@@ -174,12 +174,10 @@ pub async fn authenticate_guest(
 ) -> Result<AuthenticatedPeer> {
     let host = transport::peer_node_id(connection).context("read the host certificate identity")?;
     let guest = identity.node_id();
-
-    let (mut send, mut recv) = connection
+    let (mut send, recv) = connection
         .open_bi()
         .await
         .context("open the authentication stream")?;
-
     let (state, guest_message) = Spake2::<Ed25519Group>::start_b(
         &Password::new(password.as_bytes()),
         &PakeIdentity::new(host.as_bytes()),
@@ -187,6 +185,59 @@ pub async fn authenticate_guest(
     );
     write_pake(&mut send, INIT_MAGIC, &guest_message, true).await?;
 
+    finish_guest_auth(connection, state, send, recv, host, guest).await
+}
+
+/// Starts the replay-safe half of authentication in TLS early data.
+///
+/// The invitation's room membership still comes from SPAKE2, and its final
+/// confirmation still waits for the completed connection's exporter. A server
+/// that rejects early data gets a fresh ordinary authentication stream on the
+/// same connection.
+pub async fn authenticate_guest_0rtt(
+    connection: &Connection,
+    identity: &Identity,
+    password: RoomPassword,
+    expected_host: NodeId,
+    accepted: ZeroRttAccepted,
+) -> Result<AuthenticatedPeer> {
+    let guest = identity.node_id();
+    let early: Result<_> = async {
+        let (mut send, recv) = connection
+            .open_bi()
+            .await
+            .context("open the early authentication stream")?;
+        let (state, guest_message) = Spake2::<Ed25519Group>::start_b(
+            &Password::new(password.as_bytes()),
+            &PakeIdentity::new(expected_host.as_bytes()),
+            &PakeIdentity::new(guest.as_bytes()),
+        );
+        write_pake(&mut send, INIT_MAGIC, &guest_message, true).await?;
+        Ok((state, send, recv))
+    }
+    .await;
+
+    if !accepted.await {
+        tracing::debug!(host = %expected_host, "TLS early data was declined; retrying authentication");
+        return authenticate_guest(connection, identity, password).await;
+    }
+
+    let host = transport::peer_node_id(connection).context("read the host certificate identity")?;
+    if host != expected_host {
+        bail!("the connected host identity differs from the room member that was selected");
+    }
+    let (state, send, recv) = early?;
+    finish_guest_auth(connection, state, send, recv, host, guest).await
+}
+
+async fn finish_guest_auth(
+    connection: &Connection,
+    state: Spake2<Ed25519Group>,
+    mut send: SendStream,
+    mut recv: RecvStream,
+    host: NodeId,
+    guest: NodeId,
+) -> Result<AuthenticatedPeer> {
     // A host that has stopped admitting guests answers with a result instead
     // of a challenge, so both shapes have to be expected here.
     let host_message = match read_host_reply(&mut recv).await? {
@@ -283,14 +334,18 @@ async fn read_pake(recv: &mut RecvStream, magic: [u8; 4], versioned: bool) -> Re
         recv.read_exact(&mut version)
             .await
             .context("read the authentication version")?;
-        if version[0] != AUTH_VERSION {
-            bail!(
-                "the peer speaks authentication version {} and this build speaks {AUTH_VERSION}",
-                version[0],
-            );
-        }
+        validate_auth_version(version[0])?;
     }
     read_pake_body(recv).await
+}
+
+fn validate_auth_version(version: u8) -> Result<()> {
+    if version != AUTH_VERSION {
+        bail!(
+            "the peer speaks authentication version {version} and this build speaks {AUTH_VERSION}"
+        );
+    }
+    Ok(())
 }
 
 async fn read_pake_body(recv: &mut RecvStream) -> Result<Vec<u8>> {
@@ -388,7 +443,10 @@ mod tests {
     use super::*;
     use crate::magicsock::MagicSocket;
     use crate::network::SocketSet;
-    use crate::transport::{accept_one, client_endpoint, connect_one, host_endpoint};
+    use crate::transport::{
+        ClientConnection, accept_one, client_endpoint, connect_one, connect_one_0rtt,
+        host_endpoint, server_config,
+    };
 
     async fn bound_socket() -> Arc<MagicSocket> {
         MagicSocket::new(SocketSet::bind(0).await.unwrap()).unwrap()
@@ -420,6 +478,49 @@ mod tests {
         RoomPassword::from_u32(value).unwrap()
     }
 
+    async fn accept_and_authenticate(
+        endpoint: quinn::Endpoint,
+        identity: Identity,
+        password: RoomPassword,
+    ) -> (Connection, AuthenticatedPeer) {
+        let incoming = endpoint.accept().await.unwrap();
+        let connecting = incoming.accept().unwrap();
+        let (connection, established) = connecting.into_0rtt().unwrap();
+        let _early_data_accepted = established.await;
+        let authenticated = authenticate_host(&connection, &identity, password, false)
+            .await
+            .unwrap();
+        (connection, authenticated)
+    }
+
+    async fn seed_resumption(
+        host: &quinn::Endpoint,
+        guest: &quinn::Endpoint,
+        host_addr: SocketAddr,
+        host_identity: &Identity,
+        guest_identity: &Identity,
+        password: RoomPassword,
+    ) {
+        let accepting = tokio::spawn(accept_and_authenticate(
+            host.clone(),
+            host_identity.clone(),
+            password,
+        ));
+        let ClientConnection::Established(connection) =
+            connect_one_0rtt(guest, host_addr, host_identity.node_id())
+                .await
+                .unwrap()
+        else {
+            panic!("the first connection cannot have resumption state");
+        };
+        authenticate_guest(&connection, guest_identity, password)
+            .await
+            .unwrap();
+        let (accepted, _) = accepting.await.unwrap();
+        connection.close(quinn::VarInt::from_u32(0), b"resumption seeded");
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), accepted.closed()).await;
+    }
+
     #[tokio::test]
     async fn the_same_password_authenticates_both_directions() {
         let host_identity = Identity::generate().unwrap();
@@ -441,6 +542,113 @@ mod tests {
             host_identity.node_id(),
             "the guest learns it reached the real host",
         );
+    }
+
+    #[tokio::test]
+    async fn a_resumed_connection_authenticates_with_zero_rtt() {
+        let host_identity = Identity::generate().unwrap();
+        let guest_identity = Identity::generate().unwrap();
+        let shared = password(517_304);
+        let host = host_endpoint(bound_socket().await, &host_identity).unwrap();
+        let guest = client_endpoint(bound_socket().await, &guest_identity).unwrap();
+        let host_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, host.local_addr().unwrap().port()));
+        seed_resumption(
+            &host,
+            &guest,
+            host_addr,
+            &host_identity,
+            &guest_identity,
+            shared,
+        )
+        .await;
+        guest.close(quinn::VarInt::from_u32(0), b"replace client endpoint");
+        drop(guest);
+        let guest = client_endpoint(bound_socket().await, &guest_identity).unwrap();
+
+        let accepting = tokio::spawn(accept_and_authenticate(
+            host.clone(),
+            host_identity.clone(),
+            shared,
+        ));
+        let ClientConnection::ZeroRtt {
+            connection,
+            accepted,
+        } = connect_one_0rtt(&guest, host_addr, host_identity.node_id())
+            .await
+            .unwrap()
+        else {
+            panic!("the first connection should have supplied resumption state");
+        };
+        let authenticated = authenticate_guest_0rtt(
+            &connection,
+            &guest_identity,
+            shared,
+            host_identity.node_id(),
+            accepted,
+        )
+        .await
+        .unwrap();
+        assert_eq!(authenticated.node_id, host_identity.node_id());
+        let (_, host_authenticated) = accepting.await.unwrap();
+        assert_eq!(host_authenticated.node_id, guest_identity.node_id());
+    }
+
+    #[tokio::test]
+    async fn rejected_zero_rtt_falls_back_to_fresh_authentication() {
+        let host_identity = Identity::generate().unwrap();
+        let guest_identity = Identity::generate().unwrap();
+        let shared = password(517_304);
+        let host = host_endpoint(bound_socket().await, &host_identity).unwrap();
+        let guest = client_endpoint(bound_socket().await, &guest_identity).unwrap();
+        let host_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, host.local_addr().unwrap().port()));
+        seed_resumption(
+            &host,
+            &guest,
+            host_addr,
+            &host_identity,
+            &guest_identity,
+            shared,
+        )
+        .await;
+
+        // A fresh server config has the same identity and an empty resumption
+        // store, which makes it complete TLS while declining the early stream.
+        host.set_server_config(Some(server_config(&host_identity).unwrap()));
+        let accepting = tokio::spawn(accept_and_authenticate(
+            host.clone(),
+            host_identity.clone(),
+            shared,
+        ));
+        let ClientConnection::ZeroRtt {
+            connection,
+            accepted,
+        } = connect_one_0rtt(&guest, host_addr, host_identity.node_id())
+            .await
+            .unwrap()
+        else {
+            panic!("the client should still have its cached resumption state");
+        };
+        let authenticated = authenticate_guest_0rtt(
+            &connection,
+            &guest_identity,
+            shared,
+            host_identity.node_id(),
+            accepted,
+        )
+        .await
+        .unwrap();
+        assert_eq!(authenticated.node_id, host_identity.node_id());
+        let (_, host_authenticated) = accepting.await.unwrap();
+        assert_eq!(host_authenticated.node_id, guest_identity.node_id());
+    }
+
+    #[test]
+    fn authentication_versions_are_checked_explicitly() {
+        assert!(validate_auth_version(AUTH_VERSION).is_ok());
+        let future = AUTH_VERSION.wrapping_add(1);
+        let error = validate_auth_version(future).unwrap_err();
+        assert!(error.to_string().contains(&future.to_string()));
+        assert!(error.to_string().contains(&AUTH_VERSION.to_string()));
     }
 
     #[tokio::test]
