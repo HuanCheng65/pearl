@@ -26,6 +26,11 @@ use crate::{lan, path, probe, punch, relay, transport, tunnel};
 const QUIC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const CHANNEL_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const SIGNAL_IDLE_HEARTBEAT: Duration = Duration::from_secs(30);
+/// How often the routes this node carries are checked for having gone idle.
+///
+/// Comfortably inside a route's own idle lifetime, so nothing this node carries
+/// outlives its usefulness by more than one pass.
+const RELAY_SWEEP_INTERVAL: Duration = Duration::from_secs(20);
 const REJECTED_GUEST_CLOSE_CODE: u32 = 1;
 /// Closing because every path to the peer is gone, which is not the peer's
 /// fault and says nothing about whether it was welcome.
@@ -671,6 +676,7 @@ where
     let mut carried_traffic = ForwardingReport::default();
     let mut costs = JoinSet::new();
     let mut heartbeat = Instant::now() + SIGNAL_IDLE_HEARTBEAT;
+    let mut housekeeping = Instant::now() + RELAY_SWEEP_INTERVAL;
     let mut addresses = AddressWatch::new(
         session.socket.clone(),
         session.probe.clone(),
@@ -992,7 +998,7 @@ where
                 generations.remove(&exit.peer);
                 connections.remove(&exit.peer);
                 // A route through a peer that has gone is a route to nowhere.
-                session.relay.remove_peer(exit.peer);
+                relay::announce_closed(session.relay.remove_peer(exit.peer)).await;
                 if let Some(client) = clients.remove(&exit.peer) {
                     client.close();
                 }
@@ -1010,9 +1016,14 @@ where
                 if let Some(client) = signal.as_mut() {
                     let _ = client.ping().await;
                 }
-                // More often than a route's idle lifetime, so nothing this node
-                // carries outlives its usefulness by more than one beat.
-                session.relay.sweep();
+            }
+            // On its own timer, not the heartbeat's. That one is pushed forward
+            // by every message the room delivers, so in a busy room — the kind
+            // with forwarding to do — reclaiming was postponed for exactly as
+            // long as there was something to reclaim.
+            _ = sleep_until(housekeeping) => {
+                housekeeping = Instant::now() + RELAY_SWEEP_INTERVAL;
+                relay::announce_closed(session.relay.sweep()).await;
                 if let Some(report) = carried_traffic.sample(&session.relay) {
                     emit(report);
                 }

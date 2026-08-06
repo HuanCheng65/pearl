@@ -35,7 +35,7 @@
 //! fragment drops the packet, which is correct: the inner connection treats it
 //! as the loss it is and retransmits.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -83,6 +83,13 @@ const REASSEMBLY_LIFETIME: Duration = Duration::from_millis(250);
 /// A packet needing more than this many fragments is not a QUIC packet.
 const MAX_FRAGMENTS: u8 = 4;
 
+/// How many packets may be part-way assembled on one route at once.
+///
+/// Enough to absorb the reordering a queue introduces between neighbours,
+/// which is all that was ever losing packets here; a bound this small also
+/// keeps what a peer can hold open to a few tens of kilobytes per route.
+const MAX_PARTIAL_PACKETS: usize = 4;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RelayMessage {
@@ -106,6 +113,15 @@ pub enum RelayMessage {
         route: u32,
         peer: NodeId,
         max_payload: usize,
+    },
+    /// Pushed to both ends of a route the forwarding node has reclaimed.
+    ///
+    /// Only the node in the middle knows a route has ended — because one end
+    /// left, or because nothing used it. Without being told, the endpoints keep
+    /// an address that goes nowhere, keep probing it, and mint another one
+    /// every time the pair is re-established.
+    Closed {
+        route: u32,
     },
 }
 
@@ -196,16 +212,36 @@ fn decode_header(datagram: &[u8]) -> Option<(Header, &[u8])> {
     Some((header, &datagram[HEADER_LEN..]))
 }
 
-/// Puts one packet back together from the fragments it arrived in.
+/// Puts packets back together from the fragments they arrived in.
 ///
-/// One packet at a time: fragments travel back to back on the same connection,
-/// so anything that interleaves has already lost a race the inner connection
-/// will notice and repair.
+/// A few at a time rather than one. Fragments of consecutive packets leave
+/// back to back and QUIC datagrams carry no ordering guarantee, so a single
+/// slot turned one swapped pair into two lost packets: the newer fragment
+/// discarded the older packet's parts, and the older one then discarded the
+/// newer's. A join burst is both when every packet fragments and when queues
+/// reorder them, so that was the case worth surviving.
 #[derive(Debug, Default)]
 struct Reassembly {
+    /// In arrival order, oldest first, so making room drops the least likely to
+    /// still be completed.
+    partial: VecDeque<Partial>,
+}
+
+#[derive(Debug)]
+struct Partial {
     sequence: u16,
-    started: Option<Instant>,
+    started: Instant,
     parts: Vec<Option<Vec<u8>>>,
+}
+
+impl Partial {
+    fn new(header: &Header) -> Self {
+        Self {
+            sequence: header.sequence,
+            started: Instant::now(),
+            parts: vec![None; usize::from(header.count)],
+        }
+    }
 }
 
 impl Reassembly {
@@ -213,25 +249,37 @@ impl Reassembly {
         if header.count == 1 {
             return Some(payload.to_vec());
         }
-        let stale = self
-            .started
-            .is_none_or(|started| started.elapsed() > REASSEMBLY_LIFETIME);
-        if self.sequence != header.sequence || stale {
-            self.sequence = header.sequence;
-            self.started = Some(Instant::now());
-            self.parts = vec![None; usize::from(header.count)];
-        }
-        if self.parts.len() != usize::from(header.count) {
+        self.partial
+            .retain(|partial| partial.started.elapsed() <= REASSEMBLY_LIFETIME);
+
+        let position = match self
+            .partial
+            .iter()
+            .position(|partial| partial.sequence == header.sequence)
+        {
+            // A sequence that comes back with a different shape is a different
+            // packet: the counter wrapped, or a peer sent something it should
+            // not have. Either way the parts held under it are not this one's.
+            Some(position) if self.partial[position].parts.len() != usize::from(header.count) => {
+                self.partial[position] = Partial::new(&header);
+                position
+            }
+            Some(position) => position,
+            None => {
+                if self.partial.len() >= MAX_PARTIAL_PACKETS {
+                    self.partial.pop_front();
+                }
+                self.partial.push_back(Partial::new(&header));
+                self.partial.len() - 1
+            }
+        };
+
+        self.partial[position].parts[usize::from(header.index)] = Some(payload.to_vec());
+        if self.partial[position].parts.iter().any(Option::is_none) {
             return None;
         }
-        self.parts[usize::from(header.index)] = Some(payload.to_vec());
-        if self.parts.iter().any(Option::is_none) {
-            return None;
-        }
-        let packet = self.parts.iter().flatten().flatten().copied().collect();
-        self.started = None;
-        self.parts.clear();
-        Some(packet)
+        let complete = self.partial.remove(position).expect("just indexed");
+        Some(complete.parts.into_iter().flatten().flatten().collect())
     }
 }
 
@@ -336,10 +384,23 @@ impl Relay {
 
     /// Drops a peer and every route that depended on it. A player leaving must
     /// not leave a route pointing at a connection that is gone.
-    pub fn remove_peer(&self, peer: NodeId) {
+    /// Drops a peer and every route through it, returning the ends still
+    /// reachable so they can be told the route is gone.
+    pub fn remove_peer(&self, peer: NodeId) -> Vec<ClosedRoute> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.peers.remove(&peer);
-        state.routes.retain(|_, route| !route.ends.contains(&peer));
+        let mut closed = Vec::new();
+        state.routes.retain(|id, route| {
+            if !route.ends.contains(&peer) {
+                return true;
+            }
+            closed.push(ClosedRoute {
+                route: *id,
+                ends: route.connections.clone(),
+            });
+            false
+        });
+        closed
     }
 
     /// Opens a route between `from` and `dst`, or explains why not.
@@ -352,9 +413,6 @@ impl Relay {
             return Err("a route needs two different peers".to_owned());
         }
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.routes.len() >= MAX_ROUTES {
-            return Err("this node is already carrying as much as it will".to_owned());
-        }
         let Some(from_connection) = state.peers.get(&from).cloned() else {
             return Err("the asking peer is not authenticated here".to_owned());
         };
@@ -376,6 +434,9 @@ impl Relay {
 
         // Reuse an existing route for the same pair rather than stacking them
         // up: a peer that retries after a lost reply should not cost a slot.
+        // Checked before the table's limit, or the retry the reuse exists to
+        // absorb is the one a full table refuses — while the route it was
+        // asking for sits right there, open.
         if let Some((id, route)) = state
             .routes
             .iter_mut()
@@ -383,6 +444,9 @@ impl Relay {
         {
             route.last_used = Instant::now();
             return Ok((*id, max_payload));
+        }
+        if state.routes.len() >= MAX_ROUTES {
+            return Err("this node is already carrying as much as it will".to_owned());
         }
 
         state.next_route = state.next_route.wrapping_add(1);
@@ -457,16 +521,22 @@ impl Relay {
         sent
     }
 
-    /// Reclaims routes nobody is using.
-    pub fn sweep(&self) {
+    /// Reclaims routes nobody is using, and returns their ends to be told.
+    pub fn sweep(&self) -> Vec<ClosedRoute> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut closed = Vec::new();
         state.routes.retain(|id, route| {
             let keep = route.last_used.elapsed() < ROUTE_IDLE;
             if !keep {
                 tracing::info!(route = *id, "reclaimed an idle route");
+                closed.push(ClosedRoute {
+                    route: *id,
+                    ends: route.connections.clone(),
+                });
             }
             keep
         });
+        closed
     }
 
     /// Everything this node has carried, across every route.
@@ -531,6 +601,32 @@ pub struct RelayClient {
     /// forwarding node telling it — and the session has to be told in turn, or
     /// nothing would ever probe the new path.
     discovered: mpsc::Sender<CarriedPath>,
+}
+
+/// A route this node has stopped carrying, and the ends that were on it.
+#[derive(Debug)]
+pub struct ClosedRoute {
+    route: u32,
+    ends: [Connection; 2],
+}
+
+/// Tells the ends of reclaimed routes that they are gone.
+///
+/// Best effort by nature: an end that has already left is the usual reason a
+/// route was reclaimed, and one that cannot be reached will find out the way it
+/// always did, by the path going quiet.
+pub async fn announce_closed(closed: Vec<ClosedRoute>) {
+    for gone in closed {
+        for connection in &gone.ends {
+            let notice = RelayMessage::Closed { route: gone.route };
+            if let Err(error) = announce(connection, &notice).await {
+                tracing::debug!(
+                    route = gone.route,
+                    "could not tell an end its route was reclaimed: {error:#}",
+                );
+            }
+        }
+    }
 }
 
 /// A way to reach one peer through another.
@@ -615,12 +711,41 @@ impl RelayClient {
         );
         drop(routes);
         tracing::info!(route, %peer, %address, "a forwarded path to a peer is open");
-        let _ = self.discovered.try_send(CarriedPath {
-            peer,
-            carrier: self.carrier,
-            address,
-        });
+        if self
+            .discovered
+            .try_send(CarriedPath {
+                peer,
+                carrier: self.carrier,
+                address,
+            })
+            .is_err()
+        {
+            // Nothing was told, and adopting again returns early, so nothing
+            // ever would be: the route would stay open on the wire and
+            // invisible to path selection for the rest of the session. Letting
+            // go of it leaves the next attempt able to announce properly.
+            tracing::warn!(route, %peer, "could not offer a forwarded path; letting it go");
+            self.release(route);
+        }
         address
+    }
+
+    /// Lets go of a route the forwarding node has reclaimed.
+    pub fn release(&self, route: u32) {
+        let gone = self
+            .routes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&route);
+        let Some(gone) = gone else {
+            return;
+        };
+        self.socket.remove_relay(gone.address);
+        tracing::info!(
+            route,
+            peer = %gone.peer,
+            "a forwarded path was reclaimed by the node carrying it",
+        );
     }
 
     /// The address standing for a route to `peer`, if one is open.
@@ -755,6 +880,7 @@ pub async fn handle_control_stream(
         } => {
             services.client.adopt(route, peer, max_payload);
         }
+        RelayMessage::Closed { route } => services.client.release(route),
         other => bail!("a peer opened a forwarding stream with {other:?}"),
     }
     let _ = send.finish();
@@ -844,6 +970,39 @@ mod tests {
         assert_eq!(
             reassembly.accept(completing, b" continues"),
             Some(b"a new packet continues".to_vec()),
+        );
+    }
+
+    /// Fragments of consecutive packets leave back to back and QUIC datagrams
+    /// are not ordered, so neighbours arriving swapped is ordinary — and with
+    /// one slot it cost both packets rather than neither. A join burst is when
+    /// every packet fragments and when queues reorder them, so this is the case
+    /// that mattered.
+    #[test]
+    fn two_packets_interleaved_by_reordering_both_survive() {
+        let mut reassembly = Reassembly::default();
+        let first = Header {
+            role: ROLE_DELIVER,
+            route: 1,
+            sequence: 10,
+            index: 0,
+            count: 2,
+        };
+        let second = Header {
+            sequence: 11,
+            ..first
+        };
+
+        assert_eq!(reassembly.accept(first, b"packet ten"), None);
+        // The next packet's opening fragment overtakes the first's tail.
+        assert_eq!(reassembly.accept(second, b"packet eleven"), None);
+        assert_eq!(
+            reassembly.accept(Header { index: 1, ..first }, b" arrives"),
+            Some(b"packet ten arrives".to_vec()),
+        );
+        assert_eq!(
+            reassembly.accept(Header { index: 1, ..second }, b" too"),
+            Some(b"packet eleven too".to_vec()),
         );
     }
 
