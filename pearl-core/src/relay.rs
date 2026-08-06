@@ -417,11 +417,16 @@ impl Relay {
             return false;
         };
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if !state.node_allowance.spend(datagram.len()) {
-            tracing::debug!(%sender, "dropped a forwarded packet: this node is at its limit");
-            return false;
-        }
+        let state = &mut *state;
         let Some(route) = state.routes.get_mut(&header.route) else {
+            return false;
+        };
+        // Nothing is charged before the sender is known to be an end of this
+        // route. Route ids are small sequential integers, so anyone in the room
+        // who guesses one could otherwise spend the node's shared allowance —
+        // what every other route on this machine is carried on — with packets
+        // they were never authorized to send.
+        let Some(connection) = route.other(sender).cloned() else {
             return false;
         };
         if !route.allowance.spend(datagram.len()) {
@@ -431,9 +436,15 @@ impl Relay {
             );
             return false;
         }
-        let Some(connection) = route.other(sender) else {
+        // The machine's own budget is charged last, so it is only spent on what
+        // a route was within its limit to send. Charging the offered load
+        // instead would let one route in a join burst consume the whole node's
+        // capacity with packets that are about to be dropped anyway, starving
+        // the small latency-sensitive routes beside it.
+        if !state.node_allowance.spend(datagram.len()) {
+            tracing::debug!(%sender, "dropped a forwarded packet: this node is at its limit");
             return false;
-        };
+        }
         // Only the role byte changes: the fragmentation was sized for both legs
         // when the route opened, so the bytes pass through untouched.
         let mut frame = datagram.to_vec();
@@ -897,6 +908,36 @@ mod tests {
             "the first second is available at once"
         );
         assert!(!allowance.spend(1_000), "the budget is spent");
+    }
+
+    /// Route ids are small sequential integers, so naming one is not evidence
+    /// of anything. Until the sender is known to be an end of the route, a
+    /// packet must not be able to spend the budget the node's real routes —
+    /// other people's games — are carried on.
+    #[test]
+    fn a_packet_on_a_route_the_sender_is_not_on_costs_the_node_nothing() {
+        let relay = Relay::new(node());
+        let mut datagram = vec![0_u8; HEADER_LEN + 1_000];
+        datagram[0] = ROLE_FORWARD;
+        datagram[1..5].copy_from_slice(&1_u32.to_be_bytes());
+        datagram[8] = 1; // one fragment of one
+
+        let available = |relay: &Relay| {
+            relay
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .node_allowance
+                .available
+        };
+
+        let before = available(&relay);
+        assert!(!relay.forward(node(), &datagram), "the route does not exist");
+        assert_eq!(
+            before,
+            available(&relay),
+            "an unauthorized packet spent the node's allowance",
+        );
     }
 
     #[test]
