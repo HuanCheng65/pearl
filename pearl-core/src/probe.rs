@@ -318,6 +318,11 @@ struct CacheKey {
     /// it to an IPv4-only socket and it describes addresses that socket cannot
     /// send from, so the two are not interchangeable.
     ipv6: bool,
+    /// Whether a forwarded port was asked for. A report measured without one
+    /// carries no mapped candidate and says forwarding is off — answering a
+    /// session that did ask with it means never requesting the mapping at all,
+    /// and the report it is shown describes a machine it did not configure.
+    port_mapping: bool,
 }
 
 static PROBE_CACHE: Mutex<Option<(CacheKey, Instant, ProbeReport)>> = Mutex::new(None);
@@ -333,6 +338,7 @@ pub async fn run_bound(options: ProbeOptions) -> io::Result<BoundProbe> {
         addresses: interface_addresses()?,
         stun_servers: options.stun_servers.clone(),
         ipv6: sockets.supports_ipv6(),
+        port_mapping: options.port_mapping,
     };
 
     let mut report = match cached(&key) {

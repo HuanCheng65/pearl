@@ -105,6 +105,16 @@ const RENEW_CEILING: Duration = Duration::from_secs(600);
 /// Never renew faster than this, however short a lease a gateway hands back.
 const RENEW_FLOOR: Duration = Duration::from_secs(15);
 
+/// How long to leave a mapping whose lease the gateway never told us about.
+///
+/// UPnP grants without saying what it granted, so there is no lease to pace
+/// against — and a router is free to clamp the two hours asked for down to a
+/// couple of minutes. Waiting out the ceiling would then leave the room
+/// advertising a mapping that lapsed several minutes ago. Checking is one
+/// request to a device on the same network, so doing it often costs nothing
+/// worth weighing against that.
+const RENEW_UNKNOWN_LEASE: Duration = Duration::from_secs(60);
+
 /// Which protocol produced a mapping. Recorded so a field test can tell what
 /// a given network actually supports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -566,8 +576,9 @@ async fn gateway_protocols(port: NonZeroU16) -> Option<PortMapping> {
 fn renew_delay(remaining: Option<Duration>) -> Duration {
     match remaining {
         Some(remaining) => (remaining / 2).clamp(RENEW_FLOOR, RENEW_CEILING),
-        // Nothing renewable is held, so there is no lease to pace against.
-        None => RENEW_CEILING,
+        // No lease to pace against, which is not the same as no mapping to
+        // watch: a UPnP grant never reports one.
+        None => RENEW_UNKNOWN_LEASE,
     }
 }
 
@@ -989,7 +1000,11 @@ mod tests {
 
         // Nothing renewable in hand: still check, on the ceiling, because the
         // mapping may have come from UPnP or the gateway may have come back.
-        assert_eq!(renew_delay(None), RENEW_CEILING);
+        assert_eq!(
+            renew_delay(None),
+            RENEW_UNKNOWN_LEASE,
+            "a gateway that clamps a lease it never reports must still be caught",
+        );
     }
 
     #[tokio::test]

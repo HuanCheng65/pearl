@@ -12,6 +12,12 @@ const BINDING_SUCCESS: u16 = 0x0101;
 const MAGIC_COOKIE: u32 = 0x2112_A442;
 const MAPPED_ADDRESS: u16 = 0x0001;
 const XOR_MAPPED_ADDRESS: u16 = 0x0020;
+/// How long to wait before repeating a binding request.
+///
+/// Comfortably inside the caller's own timeout, so the repeat is a second
+/// chance rather than a second query nobody waits for.
+const RETRANSMIT_AFTER: Duration = Duration::from_millis(250);
+
 const HEADER_LEN: usize = 20;
 
 #[derive(Debug)]
@@ -246,10 +252,30 @@ async fn query_address<S: StunSocket>(
     server: SocketAddr,
 ) -> Result<SocketAddr, StunError> {
     let transaction_id = rand::random::<[u8; 12]>();
-    socket
-        .send(&binding_request(transaction_id), server)
-        .await?;
+    let request = binding_request(transaction_id);
+    socket.send(&request, server).await?;
 
+    // One repeat, because a single lost datagram should not cost a server.
+    // Losing two of five leaves the NAT unclassified, and an unclassified NAT
+    // skips the birthday phase entirely — so on a lossy link a player quietly
+    // loses the one thing that gets them through a symmetric NAT.
+    let answered = timeout(RETRANSMIT_AFTER, listen_for(socket, server, transaction_id)).await;
+    match answered {
+        Ok(result) => result,
+        Err(_) => {
+            socket.send(&request, server).await?;
+            listen_for(socket, server, transaction_id).await
+        }
+    }
+}
+
+/// Reads until this query's own answer arrives, ignoring anything else sharing
+/// the socket.
+async fn listen_for<S: StunSocket>(
+    socket: &mut S,
+    server: SocketAddr,
+    transaction_id: [u8; 12],
+) -> Result<SocketAddr, StunError> {
     loop {
         let (packet, source) = socket.recv().await?;
         if source != server {

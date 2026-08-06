@@ -364,9 +364,19 @@ impl Selection {
     }
 
     fn record(&mut self, candidate: BestPath) {
-        let improved = self
-            .best
-            .is_none_or(|current| candidate.path.priority() > current.path.priority());
+        let improved = self.best.is_none_or(|current| {
+            match candidate.path.priority().cmp(&current.path.priority()) {
+                std::cmp::Ordering::Greater => true,
+                // Nothing separates two paths of a kind but the round trip, and
+                // both of these were measured moments apart in the same window.
+                // This is a single choice rather than a running one, so unlike
+                // the resident path layer there is no flapping to guard against
+                // and no margin to require — and without it the grace window
+                // below waits for an improvement it would then refuse.
+                std::cmp::Ordering::Equal => candidate.rtt < current.rtt,
+                std::cmp::Ordering::Less => false,
+            }
+        });
         if improved {
             self.best = Some(candidate);
         }
@@ -531,6 +541,14 @@ pub async fn punch_with_nat(
         ?birthday_role,
         "starting hole punch"
     );
+    // A fixed delay from this side's own `punch_go`, not a schedule against the
+    // agreed start. Both sides get the message within a few hundred
+    // milliseconds of each other and the windows are seconds long, so the
+    // overlap is comfortable — while scheduling against the server's clock
+    // would put the whole window in the wrong place on a machine whose own
+    // clock is off, turning a punch that works into one that cannot. The agreed
+    // time is kept as a measurement of that skew rather than a promise to
+    // honour it; `server_clock_delta_ms` is where it shows up.
     tokio::time::sleep(config.start_delay).await;
 
     let mut puncher = Puncher {
@@ -825,8 +843,11 @@ async fn birthday_edm_with_sockets(
                     FrameKind::Ping => {
                         diagnostics.valid_ping += 1;
                         let pong = frame.pong(puncher.local).encode(key.as_ref());
-                        sockets[index].send_to(&pong, source).await?;
-                        count_sent(diagnostics, source);
+                        // Best effort, like every other send here: a mapping
+                        // that refuses one packet has not ended the punch.
+                        if sockets[index].send_to(&pong, source).await.is_ok() {
+                            count_sent(diagnostics, source);
+                        }
 
                         if reciprocal_sources.insert((index, source)) {
                             send_birthday_probe(
@@ -926,6 +947,8 @@ impl RoundRobinReceive {
         let start = self.next % sockets.len();
         let buffer = &mut self.buffer;
         let received = std::future::poll_fn(|cx| {
+            let mut refused = None;
+            let mut refusals = 0;
             for offset in 0..sockets.len() {
                 let index = (start + offset) % sockets.len();
                 let mut read = ReadBuf::new(&mut buffer[..]);
@@ -933,11 +956,25 @@ impl RoundRobinReceive {
                     Poll::Ready(Ok(source)) => {
                         return Poll::Ready(Ok((index, read.filled().len(), source)));
                     }
-                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                    // One socket's error is not the phase's. Windows reports an
+                    // earlier ICMP rejection on the next read of an unconnected
+                    // socket, and probing a mapping the peer has not opened yet
+                    // is the ordinary state of a punch — so treating it as
+                    // fatal threw away every mapping already opened, in the
+                    // phase that field runs showed does the most work.
+                    Poll::Ready(Err(error)) => {
+                        refused = Some(error);
+                        refusals += 1;
+                    }
                     Poll::Pending => {}
                 }
             }
-            Poll::Pending
+            match refused {
+                // Every socket at once is a different thing, and there would be
+                // no waker registered to bring us back if we waited on it.
+                Some(error) if refusals == sockets.len() => Poll::Ready(Err(error)),
+                _ => Poll::Pending,
+            }
         })
         .await?;
         self.next = received.0.wrapping_add(1);
@@ -1396,6 +1433,32 @@ mod tests {
         assert!(
             selection.deadline.unwrap() <= after_worse,
             "reaching the best possible path shortens the wait, never extends it",
+        );
+    }
+
+    /// The grace window exists so a second answer of the same class can improve
+    /// the round trip, which it could not do while only a higher class counted
+    /// as an improvement — the punch waited out the window and then refused
+    /// what arrived in it.
+    #[test]
+    fn a_closer_path_of_the_same_class_wins_inside_the_grace_window() {
+        let config = PunchConfig::default();
+        let candidates = [candidate(CandidateKind::Lan, 1), candidate(CandidateKind::Lan, 2)];
+        let mut selection = Selection::new(&candidates, &config);
+
+        selection.record(best(CandidateKind::Lan, 30));
+        selection.record(best(CandidateKind::Lan, 1));
+        assert_eq!(
+            selection.best.unwrap().rtt,
+            Duration::from_millis(1),
+            "a dual-homed peer answering on both links should be reached by the closer one",
+        );
+
+        selection.record(best(CandidateKind::Lan, 12));
+        assert_eq!(
+            selection.best.unwrap().rtt,
+            Duration::from_millis(1),
+            "and a later, slower answer of the same class does not undo that",
         );
     }
 
