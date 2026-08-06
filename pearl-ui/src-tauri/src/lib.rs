@@ -33,6 +33,13 @@ use tokio::sync::Mutex;
 const DEFAULT_SIGNAL: &str = "https://pearl.huanchengfly.top";
 const SIGNAL_ENV: &str = "PEARL_SIGNAL";
 
+/// How long a stopping session gets to say goodbye before it is dropped.
+///
+/// Long enough for [`session::run_host`]'s own goodbye timeout to run out; the
+/// bound exists so a stop that hangs cannot leave the window unable to start
+/// another session.
+const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// The single running session, if any.
 ///
 /// One at a time is a product decision, not a technical limit: a player hosts
@@ -42,17 +49,25 @@ const SIGNAL_ENV: &str = "PEARL_SIGNAL";
 struct Running {
     /// Tauri's handle rather than Tokio's. They have the same name and nearly
     /// the same shape, but the session is spawned onto the runtime Tauri
-    /// manages, and that is what hands back a handle.
-    task: Option<tauri::async_runtime::JoinHandle<()>>,
+    /// manages, and that is what hands back a handle. Next to it, the way to
+    /// ask the session to stop: asking beats aborting, because a session that
+    /// is asked tells its peers why before it goes, so a guest sees the room
+    /// close instead of a world that quietly stopped answering.
+    task: Option<(tauri::async_runtime::JoinHandle<()>, session::StopHandle)>,
 }
 
 impl Running {
-    /// Stops whatever was running. Aborting is the whole of it: every part of
-    /// a session lives in tasks under this one, and the sockets close when the
-    /// futures holding them are dropped.
-    fn stop(&mut self) {
-        if let Some(task) = self.task.take() {
-            task.abort();
+    /// Stops whatever was running, waiting for it to say goodbye to its peers.
+    ///
+    /// Falls back to aborting, so a stop that will not finish still frees the
+    /// sockets for whatever the player starts next.
+    async fn stop(&mut self) {
+        if let Some((mut task, stop)) = self.task.take() {
+            stop.stop();
+            if tokio::time::timeout(STOP_TIMEOUT, &mut task).await.is_err() {
+                tracing::warn!("a session did not stop in time");
+                task.abort();
+            }
         }
     }
 }
@@ -98,12 +113,12 @@ fn options(name: String) -> Result<SessionOptions, String> {
 /// to be able to show, not an error to be swallowed by a command's return.
 async fn run<F, Fut>(app: AppHandle, sessions: State<'_, Sessions>, start: F) -> Result<(), String>
 where
-    F: FnOnce(Box<dyn FnMut(SessionEvent) + Send>) -> Fut + Send + 'static,
+    F: FnOnce(session::StopSignal, Box<dyn FnMut(SessionEvent) + Send>) -> Fut + Send + 'static,
     Fut: Future<Output = anyhow::Result<()>> + Send,
 {
     let state = sessions.0.clone();
     let mut running = state.lock().await;
-    running.stop();
+    running.stop().await;
 
     let emitter = app.clone();
     let emit = Box::new(move |event: SessionEvent| {
@@ -115,22 +130,24 @@ where
         }
     }) as Box<dyn FnMut(SessionEvent) + Send>;
 
-    running.task = Some(tauri::async_runtime::spawn(async move {
-        if let Err(error) = start(emit).await {
+    let (stop, signal) = session::stop_channel();
+    let task = tauri::async_runtime::spawn(async move {
+        if let Err(error) = start(signal, emit).await {
             tracing::warn!("the session ended: {error:#}");
             let _ = app.emit(
                 "session",
                 serde_json::json!({ "event": "error", "detail": format!("{error:#}") }),
             );
         }
-    }));
+    });
+    running.task = Some((task, stop));
     Ok(())
 }
 
 #[tauri::command]
 async fn host(app: AppHandle, sessions: State<'_, Sessions>, name: String) -> Result<(), String> {
     let session = options(name)?;
-    run(app, sessions, move |emit| async move {
+    run(app, sessions, move |stop, emit| async move {
         session::run_host(
             HostOptions {
                 session,
@@ -139,6 +156,7 @@ async fn host(app: AppHandle, sessions: State<'_, Sessions>, name: String) -> Re
                 // host listens for.
                 minecraft: MinecraftSource::Discovered,
             },
+            stop,
             emit,
         )
         .await
@@ -160,7 +178,7 @@ async fn join(
         .trim()
         .parse()
         .map_err(|_| "这串邀请码看起来不对，应该是十二个数字或一条 pearl:// 链接".to_owned())?;
-    run(app, sessions, move |emit| async move {
+    run(app, sessions, move |stop, emit| async move {
         session::run_join(
             JoinOptions {
                 session,
@@ -169,6 +187,7 @@ async fn join(
                 // one that was taken, and the game finds it by itself anyway.
                 local_port: 0,
             },
+            stop,
             emit,
         )
         .await
@@ -178,7 +197,7 @@ async fn join(
 
 #[tauri::command]
 async fn stop(sessions: State<'_, Sessions>) -> Result<(), String> {
-    sessions.0.lock().await.stop();
+    sessions.0.lock().await.stop().await;
     Ok(())
 }
 
@@ -228,7 +247,7 @@ pub fn run_app() {
                 && let Some(sessions) = window.try_state::<Sessions>()
             {
                 let state = sessions.0.clone();
-                tauri::async_runtime::spawn(async move { state.lock().await.stop() });
+                tauri::async_runtime::spawn(async move { state.lock().await.stop().await });
             }
         })
         .run(tauri::generate_context!())

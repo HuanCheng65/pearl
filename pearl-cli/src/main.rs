@@ -309,7 +309,9 @@ async fn run(cli: Cli) -> Result<()> {
             };
             let name = options.session.display_name.clone();
             run_session(|stop| {
-                with_status("hosting", name, |emit| session::run_host(options, stop, emit))
+                with_status("hosting", name, |emit| {
+                    session::run_host(options, stop, emit)
+                })
             })
             .await
         }
@@ -325,7 +327,9 @@ async fn run(cli: Cli) -> Result<()> {
             };
             let name = options.session.display_name.clone();
             run_session(|stop| {
-                with_status("joined", name, |emit| session::run_join(options, stop, emit))
+                with_status("joined", name, |emit| {
+                    session::run_join(options, stop, emit)
+                })
             })
             .await
         }

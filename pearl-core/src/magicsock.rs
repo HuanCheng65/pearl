@@ -612,10 +612,8 @@ impl MagicSocket {
     pub fn subscribe_stun(self: &Arc<Self>) -> StunStream {
         let (sender, receiver) = mpsc::channel(STUN_QUEUE_DEPTH);
         let id = self.next_subscription.fetch_add(1, Ordering::Relaxed);
-        *self.stun.lock().unwrap_or_else(PoisonError::into_inner) = Some(StunSubscription {
-            id,
-            sender,
-        });
+        *self.stun.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some(StunSubscription { id, sender });
         StunStream {
             socket: self.clone(),
             id,
@@ -1306,7 +1304,9 @@ mod tests {
         socket.adopt(adopted, far_addr).unwrap();
 
         let frame = ProbeFrame::ping(peer.node_id(), local.node_id(), 7);
-        far.send_to(&frame.encode(None), adopted_addr).await.unwrap();
+        far.send_to(&frame.encode(None), adopted_addr)
+            .await
+            .unwrap();
 
         let inbound = tokio::time::timeout(Duration::from_secs(5), probes.recv())
             .await
@@ -1486,7 +1486,10 @@ mod tests {
 
         let delivered = probes.recv().await.expect("the peer's own frame arrives");
         assert_eq!(delivered.frame, genuine);
-        assert!(delivered.authenticated, "the tag has to be reported upwards");
+        assert!(
+            delivered.authenticated,
+            "the tag has to be reported upwards"
+        );
         assert!(
             tokio::time::timeout(Duration::from_millis(200), probes.recv())
                 .await

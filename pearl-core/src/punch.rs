@@ -1259,7 +1259,12 @@ async fn handle_probe(
             diagnostics.valid_ping += 1;
             let answered = puncher
                 .socket
-                .send_to(source, &frame.pong(puncher.local).encode(puncher.probe_key().as_ref()))
+                .send_to(
+                    source,
+                    &frame
+                        .pong(puncher.local)
+                        .encode(puncher.probe_key().as_ref()),
+                )
                 .await
                 .is_ok();
             if answered {
@@ -1443,7 +1448,10 @@ mod tests {
     #[test]
     fn a_closer_path_of_the_same_class_wins_inside_the_grace_window() {
         let config = PunchConfig::default();
-        let candidates = [candidate(CandidateKind::Lan, 1), candidate(CandidateKind::Lan, 2)];
+        let candidates = [
+            candidate(CandidateKind::Lan, 1),
+            candidate(CandidateKind::Lan, 2),
+        ];
         let mut selection = Selection::new(&candidates, &config);
 
         selection.record(best(CandidateKind::Lan, 30));

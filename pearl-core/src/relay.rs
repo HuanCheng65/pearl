@@ -1091,7 +1091,10 @@ mod tests {
         };
 
         let before = available(&relay);
-        assert!(!relay.forward(node(), &datagram), "the route does not exist");
+        assert!(
+            !relay.forward(node(), &datagram),
+            "the route does not exist"
+        );
         assert_eq!(
             before,
             available(&relay),

@@ -1570,7 +1570,10 @@ struct TunnelExit {
 /// the difference between a peer being told and a peer timing out.
 async fn say_goodbye(endpoint: &quinn::Endpoint, reason: &[u8]) {
     endpoint.close(quinn::VarInt::from_u32(STOPPED_CLOSE_CODE), reason);
-    if timeout(GOODBYE_TIMEOUT, endpoint.wait_idle()).await.is_err() {
+    if timeout(GOODBYE_TIMEOUT, endpoint.wait_idle())
+        .await
+        .is_err()
+    {
         tracing::debug!("stopped without every peer acknowledging the goodbye");
     }
 }
@@ -2887,8 +2890,7 @@ mod tests {
         let guest_socket = MagicSocket::new(SocketSet::bind(0).await.unwrap()).unwrap();
         let host = transport::host_endpoint(host_socket, &host_identity).unwrap();
         let guest = transport::client_endpoint(guest_socket, &guest_identity).unwrap();
-        let host_addr =
-            SocketAddr::from((Ipv4Addr::LOCALHOST, host.local_addr().unwrap().port()));
+        let host_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, host.local_addr().unwrap().port()));
 
         let accepting = host.clone();
         let accepted = tokio::spawn(async move { transport::accept_one(&accepting).await });
