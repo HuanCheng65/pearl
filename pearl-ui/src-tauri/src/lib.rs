@@ -261,14 +261,69 @@ fn remember_name(name: String) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+/// Starts writing every log line to a daily file next to the settings, keeping
+/// a week of them.
+///
+/// The file exists for the bug report nobody planned for: connection trouble
+/// shows up at a friend's place on a Tuesday, and asking a player to relaunch
+/// the app from a terminal with `RUST_LOG` set — through PowerShell quoting, a
+/// windowed subsystem and a redirect — is where the report usually dies. The
+/// file gets `debug` for Pearl's own crates because path scheduling and probe
+/// traffic are exactly what those reports need, while stderr keeps the quiet
+/// default. `RUST_LOG` still overrides both.
+///
+/// Returns the guard that flushes the writer; dropping it silences the file,
+/// so `run_app` holds it for the life of the process. `None` if the directory
+/// cannot be made — the app must not refuse to start over a log file.
+fn file_log() -> Option<(
+    tracing_appender::non_blocking::NonBlocking,
+    tracing_appender::non_blocking::WorkerGuard,
+)> {
+    let project = directories::ProjectDirs::from("dev", "pearl", "Pearl")?;
+    let logs = project.data_local_dir().join("logs");
+    // The appender makes the directory itself, but its pruner looks first and
+    // grumbles on stderr when it finds nothing; making it here keeps the very
+    // first launch quiet.
+    std::fs::create_dir_all(&logs).ok()?;
+    let appender = tracing_appender::rolling::Builder::new()
+        .rotation(tracing_appender::rolling::Rotation::DAILY)
+        .filename_prefix("pearl")
+        .filename_suffix("log")
+        .max_log_files(7)
+        .build(&logs)
+        .ok()?;
+    Some(tracing_appender::non_blocking(appender))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run_app() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "pearl_core=info,pearl_ui_lib=info".into()),
-        )
-        .init();
+    use tracing_subscriber::Layer;
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+
+    let filter = |quiet: &str| {
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(quiet))
+    };
+    let stderr = tracing_subscriber::fmt::layer()
+        .with_writer(std::io::stderr)
+        .with_filter(filter("pearl_core=info,pearl_ui_lib=info"));
+    let (file, guard) = match file_log() {
+        Some((writer, guard)) => (
+            Some(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(writer)
+                    .with_ansi(false)
+                    .with_filter(filter("pearl_core=debug,pearl_ui_lib=debug")),
+            ),
+            Some(guard),
+        ),
+        None => (None, None),
+    };
+    tracing_subscriber::registry().with(stderr).with(file).init();
+    // Flushes buffered lines on exit for as long as it is alive, which must be
+    // the life of the process.
+    let _guard = guard;
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())

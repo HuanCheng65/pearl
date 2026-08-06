@@ -25,6 +25,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 anyhow = "1.0.98"
+directories = "6.0.0"
 pearl-core = { path = "../../pearl-core" }
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1.0.140"
@@ -33,7 +34,8 @@ tauri-plugin-clipboard-manager = "2"
 tauri-plugin-opener = "2"
 tokio = { version = "1.46.1", features = ["macros", "rt-multi-thread", "sync"] }
 tracing = "0.1.41"
-tracing-subscriber = { version = "0.3.19", default-features = false, features = ["env-filter", "fmt", "std"] }
+tracing-appender = "0.2.3"
+tracing-subscriber = { version = "0.3.19", default-features = false, features = ["env-filter", "fmt", "registry", "std"] }
 
 [profile.release]
 codegen-units = 1
