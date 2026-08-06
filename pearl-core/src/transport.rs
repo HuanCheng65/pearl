@@ -15,6 +15,7 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{CertificateError, DigitallySignedStruct, DistinguishedName, Error, SignatureScheme};
 
+use crate::frame::ProbeKey;
 use crate::identity::{Identity, NodeId, node_id_from_certificate};
 use crate::magicsock::MagicSocket;
 
@@ -269,6 +270,22 @@ fn endpoint(socket: Arc<MagicSocket>, server_config: Option<ServerConfig>) -> Re
         Arc::new(quinn::TokioRuntime),
     )
     .context("create QUIC endpoint")
+}
+
+/// Derives what proves this peer's probe frames came from it.
+///
+/// The two nodes have just authenticated each other over this connection, so
+/// its exporter is a secret they share and nobody else can reach — including
+/// the room service, which never sees it. That makes it the right key for a
+/// frame that travels outside the connection: probe frames ride the same UDP
+/// port but none of QUIC's protection, and up to here anyone who knew a node id
+/// could write one.
+pub fn probe_key(connection: &quinn::Connection) -> Result<ProbeKey> {
+    let mut material = [0_u8; 32];
+    connection
+        .export_keying_material(&mut material, ProbeKey::EXPORTER_LABEL, b"")
+        .map_err(|_| anyhow::anyhow!("the QUIC connection cannot export keying material"))?;
+    Ok(ProbeKey::from_exporter(&material))
 }
 
 pub fn peer_node_id(connection: &quinn::Connection) -> Result<NodeId> {

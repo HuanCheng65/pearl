@@ -865,6 +865,7 @@ where
                                 b"replaced by a newer connection",
                             );
                         }
+                        arm_probe_frames(&session.socket, authenticated.node_id, &connection);
                         // The guest can now be one end of a forwarded path, and
                         // can carry one for someone else.
                         session.relay.add_peer(authenticated.node_id, connection.clone());
@@ -1440,6 +1441,25 @@ struct TunnelExit {
     result: Result<()>,
 }
 
+/// Gives this peer's probe frames something to be proved by.
+///
+/// Called wherever a connection finishes authenticating, because that is the
+/// first moment the two nodes share anything the rest of the network cannot
+/// produce. Before it, a frame naming this peer is only a claim; after it, the
+/// path layer can tell the peer's own probes from a stranger's and treat an
+/// address learned from one as proven rather than guessed.
+fn arm_probe_frames(socket: &MagicSocket, peer: NodeId, connection: &quinn::Connection) {
+    match transport::probe_key(connection) {
+        Ok(key) => socket.set_probe_key(peer, key),
+        // The session is fine without it; only the hardening is lost. Frames
+        // stay untagged, and the path layer goes on treating an address it
+        // learned from one as the guess it then is.
+        Err(error) => {
+            tracing::warn!(%peer, "probe frames for this peer stay unauthenticated: {error:#}")
+        }
+    }
+}
+
 /// Whether an ended tunnel is still the one its guest is on.
 ///
 /// Everything a guest owns here is keyed by node id, and a guest keeps its node
@@ -1733,6 +1753,7 @@ where
         relay: relay.clone(),
         client: RelayClient::new(peer, connection.clone(), socket.clone(), relay_paths),
     };
+    arm_probe_frames(&socket, peer, &connection);
     relay.add_peer(peer, connection.clone());
     let proxy = tunnel::run_guest_proxy(connection.clone(), listener, Some(services.clone()));
     let result = run_established(
@@ -1792,6 +1813,7 @@ async fn serve_relay_peers(
                             peer = %authenticated.node_id,
                             "carrying packets for another player in the room",
                         );
+                        arm_probe_frames(&socket, authenticated.node_id, &connection);
                         relay.add_peer(authenticated.node_id, connection.clone());
                         let services = PeerServices {
                             peer: authenticated.node_id,
@@ -1951,6 +1973,7 @@ async fn try_relay_through(
     .await
     .context("connect and authenticate with the carrying player")?;
 
+    arm_probe_frames(search.socket, peer, &connection);
     search.relay.add_peer(peer, connection.clone());
     let client = RelayClient::new(
         peer,

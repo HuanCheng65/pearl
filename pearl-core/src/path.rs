@@ -136,6 +136,15 @@ struct Path {
     /// Answers in a row, reset by any miss. This is the anti-flap counter.
     confirmations: u32,
     alive: bool,
+    /// Adopted because something pinged us from here claiming to be the peer,
+    /// rather than because the peer published it or a third node offered it.
+    ///
+    /// Probe frames carry no proof of who sent them, so this address is a hint
+    /// and not a credential. It is worth keeping — a peer whose NAT rebinds
+    /// starts arriving from somewhere new and nothing else will say so — but it
+    /// is only ever a way back after the path in use has died, never a reason
+    /// to leave one that is working. See `settle`.
+    learned: bool,
     next_probe: Instant,
 }
 
@@ -148,7 +157,16 @@ impl Path {
             misses: 0,
             confirmations: 0,
             alive: false,
+            learned: false,
             next_probe,
+        }
+    }
+
+    /// A path adopted from an unauthenticated ping.
+    fn learned(addr: SocketAddr, kind: PathKind, next_probe: Instant) -> Self {
+        Self {
+            learned: true,
+            ..Self::new(addr, kind, next_probe)
         }
     }
 
@@ -445,9 +463,10 @@ async fn send(
 ) {
     let transaction_id = rand::random::<u64>();
     let frame = ProbeFrame::ping(prober.local, prober.peer, transaction_id);
+    let key = prober.socket.probe_key(prober.peer);
     match prober
         .socket
-        .send_to(paths[index].addr, &frame.encode())
+        .send_to(paths[index].addr, &frame.encode(key.as_ref()))
         .await
     {
         Ok(()) => {
@@ -482,17 +501,22 @@ async fn receive(
     sent: &mut HashMap<u64, Outstanding>,
     learned: &mut usize,
 ) {
-    let InboundProbe { source, frame } = inbound;
+    let InboundProbe {
+        source,
+        frame,
+        authenticated,
+    } = inbound;
     if frame.source != prober.peer || frame.destination != prober.local {
         return;
     }
+    let key = prober.socket.probe_key(prober.peer);
     match frame.kind {
         // Answering matters as much as asking: the peer is running this same
         // loop, and an unanswered heartbeat is how it decides a path is dead.
         FrameKind::Ping => {
             let _ = prober
                 .socket
-                .send_to(source, &frame.pong(prober.local).encode())
+                .send_to(source, &frame.pong(prober.local).encode(key.as_ref()))
                 .await;
             if !paths.iter().any(|path| path.addr == source) && *learned < MAX_LEARNED_PATHS {
                 let kind = path_for_candidate(&Candidate {
@@ -505,16 +529,42 @@ async fn receive(
                 });
                 let peer = prober.peer;
                 tracing::debug!(%peer, %source, ?kind, "learned a path the peer never announced");
-                paths.push(Path::new(source, kind, Instant::now()));
+                // A tag the peer's key produced is proof this address really
+                // is the peer, so it is a candidate like any other. Without one
+                // it is a claim anybody could make, and only good enough to
+                // fall back to. See `settle`.
+                paths.push(if authenticated {
+                    Path::new(source, kind, Instant::now())
+                } else {
+                    Path::learned(source, kind, Instant::now())
+                });
                 *learned += 1;
             }
         }
         FrameKind::Pong => {
-            let Some(outstanding) = sent.remove(&frame.transaction_id) else {
+            let Some(outstanding) = sent.get(&frame.transaction_id) else {
                 return;
             };
+            // The transaction id says which probe this answers. It does not say
+            // the answer came back the way the probe went out, and anyone who
+            // saw the ping knows it — a carrier forwarding probes for a route
+            // it is an end of, or an address that was learned rather than
+            // proven. Crediting a path for an answer that arrived from
+            // somewhere else is how a path that stopped carrying anything goes
+            // on looking healthy. Leaving it outstanding lets it expire as the
+            // miss it is.
+            let index = outstanding.path;
+            if paths[index].addr != source {
+                tracing::debug!(
+                    %source,
+                    probed = %paths[index].addr,
+                    "dropped a pong that came back from somewhere else",
+                );
+                return;
+            }
             let sample = outstanding.sent_at.elapsed();
-            paths[outstanding.path].record_answer(sample);
+            sent.remove(&frame.transaction_id);
+            paths[index].record_answer(sample);
         }
     }
 }
@@ -553,7 +603,14 @@ fn settle(
     }
 
     let failed = !paths[*active].alive;
-    let proven = paths[best].kind.priority() > paths[*active].kind.priority()
+    // A learned address is never a reason to leave a path that is working. Its
+    // class comes from the shape of the address alone, so an unauthenticated
+    // ping from anywhere reachable would otherwise be enough to outrank the
+    // path in use and, after a few answers the sender is free to give, take a
+    // live session onto an address nobody proved belonged to the peer. It can
+    // still be fallen back to below, which is the job it is kept for.
+    let proven = !paths[best].learned
+        && paths[best].kind.priority() > paths[*active].kind.priority()
         && paths[best].confirmations >= config.switch_confirmations;
     // A better path has to earn the switch; a broken one gives it away.
     if !(failed || recovered || proven) {
@@ -595,6 +652,7 @@ mod tests {
             misses: 0,
             confirmations: 0,
             alive,
+            learned: false,
             next_probe: Instant::now(),
         }
     }
@@ -958,6 +1016,7 @@ mod tests {
             misses: 0,
             confirmations: config.switch_confirmations,
             alive: true,
+            learned: false,
             next_probe: Instant::now(),
         }];
         let mut sent = HashMap::new();
@@ -981,6 +1040,120 @@ mod tests {
         assert!(
             smoothed > Duration::from_millis(8) && smoothed < Duration::from_millis(80),
             "one fast sample moves the estimate without replacing it: {smoothed:?}",
+        );
+    }
+
+    /// Probe frames carry no proof of who sent them, and a learned address is
+    /// classed by the shape of the address alone. Without this rule one ping
+    /// from any reachable IPv6 address, followed by answers its sender is free
+    /// to give, outranks a working punched path and takes the whole session
+    /// onto an address nobody proved belonged to the peer.
+    #[tokio::test]
+    async fn an_address_learned_from_a_ping_cannot_take_a_working_path_away() {
+        let socket = socket().await;
+        let peer = peer_id();
+        let config = PathConfig::default();
+        let mut paths = vec![
+            path(PathKind::Punched, 1, true, 20),
+            Path::learned(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 2)),
+                PathKind::DirectIpv6,
+                Instant::now(),
+            ),
+        ];
+        // The sender answers everything asked of it, which costs it nothing.
+        for _ in 0..config.switch_confirmations {
+            paths[1].record_answer(Duration::from_millis(1));
+        }
+        let mut active = 0;
+        let mut lost = None;
+
+        let update = settle(
+            &socket,
+            &mut paths,
+            &mut active,
+            &mut lost,
+            peer,
+            Instant::now(),
+            &config,
+        );
+        assert!(
+            update.is_none() && active == 0,
+            "a learned address outranked the path in use",
+        );
+
+        // It is still the way back when the path in use dies, which is the job
+        // it is kept for.
+        paths[0].alive = false;
+        let update = settle(
+            &socket,
+            &mut paths,
+            &mut active,
+            &mut lost,
+            peer,
+            Instant::now(),
+            &config,
+        );
+        assert!(
+            matches!(update, Some(PathUpdate::Active { .. })) && active == 1,
+            "a failed path should still fall back to a learned one",
+        );
+    }
+
+    /// A transaction id says which probe an answer belongs to, not that it came
+    /// back the way the probe went out. Anyone who saw the ping — a carrier
+    /// forwarding it, or a learned address — can otherwise keep a path that
+    /// carries nothing looking healthy.
+    #[tokio::test]
+    async fn a_pong_from_the_wrong_address_does_not_prove_a_path() {
+        let socket = socket().await;
+        let local = peer_id();
+        let peer = peer_id();
+        let config = PathConfig::default();
+        let prober = Prober {
+            socket: &socket,
+            local,
+            peer,
+            config: &config,
+        };
+        let mut paths = vec![path(PathKind::Punched, 1, false, 5)];
+        paths[0].alive = false;
+        paths[0].rtt = None;
+        let mut sent = HashMap::new();
+        sent.insert(
+            77,
+            Outstanding {
+                path: 0,
+                sent_at: Instant::now(),
+                expires_at: Instant::now() + config.probe_timeout,
+            },
+        );
+        let mut learned = 0;
+
+        let elsewhere = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
+        let frame = ProbeFrame {
+            kind: FrameKind::Pong,
+            source: peer,
+            destination: local,
+            transaction_id: 77,
+        };
+        receive(
+            &prober,
+            InboundProbe {
+                source: elsewhere,
+                frame,
+                authenticated: false,
+            },
+            &mut paths,
+            &mut sent,
+            &mut learned,
+        )
+        .await;
+
+        assert!(!paths[0].alive, "the path was credited for someone else");
+        assert!(
+            sent.contains_key(&77),
+            "the probe still has to expire as the miss it is",
         );
     }
 

@@ -12,7 +12,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::Semaphore;
 use tokio::time::{Instant, sleep_until};
 
-use crate::frame::{FRAME_LEN, FrameKind, ProbeFrame};
+use crate::frame::{FRAME_LEN, FrameKind, ProbeFrame, ProbeKey};
 use crate::identity::NodeId;
 use crate::magicsock::{InboundProbe, MagicSocket, ProbeStream};
 use crate::probe::{Candidate, CandidateKind, NatClass, NatProfile};
@@ -418,6 +418,19 @@ struct Puncher<'a> {
     peer: NodeId,
 }
 
+impl Puncher<'_> {
+    /// What to tag this punch's frames with.
+    ///
+    /// Normally nothing: a punch is how two nodes reach each other for the
+    /// first time, so there is no connection to derive a key from yet. A peer
+    /// that is being punched *again* — one that reconnected, or that a second
+    /// pairing arrived for — already has one, and tagging those frames costs
+    /// nothing and proves who is punching.
+    fn probe_key(&self) -> Option<ProbeKey> {
+        self.socket.probe_key(self.peer)
+    }
+}
+
 pub async fn punch(
     socket: Arc<MagicSocket>,
     probes: &mut ProbeStream,
@@ -792,17 +805,26 @@ async fn birthday_edm_with_sockets(
             received = receive.next(&sockets) => {
                 let (index, length, source) = received?;
                 diagnostics.received_ipv4 += 1;
-                let Some(frame) = ProbeFrame::decode(&receive.buffer[..length]) else {
+                // These arrive on throwaway sockets rather than through the
+                // magic socket, so the same rule about what counts as proof has
+                // to be applied here by hand.
+                let key = puncher.probe_key();
+                let Some((frame, authenticated)) =
+                    ProbeFrame::decode(&receive.buffer[..length], key.as_ref())
+                else {
                     continue;
                 };
                 if frame.source != puncher.peer || frame.destination != puncher.local {
+                    continue;
+                }
+                if !puncher.socket.accepts_probe(frame.source, authenticated) {
                     continue;
                 }
 
                 match frame.kind {
                     FrameKind::Ping => {
                         diagnostics.valid_ping += 1;
-                        let pong = frame.pong(puncher.local).encode();
+                        let pong = frame.pong(puncher.local).encode(key.as_ref());
                         sockets[index].send_to(&pong, source).await?;
                         count_sent(diagnostics, source);
 
@@ -858,7 +880,11 @@ async fn send_birthday_probe(
 ) {
     let transaction_id = rand::random::<u64>();
     let frame = ProbeFrame::ping(puncher.local, puncher.peer, transaction_id);
-    if socket.send_to(&frame.encode(), address).await.is_ok() {
+    if socket
+        .send_to(&frame.encode(puncher.probe_key().as_ref()), address)
+        .await
+        .is_ok()
+    {
         count_sent(diagnostics, address);
         sent.insert(
             transaction_id,
@@ -1154,7 +1180,7 @@ async fn send_probe(
     let frame = ProbeFrame::ping(puncher.local, puncher.peer, transaction_id);
     if puncher
         .socket
-        .send_to(address, &frame.encode())
+        .send_to(address, &frame.encode(puncher.probe_key().as_ref()))
         .await
         .is_ok()
     {
@@ -1179,7 +1205,7 @@ async fn handle_probe(
     peer_reflexive_count: &mut usize,
     diagnostics: &mut PunchDiagnostics,
 ) {
-    let InboundProbe { source, frame } = inbound;
+    let InboundProbe { source, frame, .. } = inbound;
     if source.is_ipv4() {
         diagnostics.received_ipv4 += 1;
     } else {
@@ -1196,7 +1222,7 @@ async fn handle_probe(
             diagnostics.valid_ping += 1;
             let answered = puncher
                 .socket
-                .send_to(source, &frame.pong(puncher.local).encode())
+                .send_to(source, &frame.pong(puncher.local).encode(puncher.probe_key().as_ref()))
                 .await
                 .is_ok();
             if answered {
@@ -1639,7 +1665,7 @@ mod tests {
         let pinging = tokio::spawn(async move {
             loop {
                 let frame = ProbeFrame::ping(from, to, rand::random::<u64>());
-                let _ = deaf.send_to(&frame.encode(), listening).await;
+                let _ = deaf.send_to(&frame.encode(None), listening).await;
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
         });

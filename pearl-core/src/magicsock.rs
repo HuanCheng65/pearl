@@ -57,7 +57,7 @@ use socket2::SockRef;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
-use crate::frame::{FRAME_LEN, MAGIC, ProbeFrame};
+use crate::frame::{FRAME_LEN, MAGIC, ProbeFrame, ProbeKey};
 use crate::identity::NodeId;
 use crate::network::SocketSet;
 
@@ -103,6 +103,11 @@ pub struct InboundProbe {
     /// Where it came from, in the address family it actually used.
     pub source: SocketAddr,
     pub frame: ProbeFrame,
+    /// Whether the frame carried a tag that checked out against the peer's
+    /// probe key. False for every frame of a punch, where there is no shared
+    /// connection to derive a key from yet, and for anything the socket let
+    /// through before that peer was first heard using one.
+    pub authenticated: bool,
 }
 
 /// A STUN response that arrived on the session socket.
@@ -207,8 +212,21 @@ impl PeerTable {
             return;
         }
         if route.seen.len() >= MAX_PEER_ADDRESSES {
-            let oldest = route.seen.remove(0);
-            self.by_real.remove(&oldest);
+            // Never the address traffic is actually on. Probe frames are
+            // unauthenticated, so anyone who can reach this port and knows a
+            // peer's node id can push addresses in here; evicting the live one
+            // would stop that peer's inbound datagrams being recognised while
+            // every probe still succeeded, which is a one-way stall with
+            // nothing anywhere to point at.
+            let Some(oldest) = route
+                .seen
+                .iter()
+                .position(|address| Some(*address) != route.active)
+            else {
+                return;
+            };
+            let evicted = route.seen.remove(oldest);
+            self.by_real.remove(&evicted);
         }
         route.seen.push(address);
         self.by_real.insert(address, route.virtual_addr);
@@ -241,6 +259,14 @@ pub struct MagicSocket {
     /// Synthetic address to the forwarding link that serves it.
     relays: RwLock<HashMap<SocketAddr, Arc<dyn RelayLink>>>,
     subscriptions: Mutex<HashMap<NodeId, Subscription>>,
+    /// What proves a probe frame came from the peer it names, once the two
+    /// nodes share an authenticated connection to derive it from.
+    ///
+    /// It lives here rather than being threaded through the punch and the path
+    /// layer because this is where frames enter and leave: validating at the
+    /// boundary means nothing above it ever handles a frame whose sender is in
+    /// doubt, and no caller can forget to check.
+    probe_keys: RwLock<HashMap<NodeId, PeerProbeKey>>,
     /// At most one STUN reader: only the periodic re-probe uses it.
     stun: Mutex<Option<mpsc::Sender<InboundStun>>>,
     /// Packets arriving through a forwarding link, waiting to be handed to the
@@ -273,6 +299,21 @@ pub struct MagicSocket {
 struct Subscription {
     id: u64,
     sender: mpsc::Sender<InboundProbe>,
+}
+
+/// A peer's probe key, and whether that peer has ever been heard using it.
+#[derive(Debug)]
+struct PeerProbeKey {
+    key: ProbeKey,
+    /// Set by the first frame from this peer whose tag checked out.
+    ///
+    /// Until then untagged frames are still accepted, because the two ends
+    /// derive their keys as their shared connection completes and one of them
+    /// gets there first — rejecting the other's last untagged heartbeat would
+    /// turn a working path into a miss for no reason. Once a peer has proved it
+    /// can tag, an untagged frame claiming to be from it is worthless, and this
+    /// never goes back: there is no window to reopen by waiting.
+    heard_authenticated: bool,
 }
 
 impl MagicSocket {
@@ -315,6 +356,7 @@ impl MagicSocket {
             peers: RwLock::new(PeerTable::default()),
             relays: RwLock::new(HashMap::new()),
             subscriptions: Mutex::new(HashMap::new()),
+            probe_keys: RwLock::new(HashMap::new()),
             stun: Mutex::new(None),
             injected,
             inbox: Mutex::new(inbox),
@@ -426,6 +468,59 @@ impl MagicSocket {
             tracing::info!(%peer, %real, "peer traffic now leaves through a new path");
             route.active = Some(real);
         }
+    }
+
+    /// Gives a peer's probe frames something to be proved by.
+    ///
+    /// Called once the two nodes share an authenticated connection, which is
+    /// the first moment either end has anything the other cannot forge. From
+    /// here on a frame claiming to be from this peer has to carry a tag that
+    /// checks out — an address learned from one is proven rather than guessed,
+    /// and an answer credited to a path really came from it.
+    pub fn set_probe_key(&self, peer: NodeId, key: ProbeKey) {
+        self.probe_keys
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                peer,
+                PeerProbeKey {
+                    key,
+                    heard_authenticated: false,
+                },
+            );
+    }
+
+    /// The key a peer's frames are sent with, if there is one yet.
+    pub fn probe_key(&self, peer: NodeId) -> Option<ProbeKey> {
+        self.probe_keys
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&peer)
+            .map(|held| held.key.clone())
+    }
+
+    /// Whether a frame that arrived from `peer` may be acted on.
+    ///
+    /// Returns false only for a frame that failed to prove itself where proof
+    /// was available and expected. Public because the punch reads some of its
+    /// frames off throwaway sockets of its own rather than through here, and
+    /// one rule about what counts as proof is worth more than the shortcut.
+    pub fn accepts_probe(&self, peer: NodeId, authenticated: bool) -> bool {
+        let mut keys = self
+            .probe_keys
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(held) = keys.get_mut(&peer) else {
+            // No shared connection yet, so no frame from this peer can be
+            // tagged. This is the punch, where an untagged frame is all there
+            // is and the worst it can do is spoil an attempt that retries.
+            return true;
+        };
+        if authenticated {
+            held.heard_authenticated = true;
+            return true;
+        }
+        !held.heard_authenticated
     }
 
     /// Stops sending to a peer without forgetting where it has been seen, so a
@@ -751,9 +846,19 @@ impl MagicSocket {
             return false;
         }
         for chunk in datagram.chunks(FRAME_LEN) {
-            if let Some(frame) = ProbeFrame::decode(chunk) {
-                self.deliver(meta.addr, frame);
+            let key = ProbeFrame::peek_source(chunk).and_then(|source| self.probe_key(source));
+            let Some((frame, authenticated)) = ProbeFrame::decode(chunk, key.as_ref()) else {
+                continue;
+            };
+            if !self.accepts_probe(frame.source, authenticated) {
+                tracing::debug!(
+                    source = %meta.addr,
+                    peer = %frame.source,
+                    "dropped a probe frame that could not prove who sent it",
+                );
+                continue;
             }
+            self.deliver(meta.addr, frame, authenticated);
         }
         true
     }
@@ -777,7 +882,8 @@ impl MagicSocket {
         true
     }
 
-    fn deliver(&self, source: SocketAddr, frame: ProbeFrame) {
+    /// Routes a frame that has already proved itself as far as it can.
+    fn deliver(&self, source: SocketAddr, frame: ProbeFrame, authenticated: bool) {
         // Learning the address here is what lets the QUIC packets that follow
         // the same path be attributed to this peer. A probe frame always comes
         // first: a peer only sends QUIC once a path answered it, and answering
@@ -797,7 +903,11 @@ impl MagicSocket {
         };
         if subscription
             .sender
-            .try_send(InboundProbe { source, frame })
+            .try_send(InboundProbe {
+                source,
+                frame,
+                authenticated,
+            })
             .is_err()
         {
             tracing::debug!(%source, peer = %frame.source, "dropped a probe: the path layer is behind");
@@ -1064,6 +1174,7 @@ impl UdpPoller for TablePoller {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frame::ProbeKey;
     use crate::identity::Identity;
     use std::net::{Ipv4Addr, Ipv6Addr};
     use std::time::Duration;
@@ -1138,7 +1249,7 @@ mod tests {
         socket.adopt(adopted, far_addr).unwrap();
 
         let frame = ProbeFrame::ping(peer.node_id(), local.node_id(), 7);
-        far.send_to(&frame.encode(), adopted_addr).await.unwrap();
+        far.send_to(&frame.encode(None), adopted_addr).await.unwrap();
 
         let inbound = tokio::time::timeout(Duration::from_secs(5), probes.recv())
             .await
@@ -1211,6 +1322,88 @@ mod tests {
         assert_eq!(socket.local_addr().unwrap().is_ipv6(), dual_stack);
     }
 
+    /// Once a peer has been heard using its key, a frame that cannot produce a
+    /// tag is not that peer — and before then, an untagged frame is all a punch
+    /// has. Getting the order wrong either lets a stranger keep steering a live
+    /// session or stops two nodes ever reaching each other.
+    #[tokio::test]
+    async fn an_untagged_frame_stops_counting_once_the_peer_has_tagged_one() {
+        let socket = MagicSocket::new(SocketSet::bind(0).await.unwrap()).unwrap();
+        let peer = Identity::generate().unwrap().node_id();
+
+        // Punching: no shared connection yet, so nothing can be tagged.
+        assert!(
+            socket.accepts_probe(peer, false),
+            "a punch would never get off the ground",
+        );
+
+        socket.set_probe_key(peer, ProbeKey::from_exporter(&[7; 32]));
+        assert!(
+            socket.accepts_probe(peer, false),
+            "the two ends key themselves as their connection completes, and one \
+             gets there first; the other's last untagged heartbeat is not a forgery",
+        );
+
+        assert!(socket.accepts_probe(peer, true));
+        assert!(
+            !socket.accepts_probe(peer, false),
+            "a peer that has proved it can tag makes every untagged claim worthless",
+        );
+
+        // A different peer's state is its own.
+        let other = Identity::generate().unwrap().node_id();
+        assert!(socket.accepts_probe(other, false));
+    }
+
+    /// The acceptance test for the tag: a stranger who knows a peer's node id
+    /// and reaches this port must not be able to put an address into the path
+    /// layer once that peer is keyed. Before the tag, sixteen such frames could
+    /// also push the peer's real address out of the attribution table.
+    #[tokio::test]
+    async fn a_forged_frame_never_reaches_the_path_layer_of_a_keyed_peer() {
+        let socket = MagicSocket::new(SocketSet::bind(0).await.unwrap()).unwrap();
+        let local = Identity::generate().unwrap().node_id();
+        let peer = Identity::generate().unwrap().node_id();
+        let mut probes = socket.subscribe(peer);
+        let key = ProbeKey::from_exporter(&[9; 32]);
+        socket.set_probe_key(peer, key.clone());
+
+        let port = socket.table.read().unwrap().sockets[0]
+            .socket
+            .local_addr()
+            .unwrap()
+            .port();
+        let target = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+
+        // The real peer speaks first, which is what closes the door.
+        let genuine = ProbeFrame::ping(peer, local, 1);
+        sender
+            .send_to(&genuine.encode(Some(&key)), target)
+            .await
+            .unwrap();
+        // Then a stranger, naming the same peer, with no key to tag it with.
+        let forged = ProbeFrame::ping(peer, local, 2);
+        sender.send_to(&forged.encode(None), target).await.unwrap();
+
+        let mut storage = [0_u8; 2048];
+        let mut bufs = [IoSliceMut::new(&mut storage)];
+        let mut meta = [RecvMeta::default()];
+        for _ in 0..2 {
+            let _ = std::future::poll_fn(|cx| socket.poll_recv(cx, &mut bufs, &mut meta)).await;
+        }
+
+        let delivered = probes.recv().await.expect("the peer's own frame arrives");
+        assert_eq!(delivered.frame, genuine);
+        assert!(delivered.authenticated, "the tag has to be reported upwards");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), probes.recv())
+                .await
+                .is_err(),
+            "the forged frame reached the path layer",
+        );
+    }
+
     /// Probe frames must never reach quinn, and QUIC datagrams must never be
     /// swallowed by the path layer, even when they share a port.
     #[tokio::test]
@@ -1228,7 +1421,7 @@ mod tests {
         let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let target = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         let frame = ProbeFrame::ping(peer, local, 5);
-        sender.send_to(&frame.encode(), target).await.unwrap();
+        sender.send_to(&frame.encode(None), target).await.unwrap();
         sender.send_to(b"a QUIC packet", target).await.unwrap();
 
         // Receiving is what performs the split, so drive it the way the QUIC
