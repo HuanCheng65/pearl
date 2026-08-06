@@ -306,6 +306,9 @@ async fn run(cli: Cli) -> Result<()> {
             let options = HostOptions {
                 session: session.into_options("Host")?,
                 minecraft,
+                // The command line names its port up front (`--mc-port`);
+                // there is no interface to name one mid-session from.
+                shared_port: None,
             };
             let name = options.session.display_name.clone();
             run_session(|stop| {

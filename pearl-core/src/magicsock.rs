@@ -488,6 +488,35 @@ impl MagicSocket {
         }
     }
 
+    /// Records an address as belonging to `peer` without sending anything
+    /// there, so datagrams arriving from it are attributed to the peer's
+    /// connection.
+    ///
+    /// Each end of a session chooses its own outbound path, and nothing makes
+    /// the two choices agree: after a network change one side may be sending
+    /// over the LAN while the other has settled on IPv6. QUIC datagrams arrive
+    /// from whatever path the *peer* chose — an address this side may never
+    /// have sent to — and an inbound source [`Self::set_path`] never saw fails
+    /// the rewrite, which turns two working one-way paths into a dead
+    /// connection. The path layer calls this for every authenticated probe,
+    /// because the peer's probes travel the same routes its datagrams do.
+    pub fn observe_path(&self, peer: NodeId, real: SocketAddr) {
+        self.peers
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .observe(peer, to_native(real));
+    }
+
+    /// Whether a datagram from this address would be attributed to a peer.
+    #[cfg(test)]
+    pub(crate) fn recognizes(&self, real: SocketAddr) -> bool {
+        self.peers
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .by_real
+            .contains_key(&to_native(real))
+    }
+
     /// Gives a peer's probe frames something to be proved by.
     ///
     /// Called once the two nodes share an authenticated connection, which is
@@ -1275,6 +1304,39 @@ mod tests {
             assert_eq!(meta.addr, virtual_addr, "{real} should look like the peer");
             assert_eq!(socket.resolve(to_native(virtual_addr)), Some(real));
         }
+    }
+
+    /// Each end chooses its outbound path alone, so the peer's datagrams can
+    /// arrive from an address this side never sent to. An observed source has
+    /// to be rewritten like a chosen one, or two working one-way paths add up
+    /// to a dead connection.
+    #[tokio::test]
+    async fn a_source_the_peer_was_heard_from_is_recognised_inbound() {
+        let socket = MagicSocket::new(SocketSet::bind(0).await.unwrap()).unwrap();
+        let peer = Identity::generate().unwrap().node_id();
+        let virtual_addr = socket.attach_peer(peer);
+        socket.set_path(peer, SocketAddr::from(([203, 0, 113, 8], 51_820)));
+
+        // The peer settled on a different path than this side did.
+        let theirs = SocketAddr::from(([192, 168, 1, 20], 41_641));
+        assert!(!socket.recognizes(theirs));
+        socket.observe_path(peer, theirs);
+
+        let mut meta = RecvMeta {
+            addr: theirs,
+            len: 1,
+            stride: 1,
+            ecn: None,
+            dst_ip: None,
+        };
+        socket.rewrite_source(&mut meta);
+        assert_eq!(meta.addr, virtual_addr);
+        // Observing must not move any traffic: sending is still this side's
+        // choice.
+        assert_eq!(
+            socket.resolve(to_native(virtual_addr)),
+            Some(SocketAddr::from(([203, 0, 113, 8], 51_820))),
+        );
     }
 
     /// The birthday side of a punch wins on one of its scratch sockets and

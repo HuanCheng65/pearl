@@ -15,6 +15,8 @@ export interface Backend {
   host(name: string): Promise<void>
   join(invite: string, name: string): Promise<void>
   stop(): Promise<void>
+  /** 主机把转发指向自己指定的端口;null 改回跟随游戏。仅开房时有效。 */
+  sharePort(port: number | null): Promise<void>
   subscribe(listener: (event: SessionEvent) => void): () => void
   /** The name this machine last went by, if it has ever gone by one. */
   rememberedName(): Promise<string | null>
@@ -66,6 +68,10 @@ class TauriBackend implements Backend {
 
   async stop() {
     await this.#invoke('stop')
+  }
+
+  async sharePort(port: number | null) {
+    await this.#invoke('share_port', { port })
   }
 
   subscribe(listener: (event: SessionEvent) => void) {
@@ -152,6 +158,11 @@ class DemoBackend implements Backend {
   async stop() {
     for (const timer of this.#timers) clearTimeout(timer)
     this.#timers = []
+  }
+
+  // 真后端的确认走事件回来,假后端也走同一条路,界面才测得出「等确认」的样子。
+  async sharePort(port: number | null) {
+    setTimeout(() => this.#emit({ event: 'sharing_port', port }), 150)
   }
 
   subscribe(listener: (event: SessionEvent) => void) {

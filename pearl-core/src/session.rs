@@ -15,7 +15,7 @@ use crate::gamelog::{self, MinecraftTarget};
 use crate::identity::{Identity, NodeId};
 use crate::invite::{Invite, RoomPassword};
 use crate::magicsock::{MagicSocket, ProbeStream};
-use crate::path::{Discovered, PathConfig, PathUpdate};
+use crate::path::{Discovered, PathConfig, PathNews, PathUpdate};
 use crate::portmap;
 use crate::probe::{NatClass, NatProfile, ProbeOptions, ProbeReport};
 use crate::punch::{PathKind, PunchConfig, PunchError, PunchOutcome, SessionId};
@@ -141,6 +141,16 @@ pub struct HostOptions {
     /// Where the world is. A fixed port when the player read it off the game's
     /// chat line, or a log to watch when they would rather not.
     pub minecraft: MinecraftSource,
+    /// A local port the player names by hand while the session runs, taking
+    /// precedence over whatever `minecraft` finds until it is cleared again.
+    ///
+    /// This is how a room shares something that is not Minecraft: nothing on
+    /// the network announces a generic service, so the player has to say where
+    /// it is. A channel rather than a value because the whole point is naming
+    /// it mid-session — the room, its code and its guests all survive the
+    /// change. `None` means no way to do so was offered, which is the command
+    /// line, where a fixed port is an argument instead.
+    pub shared_port: Option<tokio::sync::watch::Receiver<Option<u16>>>,
 }
 
 /// How the host learns which port to forward to.
@@ -301,6 +311,14 @@ pub enum SessionEvent {
         motd: String,
         address: SocketAddr,
     },
+    /// The player named a port by hand, or took the naming back.
+    ///
+    /// While set it wins over anything the game announces, which is how a room
+    /// shares something that is not Minecraft. `None` says forwarding is back
+    /// to following the game.
+    SharingPort {
+        port: Option<u16>,
+    },
     /// Another player in the room is carrying this peer's packets, because no
     /// direct path could be found. It works, but it spends that player's
     /// bandwidth and adds their round trip.
@@ -360,6 +378,37 @@ fn world_addr(world: &lan::LanWorld) -> SocketAddr {
     world.address
 }
 
+/// Lets a port the player typed take precedence over whatever the game says,
+/// and hands forwarding back to the game when it is cleared.
+///
+/// The game's own target moves into the merge task so that a fixed target's
+/// sender stays alive for as long as the merge is the one being read.
+fn override_target(
+    game: MinecraftTarget,
+    mut shared: tokio::sync::watch::Receiver<Option<u16>>,
+) -> (MinecraftTarget, JoinHandle<()>) {
+    let mut announced = game.watch();
+    let merge = |port: Option<u16>, announced: Option<SocketAddr>| {
+        port.map(|port| SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+            .or(announced)
+    };
+    let (sender, receiver) = tokio::sync::watch::channel(merge(*shared.borrow(), game.current()));
+    let task = tokio::spawn(async move {
+        let _game = game;
+        loop {
+            tokio::select! {
+                changed = shared.changed() => if changed.is_err() { return },
+                changed = announced.changed() => if changed.is_err() { return },
+            }
+            let merged = merge(*shared.borrow(), *announced.borrow());
+            if sender.send(merged).is_err() {
+                return;
+            }
+        }
+    });
+    (MinecraftTarget::from_watch(receiver), task)
+}
+
 /// The watchers a session runs, ended when it is.
 ///
 /// Dropping a `JoinHandle` detaches its task rather than stopping it, so these
@@ -385,7 +434,7 @@ where
     let (identity, report, socket) = prepare(&options.session, &mut emit).await?;
     let endpoint = transport::host_endpoint(socket.clone(), &identity)
         .context("configure host QUIC endpoint")?;
-    let (minecraft, worlds, _watchers) = match &options.minecraft {
+    let (minecraft, worlds, mut watchers) = match &options.minecraft {
         MinecraftSource::Port(port) => (
             MinecraftTarget::fixed(SocketAddr::from((Ipv4Addr::LOCALHOST, *port))),
             None,
@@ -402,6 +451,14 @@ where
             let (target, forwarder) = target_from_worlds(worlds.clone());
             (target, Some(worlds), Watchers(vec![listener, forwarder]))
         }
+    };
+    let minecraft = match options.shared_port.clone() {
+        Some(shared) => {
+            let (merged, merger) = override_target(minecraft, shared);
+            watchers.0.push(merger);
+            merged
+        }
+        None => minecraft,
     };
     let credentials = create_room(&options.session.signal_base, identity.node_id())
         .await
@@ -444,6 +501,7 @@ where
             password: invite.password(),
             minecraft,
             worlds,
+            shared: options.shared_port,
         },
         signal,
         stop,
@@ -470,6 +528,10 @@ struct HostSession<'a> {
     /// the game. Held here only to tell the player what was found: the tunnel
     /// reads the same watcher through `minecraft`.
     worlds: Option<tokio::sync::watch::Receiver<Option<lan::LanWorld>>>,
+    /// The port the player named by hand, watched for the same reason as
+    /// `worlds`: the tunnel already follows it through `minecraft`, this is
+    /// what tells the player their naming took effect.
+    shared: Option<tokio::sync::watch::Receiver<Option<u16>>>,
 }
 
 /// Waits for the next world, or forever when nothing is watching for one.
@@ -490,6 +552,24 @@ async fn next_world(
         std::future::pending::<()>().await;
     }
     worlds.borrow_and_update().clone()
+}
+
+/// Waits for the player to name a port or take the naming back, or forever
+/// when no way to do so was offered — the command line names its port up
+/// front, and that host has nothing to hear here.
+async fn next_shared(
+    shared: &mut Option<tokio::sync::watch::Receiver<Option<u16>>>,
+) -> Option<u16> {
+    let Some(shared) = shared else {
+        std::future::pending::<()>().await;
+        unreachable!("pending never resolves");
+    };
+    // Same shape as `next_world`: a closed channel has nothing further to
+    // say, and the branch parks rather than spinning on the error.
+    if shared.changed().await.is_err() {
+        std::future::pending::<()>().await;
+    }
+    *shared.borrow_and_update()
 }
 
 /// Notices the machine's addresses changing and re-probes when they do.
@@ -544,8 +624,13 @@ impl AddressWatch {
     /// So this runs on every tick. A report that describes the same network as
     /// the last one goes no further, which is what keeps a room from being
     /// republished four times a minute.
-    fn tick(&mut self) {
+    ///
+    /// Says whether the machine's own addresses moved, because that is the one
+    /// change the path layer cannot see for itself until its probes start
+    /// dying: every route it holds was measured on a network that is gone.
+    fn tick(&mut self) -> bool {
         self.next_check = Instant::now() + ADDRESS_CHECK_INTERVAL;
+        let mut changed = false;
         if let Ok(addresses) = probe::local_addresses()
             && addresses != self.known
         {
@@ -555,8 +640,10 @@ impl AddressWatch {
                 "local addresses changed; re-probing",
             );
             self.known = addresses;
+            changed = true;
         }
         self.reprobe();
+        changed
     }
 
     /// Re-measures the network and re-publishes what it finds.
@@ -735,6 +822,11 @@ where
             // at the start.
             Some(world) = next_world(&mut session.worlds) => {
                 emit(SessionEvent::FoundLanWorld { motd: world.motd, address: world.address });
+            }
+            // Both directions are news: naming a port moves forwarding at
+            // once, and taking it back hands forwarding to the game again.
+            port = next_shared(&mut session.shared) => {
+                emit(SessionEvent::SharingPort { port });
             }
             message = next_signal_message(&mut signal) => {
                 heartbeat = Instant::now() + SIGNAL_IDLE_HEARTBEAT;
@@ -1065,7 +1157,11 @@ where
                     emit(report);
                 }
             }
-            _ = sleep_until(addresses.next_check) => addresses.tick(),
+            _ = sleep_until(addresses.next_check) => {
+                if addresses.tick() {
+                    discoveries.network_changed();
+                }
+            }
             // The forwarded port moved or lapsed. Peers hold the old address,
             // so the room has to be told before anyone tries it.
             () = mapping_changed(&mut addresses.mapping) => {
@@ -1238,11 +1334,11 @@ fn refresh_paths(
 /// carried one does. Both have to see the same set or they undo each other.
 #[derive(Clone, Default)]
 struct Discoveries(
-    Arc<Mutex<std::collections::HashMap<NodeId, tokio::sync::mpsc::Sender<Discovered>>>>,
+    Arc<Mutex<std::collections::HashMap<NodeId, tokio::sync::mpsc::Sender<PathNews>>>>,
 );
 
 impl Discoveries {
-    fn insert(&self, peer: NodeId, sender: tokio::sync::mpsc::Sender<Discovered>) {
+    fn insert(&self, peer: NodeId, sender: tokio::sync::mpsc::Sender<PathNews>) {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1274,12 +1370,28 @@ impl Discoveries {
             return false;
         }
         for path in paths {
-            if let Err(TrySendError::Closed(_)) = sender.try_send(path) {
+            if let Err(TrySendError::Closed(_)) = sender.try_send(PathNews::Found(path)) {
                 layers.remove(&peer);
                 return false;
             }
         }
         true
+    }
+
+    /// Tells every running layer that this machine's own addresses changed.
+    ///
+    /// Best effort: a layer whose queue is full is already busy waking up, and
+    /// the probes this would hurry along are on their schedule regardless.
+    fn network_changed(&self) {
+        use tokio::sync::mpsc::error::TrySendError;
+
+        let mut layers = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        layers.retain(|_, sender| {
+            !matches!(
+                sender.try_send(PathNews::NetworkChanged),
+                Err(TrySendError::Closed(_))
+            )
+        });
     }
 }
 
@@ -2722,7 +2834,11 @@ async fn maintain_signal(room: RoomMaintenance) {
                     let _ = client.ping().await;
                 }
             }
-            _ = sleep_until(addresses.next_check) => addresses.tick(),
+            _ = sleep_until(addresses.next_check) => {
+                if addresses.tick() {
+                    discoveries.network_changed();
+                }
+            }
             // The forwarded port moved or lapsed. Peers hold the old address,
             // so the room has to be told before anyone tries it.
             () = mapping_changed(&mut addresses.mapping) => {
@@ -2804,7 +2920,10 @@ mod tests {
         discoveries.insert(peer, found);
         assert!(refresh_paths(&discoveries, peer, &candidates));
         let offered = std::iter::from_fn(|| discovered.try_recv().ok())
-            .map(|path| path.addr)
+            .filter_map(|news| match news {
+                PathNews::Found(path) => Some(path.addr),
+                PathNews::NetworkChanged => None,
+            })
             .collect::<Vec<_>>();
         assert_eq!(
             offered,
@@ -2816,6 +2935,55 @@ mod tests {
         // pairing is a real one again.
         drop(discovered);
         assert!(!refresh_paths(&discoveries, peer, &candidates));
+    }
+
+    /// A port the player names wins over whatever the game announces, and
+    /// clearing it hands forwarding back — including whatever the game said
+    /// while the naming was in force.
+    #[tokio::test]
+    async fn a_named_port_overrides_the_game_and_clearing_it_hands_back() {
+        let (game, game_watch) = tokio::sync::watch::channel(None);
+        let (share, shared) = tokio::sync::watch::channel(None);
+        let (target, _merger) = override_target(MinecraftTarget::from_watch(game_watch), shared);
+        let mut merged = target.watch();
+        assert_eq!(target.current(), None);
+
+        let named: SocketAddr = "127.0.0.1:25565".parse().unwrap();
+        share.send(Some(25565)).unwrap();
+        merged.changed().await.unwrap();
+        assert_eq!(target.current(), Some(named));
+
+        // The game opens a world while the naming is in force: the naming
+        // still wins, but it is remembered for the hand-back.
+        let announced: SocketAddr = "127.0.0.1:52731".parse().unwrap();
+        game.send(Some(announced)).unwrap();
+        merged.changed().await.unwrap();
+        assert_eq!(target.current(), Some(named));
+
+        share.send(None).unwrap();
+        merged.changed().await.unwrap();
+        assert_eq!(target.current(), Some(announced));
+    }
+
+    /// A change of this machine's own addresses is news for every path layer
+    /// at once: each one holds routes measured on a network that is gone.
+    #[tokio::test]
+    async fn every_running_layer_hears_that_the_network_changed() {
+        let peer = crate::identity::Identity::generate().unwrap().node_id();
+        let discoveries = Discoveries::default();
+        let (found, mut discovered) = tokio::sync::mpsc::channel(PATH_DISCOVERY_QUEUE);
+        discoveries.insert(peer, found);
+
+        discoveries.network_changed();
+        assert!(matches!(
+            discovered.try_recv(),
+            Ok(PathNews::NetworkChanged)
+        ));
+
+        // A layer that ended is dropped rather than told, same as `offer`.
+        drop(discovered);
+        discoveries.network_changed();
+        assert!(!refresh_paths(&discoveries, peer, &[]));
     }
 
     #[test]

@@ -55,8 +55,12 @@ export type SessionEvent =
   | { event: 'watching_lan' }
   | { event: 'lan_world'; motd: string; address: string }
   | { event: 'lan_announced'; motd: string }
+  /** 主机手动指定了共享端口(优先于游戏自己宣告的世界),null 表示改回自动。 */
+  | { event: 'sharing_port'; port: number | null }
   | { event: 'path_switch_cost'; node_id: string; from: PathState; to: PathState }
   | { event: 'error'; code?: string; detail?: string; wrong_passwords?: number }
+  /** 会话整个结束了——之后不会再有任何事件。detail 是失败原因，正常结束没有。 */
+  | { event: 'ended'; detail?: string | null }
 
 /** 路径的说法。玩家不需要知道 EIM/EDM，只需要知道这条路好不好。 */
 export const PATH_LABEL: Record<PathState, string> = {

@@ -129,6 +129,19 @@ pub struct Discovered {
     pub kind: PathKind,
 }
 
+/// News the session hands a running path task.
+#[derive(Debug, Clone, Copy)]
+pub enum PathNews {
+    /// A path learned after the punch was over.
+    Found(Discovered),
+    /// This machine's own addresses changed. Every route was measured on a
+    /// network that no longer exists: the path in use may be dead without a
+    /// single miss recorded against it, and an alternative that never answered
+    /// may be one interface-flap away from being the best one. Waiting out
+    /// the standby schedule to find out costs most of QUIC's idle timeout.
+    NetworkChanged,
+}
+
 /// What the path layer tells the session about.
 #[derive(Debug, Clone)]
 pub enum PathUpdate {
@@ -261,8 +274,8 @@ pub struct PathTask {
     pub established: PunchOutcome,
     pub config: PathConfig,
     pub updates: mpsc::Sender<(NodeId, PathUpdate)>,
-    /// Paths found after the punch was over, such as a forwarded one.
-    pub discovered: mpsc::Receiver<Discovered>,
+    /// Paths found after the punch was over, and word of network changes.
+    pub discovered: mpsc::Receiver<PathNews>,
 }
 
 /// Keeps one peer's paths healthy until it becomes unreachable or the session
@@ -378,16 +391,26 @@ pub async fn maintain(task: PathTask) {
                 let Some(inbound) = inbound else { return };
                 receive(&prober, inbound, &mut paths, &mut sent, &mut learned).await;
             }
-            Some(found) = discovered.recv() => {
-                if !paths.iter().any(|path| path.addr == found.addr)
-                    && adopted < MAX_DISCOVERED_PATHS
-                {
-                    tracing::info!(%peer, addr = %found.addr, kind = ?found.kind, "a new path to try");
-                    paths.push(Path::new(found.addr, found.kind, Instant::now()));
-                    adopted += 1;
-                    // Something changed about the network, so look again at
-                    // everything rather than only at the newcomer.
-                    explore_until = Instant::now() + config.explore_for;
+            Some(news) = discovered.recv() => match news {
+                PathNews::Found(found) => {
+                    if !paths.iter().any(|path| path.addr == found.addr)
+                        && adopted < MAX_DISCOVERED_PATHS
+                    {
+                        tracing::info!(%peer, addr = %found.addr, kind = ?found.kind, "a new path to try");
+                        paths.push(Path::new(found.addr, found.kind, Instant::now()));
+                        adopted += 1;
+                        // Something changed about the network, so look again at
+                        // everything rather than only at the newcomer.
+                        explore_until = Instant::now() + config.explore_for;
+                    }
+                }
+                PathNews::NetworkChanged => {
+                    tracing::info!(%peer, "this machine's network changed; re-proving every path");
+                    let now = Instant::now();
+                    explore_until = now + config.explore_for;
+                    for path in &mut paths {
+                        path.next_probe = now;
+                    }
                 }
             }
         }
@@ -551,6 +574,14 @@ async fn receive(
     } = inbound;
     if frame.source != prober.peer || frame.destination != prober.local {
         return;
+    }
+    // The peer picks its own outbound path, and its QUIC datagrams arrive
+    // from the same addresses its probes do. Telling the socket about every
+    // proven source is what lets traffic in over a path this side never chose
+    // — without it, two ends that settle on different paths each discard the
+    // other's datagrams while every probe succeeds.
+    if authenticated {
+        prober.socket.observe_path(prober.peer, source);
     }
     let key = prober.socket.probe_key(prober.peer);
     match frame.kind {
@@ -755,6 +786,45 @@ mod tests {
 
     async fn socket() -> Arc<MagicSocket> {
         MagicSocket::new(crate::network::SocketSet::bind(0).await.unwrap()).unwrap()
+    }
+
+    /// The peer's datagrams arrive from whatever path *it* chose, which this
+    /// side may never have sent to. A proven probe source has to reach the
+    /// socket's inbound table, and an unproven one must not: probe frames are
+    /// forgeable until they carry a tag.
+    #[tokio::test]
+    async fn a_proven_source_is_handed_to_the_socket_and_a_claimed_one_is_not() {
+        let socket = socket().await;
+        let (local, peer) = (peer_id(), peer_id());
+        socket.attach_peer(peer);
+        let config = PathConfig::default();
+        let prober = Prober {
+            socket: &socket,
+            local,
+            peer,
+            config: &config,
+        };
+        let mut paths = Vec::new();
+        let mut sent = HashMap::new();
+        let mut learned = 0;
+
+        let proven = SocketAddr::from((Ipv4Addr::LOCALHOST, 4_100));
+        let inbound = InboundProbe {
+            source: proven,
+            frame: ProbeFrame::ping(peer, local, 9),
+            authenticated: true,
+        };
+        receive(&prober, inbound, &mut paths, &mut sent, &mut learned).await;
+        assert!(socket.recognizes(proven));
+
+        let claimed = SocketAddr::from((Ipv4Addr::LOCALHOST, 4_101));
+        let inbound = InboundProbe {
+            source: claimed,
+            frame: ProbeFrame::ping(peer, local, 10),
+            authenticated: false,
+        };
+        receive(&prober, inbound, &mut paths, &mut sent, &mut learned).await;
+        assert!(!socket.recognizes(claimed));
     }
 
     fn peer_id() -> NodeId {

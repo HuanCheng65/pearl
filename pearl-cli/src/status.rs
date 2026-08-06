@@ -590,6 +590,12 @@ impl Live {
             SessionEvent::FoundLanWorld { motd, address } => {
                 self.minecraft = Some(format!("forwarding to \"{motd}\" at {address}"));
             }
+            SessionEvent::SharingPort { port } => {
+                self.minecraft = match port {
+                    Some(port) => Some(format!("forwarding to 127.0.0.1:{port}, named by hand")),
+                    None => Some("back to following the game".to_owned()),
+                };
+            }
             SessionEvent::AnnouncedToLan { motd } => {
                 self.lan_name = Some(motd);
             }
@@ -990,6 +996,10 @@ fn describe(event: &SessionEvent, who: &dyn Fn(NodeId) -> String) -> Vec<String>
         SessionEvent::FoundLanWorld { motd, address } => {
             vec![format!("minecraft   forwarding to \"{motd}\" at {address}")]
         }
+        SessionEvent::SharingPort { port } => vec![match port {
+            Some(port) => format!("sharing     127.0.0.1:{port}, named by hand"),
+            None => "sharing     back to following the game".to_owned(),
+        }],
         SessionEvent::AnnouncedToLan { motd } => {
             vec![format!("lan         listed as \"{motd}\"")]
         }

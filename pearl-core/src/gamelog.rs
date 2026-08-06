@@ -70,6 +70,14 @@ impl MinecraftTarget {
         *self.receiver.borrow()
     }
 
+    /// The channel behind this target, for composing it with another source.
+    ///
+    /// The session merges a port the player typed over whatever the game
+    /// announces, and a merge needs to hear both sides move.
+    pub fn watch(&self) -> watch::Receiver<Option<SocketAddr>> {
+        self.receiver.clone()
+    }
+
     /// Waits until the game has announced a port.
     pub async fn resolve(&mut self) -> Result<SocketAddr> {
         if let Some(address) = *self.receiver.borrow_and_update() {

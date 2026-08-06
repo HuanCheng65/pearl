@@ -46,12 +46,19 @@ class Session {
   /** 主机侧：等世界 / 已经找到的世界。 */
   watchingLan = $state(false)
   world = $state<{ motd: string; address: string } | null>(null)
+  /** 主机手动指定的共享端口。设了它就优先于自动发现,转发指向 127.0.0.1:端口。 */
+  sharedPort = $state<number | null>(null)
   /** 访客侧：本地代理端口，和游戏列表里那一条的名字。 */
   localPort = $state<number | null>(null)
   lanName = $state<string | null>(null)
 
   peers = $state<Peer[]>([])
   error = $state<string | null>(null)
+  /**
+   * 会话已经整个结束了。和 error 不同：error 是会话里发生的一件坏事（比如房间
+   * 被锁),会话可能还在;ended 之后什么都不剩,界面不能再声称「准备就绪」。
+   */
+  ended = $state(false)
   /** 开始连接的那一刻，用来显示已经等了多久。 */
   startedAt = $state<number | null>(null)
 
@@ -98,6 +105,9 @@ class Session {
       case 'lan_announced':
         this.lanName = event.motd
         break
+      case 'sharing_port':
+        this.sharedPort = event.port
+        break
       case 'peer_named':
         this.#update(event.peer, { name: event.name })
         break
@@ -130,6 +140,10 @@ class Session {
       case 'error':
         this.error = event.detail ?? event.code ?? '遇到未知错误'
         break
+      case 'ended':
+        this.ended = true
+        if (event.detail) this.error = event.detail
+        break
     }
   }
 
@@ -140,10 +154,12 @@ class Session {
     this.spoken = null
     this.world = null
     this.watchingLan = false
+    this.sharedPort = null
     this.localPort = null
     this.lanName = null
     this.peers = []
     this.error = null
+    this.ended = false
     this.signalOnline = true
     this.startedAt = Date.now()
     this.#stop?.()
@@ -196,6 +212,20 @@ class Session {
     } catch (error) {
       this.error = String(error)
       this.mode = 'idle'
+    }
+  }
+
+  /**
+   * 把转发指向手动指定的端口,或改回跟随游戏。
+   *
+   * 不做乐观更新:sharedPort 只由后端的 sharing_port 事件改,界面显示的
+   * 永远是转发真实指着的地方,而不是一次可能失败的请求。
+   */
+  async sharePort(port: number | null) {
+    try {
+      await backend.sharePort(port)
+    } catch (error) {
+      this.error = String(error)
     }
   }
 

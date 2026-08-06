@@ -23,6 +23,20 @@
   let inviteInput = $state('')
   let copied = $state<string | null>(null)
 
+  /** 「共享指定端口」的内联表单:收着是一个安静的入口,MC 玩家永远不用看见它展开。 */
+  let sharing = $state(false)
+  let portInput = $state('')
+  const portValue = $derived(Number(portInput.trim()))
+  const portValid = $derived(Number.isInteger(portValue) && portValue >= 1 && portValue <= 65535)
+
+  function submitShare(e: SubmitEvent) {
+    e.preventDefault()
+    if (!portValid) return
+    session.sharePort(portValue)
+    sharing = false
+    portInput = ''
+  }
+
   /**
    * 问候跟着钟点走，像游戏主菜单对着「现在」说话。只取一次：这一屏的停留
    * 时间是秒级的，不值得一个定时器。名字是自己起的才念出来——对着默认的
@@ -90,6 +104,20 @@
            昵称不在这里：它住在右上角的面板里，和其他偏好在一起。 -->
       <p class="fact">点对点直连 · 数据不经过服务器</p>
     </div>
+  {:else if session.ended}
+    <!-- 会话整个结束了——隧道超时、房主关房、后台出错都走到这里。此后不会
+         再有任何事件,房间码和成员列表描述的都是不存在的东西,所以整屏换成
+         一句事实加一条出路,而不是在「准备就绪」下面弹一条 toast。 -->
+    <header class="head">
+      <p class="eyebrow">房间{session.code ? ` · ${session.code}` : ''}</p>
+      <h1 class="muted">{session.mode === 'hosting' ? '房间已关闭' : '连接已断开'}</h1>
+      <p class="lede">
+        {session.error ?? (session.mode === 'hosting' ? '会话已经结束。' : '与房主的连接已经关闭。')}
+      </p>
+      <div class="beneath">
+        <button class="ghost" onclick={() => session.leave()}>返回</button>
+      </div>
+    </header>
   {:else if session.mode === 'hosting'}
     <header class="head">
       <p class="eyebrow">房间已创建</p>
@@ -114,7 +142,14 @@
     </header>
 
     <div class="world">
-      {#if session.world}
+      {#if session.sharedPort}
+        <!-- 手动指定优先于自动发现:设了端口,转发就指着它,游戏宣告什么都不改变这一点。 -->
+        <span class="dot on"></span>
+        <div>
+          <div class="wname">正在共享端口 {session.sharedPort}</div>
+          <div class="muted small">朋友的连接会转发到本机 127.0.0.1:{session.sharedPort}</div>
+        </div>
+      {:else if session.world}
         <span class="dot on"></span>
         <div>
           <!-- 不加书名号：全角引号的空腔在大字号下左右不对称，名字本身的
@@ -133,6 +168,34 @@
       {:else}
         <span class="dot"></span>
         <div class="wname muted">正在准备</div>
+      {/if}
+    </div>
+
+    <!-- 共享 Minecraft 之外的东西的出路,就放在回答「转发指着什么」的这一节里。 -->
+    <div class="share">
+      {#if session.sharedPort}
+        <button class="ghost small" onclick={() => session.sharePort(null)}>改回自动检测</button>
+      {:else if sharing}
+        <form class="sharer" onsubmit={submitShare}>
+          <input
+            bind:value={portInput}
+            placeholder="端口，如 25565"
+            inputmode="numeric"
+            spellcheck="false"
+            autocomplete="off"
+          />
+          <button type="submit" disabled={!portValid}>共享</button>
+          <button
+            type="button"
+            onclick={() => {
+              sharing = false
+              portInput = ''
+            }}>取消</button
+          >
+        </form>
+        <p class="muted small">共享 Minecraft 之外的游戏或应用：朋友的连接会转发到这个本机端口。</p>
+      {:else}
+        <button class="ghost small" onclick={() => (sharing = true)}>共享指定端口</button>
       {/if}
     </div>
 
@@ -190,12 +253,14 @@
   {/if}
 
   <div class="notices">
-    {#if !session.signalOnline}
+    {#if !session.signalOnline && !session.ended}
       <!-- 信令断了不等于连接断了：已经连上的人还在，只是没人能再加入。
-           这条区别值得说清楚，否则玩家会以为一切都完了。 -->
+           这条区别值得说清楚，否则玩家会以为一切都完了。会话结束后这句就
+           不成立了——那时没有什么「不受影响」。 -->
       <p class="notice">房间服务暂时不可用 · 已建立的连接不受影响</p>
     {/if}
-    {#if session.error}
+    <!-- 结束原因已经写在整屏里,不再重复弹一条。 -->
+    {#if session.error && !session.ended}
       <p class="notice">{session.error}</p>
     {/if}
   </div>
@@ -456,6 +521,67 @@
     50% {
       opacity: 1;
     }
+  }
+
+  /* 次于世界状态的一行：入口收成一颗幽灵按钮，表单也只有一行高。 */
+  .share {
+    margin-top: var(--s3);
+  }
+
+  .share > .small {
+    margin: var(--s2) 0 0;
+  }
+
+  /* 和首屏的 joiner 同族：输入和动作共用一只胶囊，只是小一号。 */
+  .sharer {
+    display: flex;
+    align-items: stretch;
+    border-radius: var(--r1);
+    background: var(--glass);
+    backdrop-filter: blur(18px);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.06),
+      var(--shadow-1);
+    overflow: hidden;
+    transition: box-shadow var(--soft);
+  }
+
+  .sharer:focus-within {
+    box-shadow:
+      inset 0 0 0 1.5px var(--c3),
+      var(--shadow-1);
+  }
+
+  .sharer input {
+    flex: 1;
+    min-width: 0;
+    padding: var(--s2) var(--s3);
+    color: var(--ink);
+    font-size: var(--t-body);
+  }
+
+  .sharer input::placeholder {
+    color: var(--ink-3);
+  }
+
+  .sharer button {
+    padding: var(--s2) var(--s4);
+    color: var(--ink-2);
+    border-left: 1px solid var(--line-2);
+    font-size: var(--t-body);
+    transition:
+      color var(--soft),
+      background var(--soft);
+  }
+
+  .sharer button:not(:disabled):hover {
+    color: var(--ink);
+    background: rgba(255, 255, 255, 0.06);
+  }
+
+  .sharer button:disabled {
+    opacity: 0.4;
+    cursor: default;
   }
 
   .muted {

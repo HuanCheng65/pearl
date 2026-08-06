@@ -351,7 +351,13 @@ impl Sidecar {
                 if let Some(name) = params.name {
                     session.display_name = name;
                 }
-                let options = HostOptions { session, minecraft };
+                let options = HostOptions {
+                    session,
+                    minecraft,
+                    // A launcher that wants a fixed port passes `mc_port`; the
+                    // sidecar offers no mid-session naming yet.
+                    shared_port: None,
+                };
                 self.start("host", |stop, emit| session::run_host(options, stop, emit))
                     .await
             }
@@ -413,13 +419,23 @@ impl Sidecar {
             }),
         );
         let task = tokio::spawn(async move {
-            if let Err(error) = session.await {
-                sidecar.publish(json!({
-                    "event": "error",
-                    "code": "session_failed",
-                    "detail": format!("{error:#}"),
-                }));
-            }
+            let detail = match session.await {
+                Ok(()) => None,
+                Err(error) => {
+                    sidecar.publish(json!({
+                        "event": "error",
+                        "code": "session_failed",
+                        "detail": format!("{error:#}"),
+                    }));
+                    Some(format!("{error:#}"))
+                }
+            };
+            // Said on every completion, clean or not: "the session is over"
+            // is a state a launcher has to show, and a session that ends
+            // without failing — the host closed the room — otherwise ends in
+            // silence, with the display still promising a tunnel that no
+            // longer exists.
+            sidecar.publish(json!({ "event": "ended", "detail": detail }));
         });
         state.running = Some(Running { kind, task, stop });
         Ok(json!({ "started": kind }))
@@ -649,6 +665,9 @@ pub fn session_event_json(event: &SessionEvent) -> Value {
         }),
         SessionEvent::FoundLanWorld { motd, address } => json!({
             "event": "lan_world", "motd": motd, "address": address.to_string(),
+        }),
+        SessionEvent::SharingPort { port } => json!({
+            "event": "sharing_port", "port": port,
         }),
         SessionEvent::AnnouncedToLan { motd } => json!({
             "event": "lan_announced", "motd": motd,

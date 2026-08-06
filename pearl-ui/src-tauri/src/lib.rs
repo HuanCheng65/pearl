@@ -54,6 +54,11 @@ struct Running {
     /// is asked tells its peers why before it goes, so a guest sees the room
     /// close instead of a world that quietly stopped answering.
     task: Option<(tauri::async_runtime::JoinHandle<()>, session::StopHandle)>,
+    /// The port the player named by hand, when a hosting session is running.
+    /// Sending here moves the room's forwarding at once; `None` hands it back
+    /// to whatever the game announces. Absent while joining — a guest forwards
+    /// nothing.
+    share: Option<tokio::sync::watch::Sender<Option<u16>>>,
 }
 
 impl Running {
@@ -62,6 +67,9 @@ impl Running {
     /// Falls back to aborting, so a stop that will not finish still frees the
     /// sockets for whatever the player starts next.
     async fn stop(&mut self) {
+        // The naming belongs to the session it was made in; the next room
+        // starts back on following the game.
+        self.share = None;
         if let Some((mut task, stop)) = self.task.take() {
             stop.stop();
             if tokio::time::timeout(STOP_TIMEOUT, &mut task).await.is_err() {
@@ -111,7 +119,12 @@ fn options(name: String) -> Result<SessionOptions, String> {
 /// is the part the player is watching. A session that fails emits the failure
 /// through the same channel, because "it stopped" is a thing the interface has
 /// to be able to show, not an error to be swallowed by a command's return.
-async fn run<F, Fut>(app: AppHandle, sessions: State<'_, Sessions>, start: F) -> Result<(), String>
+async fn run<F, Fut>(
+    app: AppHandle,
+    sessions: State<'_, Sessions>,
+    share: Option<tokio::sync::watch::Sender<Option<u16>>>,
+    start: F,
+) -> Result<(), String>
 where
     F: FnOnce(session::StopSignal, Box<dyn FnMut(SessionEvent) + Send>) -> Fut + Send + 'static,
     Fut: Future<Output = anyhow::Result<()>> + Send,
@@ -119,6 +132,7 @@ where
     let state = sessions.0.clone();
     let mut running = state.lock().await;
     running.stop().await;
+    running.share = share;
 
     let emitter = app.clone();
     let emit = Box::new(move |event: SessionEvent| {
@@ -132,13 +146,22 @@ where
 
     let (stop, signal) = session::stop_channel();
     let task = tauri::async_runtime::spawn(async move {
-        if let Err(error) = start(signal, emit).await {
-            tracing::warn!("the session ended: {error:#}");
-            let _ = app.emit(
-                "session",
-                serde_json::json!({ "event": "error", "detail": format!("{error:#}") }),
-            );
-        }
+        // "It ended" is a state the window has to show, not a log line: a
+        // session that stops — the tunnel timed out, the host closed the room
+        // — leaves nothing behind it running, and an interface that goes on
+        // saying "ready" is describing a session that no longer exists. The
+        // detail rides along so the reason can be said in place.
+        let detail = match start(signal, emit).await {
+            Ok(()) => None,
+            Err(error) => {
+                tracing::warn!("the session ended: {error:#}");
+                Some(format!("{error:#}"))
+            }
+        };
+        let _ = app.emit(
+            "session",
+            serde_json::json!({ "event": "ended", "detail": detail }),
+        );
     });
     running.task = Some((task, stop));
     Ok(())
@@ -147,7 +170,10 @@ where
 #[tauri::command]
 async fn host(app: AppHandle, sessions: State<'_, Sessions>, name: String) -> Result<(), String> {
     let session = options(name)?;
-    run(app, sessions, move |stop, emit| async move {
+    // The naming starts empty: the ordinary room follows the game. The sender
+    // stays behind for `share_port` to write to.
+    let (share, shared_port) = tokio::sync::watch::channel(None);
+    run(app, sessions, Some(share), move |stop, emit| async move {
         session::run_host(
             HostOptions {
                 session,
@@ -155,6 +181,7 @@ async fn host(app: AppHandle, sessions: State<'_, Sessions>, name: String) -> Re
                 // world to LAN makes it announce itself, and that is what a
                 // host listens for.
                 minecraft: MinecraftSource::Discovered,
+                shared_port: Some(shared_port),
             },
             stop,
             emit,
@@ -178,7 +205,7 @@ async fn join(
         .trim()
         .parse()
         .map_err(|_| "这串邀请码看起来不对，应该是十二个数字或一条 pearl:// 链接".to_owned())?;
-    run(app, sessions, move |stop, emit| async move {
+    run(app, sessions, None, move |stop, emit| async move {
         session::run_join(
             JoinOptions {
                 session,
@@ -199,6 +226,21 @@ async fn join(
 async fn stop(sessions: State<'_, Sessions>) -> Result<(), String> {
     sessions.0.lock().await.stop().await;
     Ok(())
+}
+
+/// Points the room's forwarding at a port the player named, or with `None`
+/// hands it back to following the game. Only a hosting session has anything
+/// to point.
+#[tauri::command]
+async fn share_port(sessions: State<'_, Sessions>, port: Option<u16>) -> Result<(), String> {
+    if port == Some(0) {
+        return Err("端口需要在 1 到 65535 之间".to_owned());
+    }
+    let running = sessions.0.lock().await;
+    let Some(share) = &running.share else {
+        return Err("没有正在运行的房间".to_owned());
+    };
+    share.send(port).map_err(|_| "会话已经结束".to_owned())
 }
 
 /// The name this machine last went by, if it has ever gone by one.
@@ -236,6 +278,7 @@ pub fn run_app() {
             host,
             join,
             stop,
+            share_port,
             remembered_name,
             remember_name
         ])
