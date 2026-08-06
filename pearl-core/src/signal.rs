@@ -313,6 +313,15 @@ pub struct SignalSession {
     display_name: String,
     published: Option<Endpoint>,
     client: Option<SignalClient>,
+    /// Heartbeats sent since the last one came back.
+    ///
+    /// A send into a connection whose other end is gone succeeds for as long as
+    /// the kernel will keep retransmitting it — on the order of a quarter of an
+    /// hour — so "the socket has not failed" says nothing about whether anyone
+    /// is listening. Without an answer to wait for, a host could sit behind a
+    /// dead connection while every guest trying to join waited for a pairing
+    /// that was never going to be sent.
+    unanswered_pings: u32,
     backoff: Duration,
     /// When the next attempt may start, and the attempt itself once it has.
     ///
@@ -332,6 +341,12 @@ pub struct SignalSession {
 /// Reconnect delays. The ceiling is well inside the service's ten-minute empty
 /// room TTL, so a room that still exists is always reached in time.
 const RECONNECT_MIN_BACKOFF: Duration = Duration::from_millis(500);
+/// Heartbeats that may go unanswered before the connection counts as gone.
+///
+/// The room is pinged every thirty idle seconds, so this notices a silently
+/// dead connection inside two minutes rather than waiting out the kernel's own
+/// retransmission, which takes closer to fifteen.
+const MAX_UNANSWERED_PINGS: u32 = 3;
 const RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(30);
 
 enum Reconnect {
@@ -366,6 +381,7 @@ impl SignalSession {
             node_id,
             display_name: display_name.to_owned(),
             published: None,
+            unanswered_pings: 0,
             client: None,
             backoff: RECONNECT_MIN_BACKOFF,
             retry_at: None,
@@ -411,6 +427,13 @@ impl SignalSession {
             match client.next().await {
                 Ok(ServerMessage::Error { code, msg, diag }) if is_fatal_signal_error(&code) => {
                     return Err(signal_error(&code, &msg, diag.as_ref()));
+                }
+                // Answered, so the connection carries traffic in both
+                // directions. Nothing above this has any use for the message
+                // itself.
+                Ok(ServerMessage::Pong { .. }) => {
+                    self.unanswered_pings = 0;
+                    continue;
                 }
                 Ok(message) => return Ok(message),
                 Err(error) => {
@@ -460,10 +483,21 @@ impl SignalSession {
         self.recover(result)
     }
 
+    /// Sends a heartbeat, and gives up on the connection if they stop coming
+    /// back.
     pub async fn ping(&mut self) -> Result<()> {
         let Some(client) = self.client.as_mut() else {
             return Ok(());
         };
+        if self.unanswered_pings >= MAX_UNANSWERED_PINGS {
+            tracing::warn!(
+                sent = self.unanswered_pings,
+                "signaling stopped answering; reconnecting",
+            );
+            self.detach();
+            return Ok(());
+        }
+        self.unanswered_pings += 1;
         let result = client.ping().await;
         self.recover(result)
     }
@@ -473,12 +507,20 @@ impl SignalSession {
     /// The service pairs the host with every guest by itself. This is for the
     /// pair it would never think of: a guest that cannot reach the host needs a
     /// connection to a guest that can, so that one can carry its packets.
+    /// Unlike the rest, a failure here is returned rather than absorbed.
+    /// Everything else this sends is either repeated on a timer or replayed on
+    /// reconnect; a pairing is asked for once, by a player who is waiting for
+    /// it, and there is nothing that would ever ask again. Its caller has to
+    /// know it did not go.
     pub async fn pair_request(&mut self, peer: NodeId) -> Result<()> {
         let Some(client) = self.client.as_mut() else {
             bail!("signaling is offline, so no peer can be paired with");
         };
         let result = client.pair_request(peer).await;
-        self.recover(result)
+        if result.is_err() {
+            self.detach();
+        }
+        result.context("ask the room to pair with a player who could carry")
     }
 
     pub fn is_connected(&self) -> bool {
@@ -487,6 +529,10 @@ impl SignalSession {
 
     /// A send failure means the socket is gone; the next `next` call rebuilds
     /// it, so the caller sees a warning rather than a failed session.
+    ///
+    /// Only for what is sent again anyway — a heartbeat, a report, an endpoint
+    /// that is replayed on reconnect. Anything asked for exactly once has to
+    /// report its own failure instead; see [`SignalSession::pair_request`].
     fn recover(&mut self, result: Result<()>) -> Result<()> {
         if let Err(error) = result {
             tracing::warn!("signaling send failed; reconnecting: {error:#}");
@@ -497,6 +543,30 @@ impl SignalSession {
 
     fn detach(&mut self) {
         self.client = None;
+        self.unanswered_pings = 0;
+    }
+
+    /// Tells the room where this machine is, now that there is a room again.
+    ///
+    /// Read at this moment rather than captured when the reconnect started: a
+    /// dial takes as long as it takes, and the network change that broke the
+    /// connection is the very thing likely to produce new candidates while it
+    /// runs. Replaying what was current when the dial began would publish
+    /// addresses already known to be stale, and — because a re-measurement that
+    /// finds the same network is not news — nothing would correct them until
+    /// the network changed again.
+    async fn replay_published(&mut self) -> Result<(), Reconnect> {
+        let (Some(client), Some(endpoint)) = (self.client.as_mut(), self.published.as_ref()) else {
+            return Ok(());
+        };
+        client
+            .publish_endpoint(&endpoint.candidates, &endpoint.nat)
+            .await
+            .map_err(Reconnect::Transient)?;
+        client
+            .forward_capable(&endpoint.nat)
+            .await
+            .map_err(Reconnect::Transient)
     }
 
     async fn attach(&mut self) -> Result<ServerMessage, Reconnect> {
@@ -506,10 +576,10 @@ impl SignalSession {
             self.role.clone(),
             self.node_id,
             self.display_name.clone(),
-            self.published.clone(),
         )
         .await?;
         self.client = Some(client);
+        self.replay_published().await?;
         Ok(welcome)
     }
 
@@ -534,7 +604,6 @@ impl SignalSession {
                 self.role.clone(),
                 self.node_id,
                 self.display_name.clone(),
-                self.published.clone(),
             )));
         }
 
@@ -548,6 +617,7 @@ impl SignalSession {
         match joined {
             Ok(Ok((client, welcome))) => {
                 self.client = Some(client);
+                self.replay_published().await?;
                 Ok(welcome)
             }
             Ok(Err(error)) => Err(error),
@@ -568,17 +638,17 @@ impl Drop for SignalSession {
     }
 }
 
-/// Opens a socket, re-enters the room, and replays the last published endpoint.
+/// Opens a socket and re-enters the room.
 ///
 /// Takes what it needs by value so it can be spawned: a reconnect has to be
-/// able to finish while nothing is polling it.
+/// able to finish while nothing is polling it. Publishing is deliberately not
+/// part of it — see [`SignalSession::replay_published`].
 async fn dial(
     base: String,
     code: String,
     role: SignalRole,
     node_id: NodeId,
     display_name: String,
-    published: Option<Endpoint>,
 ) -> Result<(SignalClient, ServerMessage), Reconnect> {
     let mut client = SignalClient::connect(&base, &code)
         .await
@@ -604,16 +674,6 @@ async fn dial(
         }
     };
 
-    if let Some(endpoint) = published {
-        client
-            .publish_endpoint(&endpoint.candidates, &endpoint.nat)
-            .await
-            .map_err(Reconnect::Transient)?;
-        client
-            .forward_capable(&endpoint.nat)
-            .await
-            .map_err(Reconnect::Transient)?;
-    }
     Ok((client, welcome))
 }
 
@@ -791,6 +851,7 @@ mod tests {
             node_id: identity.node_id(),
             display_name: "test".to_owned(),
             published: None,
+            unanswered_pings: 0,
             client: None,
             backoff: Duration::from_secs(16),
             retry_at: None,
