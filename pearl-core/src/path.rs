@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::mpsc;
-use tokio::time::{Instant, sleep_until};
+use tokio::time::{Instant, sleep_until, timeout};
 
 use crate::frame::{FrameKind, ProbeFrame};
 use crate::identity::NodeId;
@@ -47,6 +47,17 @@ const MAX_LEARNED_PATHS: usize = 16;
 /// is probed whenever the path in use falters, so an unbounded set turns a
 /// long session into a slower and slower recovery.
 const MAX_DISCOVERED_PATHS: usize = 16;
+
+/// How long a probe may wait for a socket that will not take it yet.
+///
+/// This loop answers the peer's heartbeats as well as sending its own, so a
+/// send that parks in the socket stops this side answering anything — and it
+/// parks precisely when the send buffer is full, which is the middle of a chunk
+/// burst. The peer then counts misses against a path that is working perfectly,
+/// and our own congestion becomes its outage. A socket that cannot take a
+/// probe-sized datagram in this long is one worth dropping the probe for, which
+/// is what the socket itself would do with it.
+const SEND_PATIENCE: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone)]
 pub struct PathConfig {
@@ -485,12 +496,23 @@ async fn send(
     let transaction_id = rand::random::<u64>();
     let frame = ProbeFrame::ping(prober.local, prober.peer, transaction_id);
     let key = prober.socket.probe_key(prober.peer);
-    match prober
-        .socket
-        .send_to(paths[index].addr, &frame.encode(key.as_ref()))
-        .await
-    {
-        Ok(()) => {
+    let delivered = timeout(
+        SEND_PATIENCE,
+        prober
+            .socket
+            .send_to(paths[index].addr, &frame.encode(key.as_ref())),
+    )
+    .await;
+    match delivered {
+        // Nothing was booked and nothing is held against the path: a socket too
+        // busy to take a probe has said something about this machine, not about
+        // the route. The next heartbeat comes round soon enough.
+        Err(_) => tracing::debug!(
+            peer = %prober.peer,
+            address = %paths[index].addr,
+            "gave up waiting for the socket to take a probe",
+        ),
+        Ok(Ok(())) => {
             sent.insert(
                 transaction_id,
                 Outstanding {
@@ -505,7 +527,7 @@ async fn send(
         // this layer exists to notice. Nothing was booked, so waiting for a
         // probe to time out would wait for one that will never expire, and the
         // path would stay `alive` with no probe outstanding forever.
-        Err(error) => {
+        Ok(Err(error)) => {
             let peer = prober.peer;
             let address = paths[index].addr;
             tracing::debug!(%peer, %address, "a probe could not be sent: {error}");
@@ -535,10 +557,16 @@ async fn receive(
         // Answering matters as much as asking: the peer is running this same
         // loop, and an unanswered heartbeat is how it decides a path is dead.
         FrameKind::Ping => {
-            let _ = prober
-                .socket
-                .send_to(source, &frame.pong(prober.local).encode(key.as_ref()))
-                .await;
+            // Bounded for the same reason as the probe above, and more sharply
+            // felt: this is the answer the peer is waiting for, so blocking here
+            // to send it is how a missed answer turns into a missed answer.
+            let _ = timeout(
+                SEND_PATIENCE,
+                prober
+                    .socket
+                    .send_to(source, &frame.pong(prober.local).encode(key.as_ref())),
+            )
+            .await;
             if !paths.iter().any(|path| path.addr == source) && *learned < MAX_LEARNED_PATHS {
                 let kind = path_for_candidate(&Candidate {
                     kind: if source.is_ipv6() {

@@ -1,13 +1,15 @@
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use quinn::{Connection, RecvStream, SendStream, VarInt};
-
-use crate::gamelog::MinecraftTarget;
-use crate::relay::{self, PeerServices, STREAM_MINECRAFT, STREAM_RELAY};
 use tokio::io::{AsyncWriteExt, copy};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
+use tokio::time::timeout;
+
+use crate::gamelog::MinecraftTarget;
+use crate::relay::{self, PeerServices, STREAM_MINECRAFT, STREAM_RELAY};
 
 const STREAM_ERROR: VarInt = VarInt::from_u32(1);
 
@@ -108,6 +110,13 @@ pub async fn run_guest_proxy(
 ///
 /// One connection carries both the game and the forwarding this node does for
 /// others, so the tag is the first thing on every stream.
+/// How long a guest's stream waits for a world to be opened before giving up.
+///
+/// Longer than a player waits at the multiplayer screen before clicking
+/// something else, and far longer than the game's own connection timeout, so a
+/// stream is only ever abandoned once whoever opened it has stopped caring.
+const WORLD_WAIT: Duration = Duration::from_secs(30);
+
 async fn serve_stream(
     mut send: SendStream,
     mut recv: RecvStream,
@@ -122,8 +131,21 @@ async fn serve_stream(
         (STREAM_MINECRAFT, Some(mut minecraft), _) => {
             // A guest can be in the room before the world is opened, so the
             // stream waits for a port rather than failing on one that is not
-            // known yet.
-            let address = minecraft.resolve().await?;
+            // known yet — but not forever. The game's own server list pings
+            // this every few seconds while a player looks at it, and each ping
+            // is a stream; waiting without a bound held every one of them open
+            // against the connection's stream limit until the world appeared,
+            // at which point sixty-four abandoned pings dialled the game at
+            // once. Whoever is still waiting when a world does open opens
+            // another stream, because their client is still pinging.
+            let address = match timeout(WORLD_WAIT, minecraft.resolve()).await {
+                Ok(address) => address?,
+                Err(_) => {
+                    let _ = send.reset(STREAM_ERROR);
+                    let _ = recv.stop(STREAM_ERROR);
+                    bail!("no world was open to the local network in time for this connection");
+                }
+            };
             let tcp = match TcpStream::connect(address).await {
                 Ok(tcp) => tcp,
                 Err(error) => {

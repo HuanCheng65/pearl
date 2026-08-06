@@ -56,7 +56,20 @@ impl SocketSet {
             Err(error) => return Err(error),
         };
         let port = ipv4.local_addr()?.port();
-        let ipv6 = ipv6.then(|| bind_ipv6(port).ok()).flatten();
+        let ipv6 = match ipv6.then(|| bind_ipv6(port)) {
+            Some(Ok(socket)) => Some(socket),
+            // Losing IPv6 is not a reason to fail, but it is a reason to say
+            // so. Where both peers have working IPv6 the direct v6 path wins
+            // outright, so a machine that quietly comes up without one goes on
+            // to punch NATs it never needed to touch — and nothing anywhere
+            // says why. A daemon holding the same port on UDP6 is enough to
+            // cause it.
+            Some(Err(error)) => {
+                tracing::warn!(port, "no IPv6 socket; this session is IPv4 only: {error}");
+                None
+            }
+            None => None,
+        };
         Ok(Self { ipv4, ipv6, taken })
     }
 

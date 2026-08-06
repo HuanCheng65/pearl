@@ -360,6 +360,24 @@ fn world_addr(world: &lan::LanWorld) -> SocketAddr {
     world.address
 }
 
+/// The watchers a session runs, ended when it is.
+///
+/// Dropping a `JoinHandle` detaches its task rather than stopping it, so these
+/// went on reading the network — and holding the discovery port — for the life
+/// of the process. They also keep each other alive: the listener stops only
+/// when its channel has no receivers, and the forwarder holds one until a world
+/// changes, which nothing is left to make happen. A launcher hosting a room,
+/// stopping it, and hosting again left a set behind every time.
+struct Watchers(Vec<JoinHandle<()>>);
+
+impl Drop for Watchers {
+    fn drop(&mut self) {
+        for watcher in &self.0 {
+            watcher.abort();
+        }
+    }
+}
+
 pub async fn run_host<F>(options: HostOptions, stop: StopSignal, mut emit: F) -> Result<()>
 where
     F: FnMut(SessionEvent),
@@ -371,18 +389,18 @@ where
         MinecraftSource::Port(port) => (
             MinecraftTarget::fixed(SocketAddr::from((Ipv4Addr::LOCALHOST, *port))),
             None,
-            Vec::new(),
+            Watchers(Vec::new()),
         ),
         MinecraftSource::Log(path) => {
             let (target, handle) = gamelog::watch_log(path.clone());
             emit(SessionEvent::WatchingGameLog { path: path.clone() });
-            (target, None, vec![handle])
+            (target, None, Watchers(vec![handle]))
         }
         MinecraftSource::Discovered => {
             let (worlds, listener) = lan::discover()?;
             emit(SessionEvent::WatchingForLanWorld);
             let (target, forwarder) = target_from_worlds(worlds.clone());
-            (target, Some(worlds), vec![listener, forwarder])
+            (target, Some(worlds), Watchers(vec![listener, forwarder]))
         }
     };
     let credentials = create_room(&options.session.signal_base, identity.node_id())
@@ -729,8 +747,17 @@ where
                             tracing::debug!(%peer, "a connected player republished its addresses; handing them to the path layer");
                             continue;
                         }
+                        // Adopting a peer's probe stream takes it from
+                        // whoever holds it, so a second punch to the same peer
+                        // starves the first — which then fails, and detaches
+                        // the virtual address the second one is still using.
+                        // The service re-pairs on every republication, so this
+                        // arrives as a matter of course rather than rarely.
+                        if !punching.insert(peer) {
+                            tracing::debug!(%peer, "a punch is already running for this player");
+                            continue;
+                        }
                         emit(SessionEvent::Punching { peer, session: punch_session.clone() });
-                        punching.insert(peer);
                         punches.spawn(punch_task(
                             session.socket.clone(),
                             session.identity.node_id(),
@@ -794,7 +821,9 @@ where
                 ));
             }
             Some(joined) = punches.join_next() => {
-                let report = joined.context("hole-punch task panicked")?;
+                let Some(report) = one_guests_problem(joined, "hole punch") else {
+                    continue;
+                };
                 punching.remove(&report.peer);
                 match report.outcome {
                     Ok(outcome) => {
@@ -910,7 +939,9 @@ where
             }
             Some(_) = paths.join_next() => {}
             Some(joined) = handshakes.join_next() => {
-                let handshake = joined.context("guest handshake task panicked")?;
+                let Some(handshake) = one_guests_problem(joined, "guest handshake") else {
+                    continue;
+                };
                 match handshake.outcome {
                     Ok((connection, authenticated)) => {
                         tracing::info!(
@@ -985,7 +1016,9 @@ where
                 }
             }
             Some(joined) = tunnels.join_next() => {
-                let exit = joined.context("guest tunnel task panicked")?;
+                let Some(exit) = one_guests_problem(joined, "guest tunnel") else {
+                    continue;
+                };
                 // Only the tunnel a guest is currently on may clear that
                 // guest's state.
                 if !still_current(&generations, &exit) {
@@ -997,6 +1030,10 @@ where
                 }
                 generations.remove(&exit.peer);
                 connections.remove(&exit.peer);
+                // Whoever was carrying for this player is not carrying for them
+                // any more; leaving the entry would name them as the carrier of
+                // whatever path the player arrives on next.
+                carriers.remove(&exit.peer);
                 // A route through a peer that has gone is a route to nowhere.
                 relay::announce_closed(session.relay.remove_peer(exit.peer)).await;
                 if let Some(client) = clients.remove(&exit.peer) {
@@ -1553,6 +1590,25 @@ fn arm_probe_frames(socket: &MagicSocket, peer: NodeId, connection: &quinn::Conn
         // learned from one as the guess it then is.
         Err(error) => {
             tracing::warn!(%peer, "probe frames for this peer stay unauthenticated: {error:#}")
+        }
+    }
+}
+
+/// Unwraps what a per-guest task returned, absorbing a panic in one of them.
+///
+/// `serve_guests` promises no guest can end the session for the others, and
+/// propagating the join error broke exactly that promise: one panicking task —
+/// a handshake, a punch, a tunnel — closed the endpoint on everyone in the
+/// room. A guest whose own task died is gone either way; the rest are not.
+fn one_guests_problem<T>(
+    joined: std::result::Result<T, tokio::task::JoinError>,
+    what: &str,
+) -> Option<T> {
+    match joined {
+        Ok(value) => Some(value),
+        Err(error) => {
+            tracing::error!("a {what} task ended abnormally: {error}");
+            None
         }
     }
 }
@@ -2478,6 +2534,8 @@ async fn maintain_signal(room: RoomMaintenance) {
     let mut addresses = AddressWatch::new(socket.clone(), probe_options, report).await;
     let mut heartbeat = Instant::now() + SIGNAL_IDLE_HEARTBEAT;
     let mut punches = JoinSet::new();
+    // Peers with a punch in flight, for the same reason the host keeps one.
+    let mut punching: HashSet<NodeId> = HashSet::new();
     let mut legs = JoinSet::new();
     loop {
         tokio::select! {
@@ -2523,6 +2581,14 @@ async fn maintain_signal(room: RoomMaintenance) {
                             tracing::debug!(%peer, "a connected player republished its addresses; handing them to the path layer");
                             continue;
                         }
+                        // Same reason the host loop keeps one: adopting a
+                        // peer's probe stream takes it from whoever holds it,
+                        // so punching over a punch already in flight starves
+                        // the first and detaches what the second is using.
+                        if !punching.insert(peer) {
+                            tracing::debug!(%peer, "a punch is already running for this player");
+                            continue;
+                        }
                         tracing::info!(%peer, "another player wants to be carried; punching back");
                         socket.attach_peer(peer);
                         punches.spawn(punch_task(
@@ -2548,6 +2614,7 @@ async fn maintain_signal(room: RoomMaintenance) {
             }
             Some(joined) = punches.join_next() => {
                 let Ok(report) = joined else { continue };
+                punching.remove(&report.peer);
                 match report.outcome {
                     // The punch found the way back. Without a path layer on it
                     // nothing would point this side's traffic at the peer, and
@@ -2570,10 +2637,17 @@ async fn maintain_signal(room: RoomMaintenance) {
                             discovered,
                         }));
                     }
-                    Err(error) => tracing::info!(
-                        peer = %report.peer,
-                        "could not reach a player asking to be carried: {error:#}",
-                    ),
+                    Err(error) => {
+                        // The address was reserved for a peer that was never
+                        // reached, and nothing else will release it — the host
+                        // loop does this on the same failure for the same
+                        // reason.
+                        socket.detach_peer(report.peer);
+                        tracing::info!(
+                            peer = %report.peer,
+                            "could not reach a player asking to be carried: {error:#}",
+                        );
+                    }
                 }
             }
             Some(_) = legs.join_next() => {}

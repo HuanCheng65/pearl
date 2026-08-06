@@ -267,8 +267,9 @@ pub struct MagicSocket {
     /// boundary means nothing above it ever handles a frame whose sender is in
     /// doubt, and no caller can forget to check.
     probe_keys: RwLock<HashMap<NodeId, PeerProbeKey>>,
-    /// At most one STUN reader: only the periodic re-probe uses it.
-    stun: Mutex<Option<mpsc::Sender<InboundStun>>>,
+    /// The current STUN reader. Re-probes can overlap, so the newest wins and
+    /// each stream retires only its own; see [`StunStream`].
+    stun: Mutex<Option<StunSubscription>>,
     /// Packets arriving through a forwarding link, waiting to be handed to the
     /// same receive path as everything else.
     injected: mpsc::Sender<Injected>,
@@ -299,6 +300,12 @@ pub struct MagicSocket {
 struct Subscription {
     id: u64,
     sender: mpsc::Sender<InboundProbe>,
+}
+
+#[derive(Debug)]
+struct StunSubscription {
+    id: u64,
+    sender: mpsc::Sender<InboundStun>,
 }
 
 /// A peer's probe key, and whether that peer has ever been heard using it.
@@ -604,9 +611,14 @@ impl MagicSocket {
     /// actually reach.
     pub fn subscribe_stun(self: &Arc<Self>) -> StunStream {
         let (sender, receiver) = mpsc::channel(STUN_QUEUE_DEPTH);
-        *self.stun.lock().unwrap_or_else(PoisonError::into_inner) = Some(sender);
+        let id = self.next_subscription.fetch_add(1, Ordering::Relaxed);
+        *self.stun.lock().unwrap_or_else(PoisonError::into_inner) = Some(StunSubscription {
+            id,
+            sender,
+        });
         StunStream {
             socket: self.clone(),
+            id,
             receiver,
         }
     }
@@ -803,7 +815,20 @@ impl MagicSocket {
             return Poll::Pending;
         };
         drop(inbox);
-        let length = packet.packet.len().min(bufs[0].len());
+        // A datagram too large for the buffer is dropped rather than cut
+        // short, which is what a socket would do with one. Handing quinn a
+        // truncated packet makes it fail to decrypt, and the failure is counted
+        // against the *peer* whose connection it belongs to rather than the
+        // carrier that oversized it.
+        if packet.packet.len() > bufs[0].len() {
+            tracing::debug!(
+                source = %packet.source,
+                len = packet.packet.len(),
+                "dropped a forwarded packet too large to deliver whole",
+            );
+            return Poll::Ready(0);
+        }
+        let length = packet.packet.len();
         bufs[0][..length].copy_from_slice(&packet.packet[..length]);
         meta[0] = RecvMeta {
             addr: packet.source,
@@ -884,13 +909,13 @@ impl MagicSocket {
             return false;
         }
         let stun = self.stun.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(sender) = stun.as_ref() else {
+        let Some(subscription) = stun.as_ref() else {
             tracing::trace!(source = %meta.addr, "dropped an unexpected STUN response");
             // Consumed either way: quinn has no use for it and would only log
             // it as a malformed packet.
             return true;
         };
-        let _ = sender.try_send(InboundStun {
+        let _ = subscription.sender.try_send(InboundStun {
             source: meta.addr,
             packet: buffer[..meta.len].to_vec(),
         });
@@ -956,6 +981,13 @@ impl Drop for ProbeStream {
 #[derive(Debug)]
 pub struct StunStream {
     socket: Arc<MagicSocket>,
+    /// Which subscription this is, so a stream that has already been superseded
+    /// does not retire the one that replaced it. Two re-probes can overlap —
+    /// one on a timer, one because the machine's addresses changed — and the
+    /// first to finish was taking the second's responses down with it, so the
+    /// re-probe that was running because something had changed timed out and
+    /// the session kept a public address it already knew was stale.
+    id: u64,
     receiver: mpsc::Receiver<InboundStun>,
 }
 
@@ -967,11 +999,14 @@ impl StunStream {
 
 impl Drop for StunStream {
     fn drop(&mut self) {
-        *self
+        let mut stun = self
             .socket
             .stun
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = None;
+            .unwrap_or_else(PoisonError::into_inner);
+        if stun.as_ref().is_some_and(|current| current.id == self.id) {
+            *stun = None;
+        }
     }
 }
 
