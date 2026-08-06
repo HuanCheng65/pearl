@@ -410,48 +410,67 @@ async fn probe_due(
     exploring: bool,
     now: Instant,
 ) {
+    let mut due = Vec::new();
     for (index, path) in paths.iter_mut().enumerate() {
-        // Once exploration is over, only the path in use is still watched. The
-        // rest come back the moment it fails.
-        if index != active && !exploring {
-            continue;
-        }
         if path.next_probe > now {
             continue;
         }
+        // The schedule moves whether or not the probe is sent. A path that is
+        // skipped but keeps a due time in the past leaves `next_wake` pinned
+        // there, and the loop stops sleeping for the rest of the session.
         path.next_probe = now
             + if index == active {
                 prober.config.heartbeat
             } else {
                 prober.config.explore_interval
             };
-        send(prober, path.addr, sent, index, now).await;
+        // Once exploration is over, only the path in use is still watched. The
+        // rest come back the moment it fails.
+        if index != active && !exploring {
+            continue;
+        }
+        due.push(index);
+    }
+    for index in due {
+        send(prober, paths, sent, index, now).await;
     }
 }
 
 async fn send(
     prober: &Prober<'_>,
-    address: SocketAddr,
+    paths: &mut [Path],
     sent: &mut HashMap<u64, Outstanding>,
     index: usize,
     now: Instant,
 ) {
     let transaction_id = rand::random::<u64>();
     let frame = ProbeFrame::ping(prober.local, prober.peer, transaction_id);
-    if prober
+    match prober
         .socket
-        .send_to(address, &frame.encode())
+        .send_to(paths[index].addr, &frame.encode())
         .await
-        .is_ok()
     {
-        sent.insert(
-            transaction_id,
-            Outstanding {
-                path: index,
-                sent_at: now,
-                expires_at: now + prober.config.probe_timeout,
-            },
-        );
+        Ok(()) => {
+            sent.insert(
+                transaction_id,
+                Outstanding {
+                    path: index,
+                    sent_at: now,
+                    expires_at: now + prober.config.probe_timeout,
+                },
+            );
+        }
+        // A refused send is a definite answer rather than a lost packet: the
+        // route to this address is gone, which is exactly the network change
+        // this layer exists to notice. Nothing was booked, so waiting for a
+        // probe to time out would wait for one that will never expire, and the
+        // path would stay `alive` with no probe outstanding forever.
+        Err(error) => {
+            let peer = prober.peer;
+            let address = paths[index].addr;
+            tracing::debug!(%peer, %address, "a probe could not be sent: {error}");
+            paths[index].record_miss(prober.config.heartbeat_misses);
+        }
     }
 }
 
@@ -879,6 +898,79 @@ mod tests {
         assert!(!path.alive);
         path.record_answer(Duration::from_millis(7));
         assert!(path.alive && path.misses == 0);
+    }
+
+    /// `sleep_until` on a deadline that has passed returns immediately, so a
+    /// path left due in the past pins the loop's next wake-up there and the
+    /// task spins on a full core for the rest of the session. Skipping a path
+    /// must therefore still move its schedule.
+    #[tokio::test]
+    async fn the_loop_still_sleeps_once_exploration_is_over() {
+        let socket = socket().await;
+        let config = PathConfig::default();
+        let prober = Prober {
+            socket: &socket,
+            local: peer_id(),
+            peer: peer_id(),
+            config: &config,
+        };
+        let mut paths = vec![
+            path(PathKind::Punched, 1, true, 5),
+            path(PathKind::Lan, 2, true, 5),
+        ];
+        let mut sent = HashMap::new();
+
+        // Both are due, and exploration has closed, so the standby is skipped.
+        let now = Instant::now();
+        probe_due(&prober, &mut paths, &mut sent, 0, false, now).await;
+
+        assert!(
+            next_wake(&paths, &sent, None, &config) > now,
+            "a skipped path must not hold the wake-up in the past",
+        );
+    }
+
+    /// A probe that cannot leave the machine is a definite answer rather than a
+    /// lost packet. Nothing is booked in `sent`, so unless it counts as a miss
+    /// here no timeout will ever fire for it and the path stays alive forever —
+    /// with the layer that exists to notice network changes reporting nothing.
+    #[tokio::test]
+    async fn a_probe_that_cannot_be_sent_counts_against_the_path() {
+        // Nothing in an IPv4-only set can reach an IPv6 address, so the send is
+        // refused locally instead of being lost on the wire.
+        let socket = MagicSocket::new(
+            crate::network::SocketSet::bind_ipv4_only(0)
+                .await
+                .expect("bind an IPv4-only socket set"),
+        )
+        .unwrap();
+        let config = PathConfig::default();
+        let prober = Prober {
+            socket: &socket,
+            local: peer_id(),
+            peer: peer_id(),
+            config: &config,
+        };
+        let mut paths = vec![Path {
+            addr: SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 41641)),
+            kind: PathKind::DirectIpv6,
+            rtt: Some(Duration::from_millis(5)),
+            misses: 0,
+            confirmations: config.switch_confirmations,
+            alive: true,
+            next_probe: Instant::now(),
+        }];
+        let mut sent = HashMap::new();
+
+        for _ in 0..config.heartbeat_misses {
+            send(&prober, &mut paths, &mut sent, 0, Instant::now()).await;
+        }
+
+        assert!(
+            sent.is_empty(),
+            "a refused send books nothing, so nothing can ever expire",
+        );
+        assert!(!paths[0].alive, "a path that cannot be sent on has failed");
     }
 
     #[test]
