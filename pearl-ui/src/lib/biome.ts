@@ -38,7 +38,7 @@ export const FIELDS = { stratus: '层云', vortex: '涡流', aurora: '极光' } 
 export type FieldKey = keyof typeof FIELDS
 export const FIELD_KEYS = Object.keys(FIELDS) as FieldKey[]
 
-type RGB = [number, number, number]
+export type RGB = [number, number, number]
 
 const hash32 = (s: string): number => {
   let h = 2166136261 >>> 0
@@ -102,7 +102,7 @@ function rampAt(st: RGB[], t: number): RGB {
   return [A[0] + (B[0] - A[0]) * f, A[1] + (B[1] - A[1]) * f, A[2] + (B[2] - A[2]) * f]
 }
 
-interface Env {
+export interface Env {
   mul: number
   sat: number
   ta: number
@@ -177,6 +177,39 @@ function percentiles(a: Float32Array): { lo: number; hi: number } {
   return { lo, hi: hi - lo < 1e-4 ? lo + 1e-4 : hi }
 }
 
+/**
+ * 极光带的骨架常数,每条带六个数。
+ *
+ * 单独抽出来是给 GPU 路径用的:这些哈希的自变量是种子乘上大素数,乘积超过
+ * 2^53,JS 在浮点里的舍入方式参与了结果——GPU 的整数运算不会舍入,重算一遍
+ * 得到的是另一组带。所以骨架永远在 CPU 上算好,当 uniform 传过去;着色器里
+ * 只算逐像素的部分,那部分的哈希自变量都很小,两边严格一致。
+ */
+export interface AuroraBand {
+  y0: number
+  slope: number
+  amp: number
+  freq: number
+  wid: number
+  str: number
+}
+
+export function auroraBands(seed: number, oct: number): AuroraBand[] {
+  const nb = 2 + Math.floor(oct / 2)
+  const bands: AuroraBand[] = []
+  for (let k = 0; k < nb; k++) {
+    bands.push({
+      y0: 0.2 + 0.58 * hash2(seed + k * 17, 3, seed),
+      slope: (hash2(seed + k * 31, 9, seed) - 0.5) * 0.4,
+      amp: 0.05 + 0.11 * hash2(seed + k * 7, 5, seed),
+      freq: 0.9 + 1.8 * hash2(seed + k * 13, 11, seed),
+      wid: 0.03 + 0.055 * hash2(seed + k * 23, 13, seed),
+      str: 0.55 + 0.45 * hash2(seed + k * 3, 7, seed),
+    })
+  }
+  return bands
+}
+
 function scalarField(
   seed: number,
   fk: FieldKey,
@@ -194,13 +227,8 @@ function scalarField(
   let bands: { yc: Float32Array; wv: Float32Array; ray: Float32Array; str: number }[] = []
 
   if (fk === 'aurora') {
-    const nb = 2 + Math.floor(oct / 2)
-    for (let k = 0; k < nb; k++) {
-      const y0 = 0.2 + 0.58 * hash2(seed + k * 17, 3, seed)
-      const slope = (hash2(seed + k * 31, 9, seed) - 0.5) * 0.4
-      const amp = 0.05 + 0.11 * hash2(seed + k * 7, 5, seed)
-      const freq = 0.9 + 1.8 * hash2(seed + k * 13, 11, seed)
-      const wid = 0.03 + 0.055 * hash2(seed + k * 23, 13, seed)
+    for (const [k, band] of auroraBands(seed, oct).entries()) {
+      const { y0, slope, amp, freq, wid, str } = band
       const yc = new Float32Array(W)
       const wv = new Float32Array(W)
       const ray = new Float32Array(W)
@@ -217,7 +245,7 @@ function scalarField(
         ray[x] =
           0.35 + 0.95 * fbm(u * 13 + k * 5 + ph * 0.9, 2.5 + ph * 0.4, seed + k * 29, Math.min(3, oct))
       }
-      bands.push({ yc, wv, ray, str: 0.55 + 0.45 * hash2(seed + k * 3, 7, seed) })
+      bands.push({ yc, wv, ray, str })
     }
   }
 
@@ -321,15 +349,23 @@ export function resolve(o: BiomeOptions): Resolved {
   }
 }
 
-let scratch: HTMLCanvasElement | null = null
-let sctx: CanvasRenderingContext2D | null = null
+type CanvasSurface = HTMLCanvasElement | OffscreenCanvas
+type SurfaceContext = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D
+
+let scratch: CanvasSurface | null = null
+let sctx: SurfaceContext | null = null
+
+function createScratch(): CanvasSurface {
+  if (typeof document !== 'undefined') return document.createElement('canvas')
+  return new OffscreenCanvas(1, 1)
+}
 
 /**
  * 画一张。`q` 是场的分辨率倍率——场按低分辨率算完再放大，因为它本来就是
  * 大色块，没有细节可损失，而每个像素都要跑几次 fbm。
  */
 export function paint(
-  cv: HTMLCanvasElement,
+  cv: CanvasSurface,
   o: BiomeOptions,
   ph = 0,
   q = 0.5,
@@ -349,8 +385,8 @@ export function paint(
   }
 
   if (!scratch) {
-    scratch = document.createElement('canvas')
-    sctx = scratch.getContext('2d', { willReadFrequently: true })
+    scratch = createScratch()
+    sctx = scratch.getContext('2d', { willReadFrequently: true }) as SurfaceContext | null
   }
   if (scratch.width !== fw || scratch.height !== fh) {
     scratch.width = fw
@@ -372,11 +408,42 @@ export function paint(
   }
   sctx!.putImageData(img, 0, 0)
 
-  const ctx = cv.getContext('2d')!
+  const ctx = cv.getContext('2d') as SurfaceContext
   ctx.imageSmoothingEnabled = true
   ctx.imageSmoothingQuality = 'high'
   ctx.drawImage(scratch, 0, 0, fw, fh, 0, 0, W, H)
   return { r, stops }
+}
+
+/** Render one worker-owned surface and transfer the finished pixels to the UI. */
+export function paintBitmap(
+  width: number,
+  height: number,
+  o: BiomeOptions,
+  ph = 0,
+  q = 0.5,
+): ImageBitmap {
+  const cv = new OffscreenCanvas(width, height)
+  paint(cv, o, ph, q)
+  return cv.transferToImageBitmap()
+}
+
+/**
+ * 场的归一化区间,从一张很小的探针场里量出来。
+ *
+ * 1%/99% 分位数是全局统计,不是逐像素运算,搬不进片元着色器。原版的
+ * `percentiles` 本来就是稀疏抽样(步进约四千个点),所以在一张 64×40 的
+ * 小场上量,统计上就是同一件事,代价不到一毫秒——GPU 路径把量出来的
+ * lo/hi 当 uniform 用。
+ */
+export function fieldRange(r: Resolved, ph: number): { lo: number; hi: number } {
+  const f = scalarField(r.seed, r.fk, r.oct, r.warp, 64, 40, ph)
+  return { lo: f.lo, hi: f.hi }
+}
+
+/** 群系的五段色停,解析成数值,给需要插值的调用者。 */
+export function stopsOf(bk: BiomeKey): RGB[] {
+  return BIOMES[bk].stops.map(hex2rgb)
 }
 
 /**
@@ -384,12 +451,12 @@ export function paint(
  *
  * 这是支点规则（见 docs/UI_DESIGN.md 六）：任何背景源都必须交出一份色板，
  * 导航、按钮、卡片全部跟着它走，UI 才会看起来像背景原生的一部分。
+ *
+ * 返回数值而不是字符串,因为换房间时色板要在两套颜色之间逐帧插值——
+ * 格式化是最后一步,交给写 CSS 变量的那一行。
  */
-export function tokens(stops: RGB[], env: Env, tMax: number): string[] {
-  return [0, 0.25, 0.5, 0.78, 1].map((t) => {
-    const c = applyEnv(rampAt(stops, toneCurve(t) * tMax), env)
-    return `rgb(${c.map((v) => Math.round(v)).join(',')})`
-  })
+export function paletteOf(stops: RGB[], env: Env, tMax: number): RGB[] {
+  return [0, 0.25, 0.5, 0.78, 1].map((t) => applyEnv(rampAt(stops, toneCurve(t) * tMax), env))
 }
 
 /** 一次性的噪点贴图，铺在最上面压掉大色块的色带。 */

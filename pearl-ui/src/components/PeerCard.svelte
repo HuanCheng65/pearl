@@ -11,6 +11,7 @@
    */
   import { onMount } from 'svelte'
   import { paint } from '../lib/biome'
+  import { renderBiome, supportsBiomeWorker } from '../lib/biome-client'
   import { isConnected, type Peer } from '../lib/session.svelte'
   import { PATH_LABEL, PATH_QUALITY, PUNCH_STAGE_LABEL, type PathState } from '../lib/types'
 
@@ -28,7 +29,30 @@
     if (!avatar) return
     avatar.width = 96
     avatar.height = 96
-    paint(avatar, { name: peer.id, hours: 40 }, 0, 0.6)
+    const options = { name: peer.id, hours: 40 }
+    if (!supportsBiomeWorker) {
+      paint(avatar, options, 0, 0.6)
+      return
+    }
+
+    // 画在 Worker 里,主线程只负责把回来的位图贴上去。Worker 起不来就退回
+    // 同步画——头像必须出现,慢一点好过没有。
+    const request = renderBiome(avatar.width, avatar.height, options, 0, 0.6)
+    request.promise
+      .then((bitmap) => {
+        const ctx = avatar?.getContext('2d')
+        if (!ctx || !avatar) {
+          bitmap.close()
+          return
+        }
+        ctx.clearRect(0, 0, avatar.width, avatar.height)
+        ctx.drawImage(bitmap, 0, 0, avatar.width, avatar.height)
+        bitmap.close()
+      })
+      .catch(() => {
+        if (avatar) paint(avatar, options, 0, 0.6)
+      })
+    return request.cancel
   })
 
   const path = $derived(
