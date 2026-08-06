@@ -884,7 +884,10 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert!(session.backoff > RECONNECT_MIN_BACKOFF, "the dial never ran");
+        assert!(
+            session.backoff > RECONNECT_MIN_BACKOFF,
+            "the dial never ran"
+        );
     }
 
     #[test]

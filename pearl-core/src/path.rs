@@ -942,11 +942,26 @@ mod tests {
     /// same-subnet route from ever outranking a direct IPv6 one.
     #[test]
     fn a_learned_source_is_classified_by_its_address() {
-        assert_eq!(learned_kind("192.168.1.9:1".parse().unwrap()), PathKind::Lan);
-        assert_eq!(learned_kind("[::ffff:10.0.0.2]:1".parse().unwrap()), PathKind::Lan);
-        assert_eq!(learned_kind("169.254.7.7:1".parse().unwrap()), PathKind::Lan);
-        assert_eq!(learned_kind("203.0.113.9:1".parse().unwrap()), PathKind::Punched);
-        assert_eq!(learned_kind("[2001:db8::1]:1".parse().unwrap()), PathKind::DirectIpv6);
+        assert_eq!(
+            learned_kind("192.168.1.9:1".parse().unwrap()),
+            PathKind::Lan
+        );
+        assert_eq!(
+            learned_kind("[::ffff:10.0.0.2]:1".parse().unwrap()),
+            PathKind::Lan
+        );
+        assert_eq!(
+            learned_kind("169.254.7.7:1".parse().unwrap()),
+            PathKind::Lan
+        );
+        assert_eq!(
+            learned_kind("203.0.113.9:1".parse().unwrap()),
+            PathKind::Punched
+        );
+        assert_eq!(
+            learned_kind("[2001:db8::1]:1".parse().unwrap()),
+            PathKind::DirectIpv6
+        );
     }
 
     /// A learned path's kind is a guess, and the guess used to be sticky: the
@@ -968,7 +983,10 @@ mod tests {
         };
         assert!(adopt(peer, &mut paths, &mut adopted, &news, now));
         assert_eq!(paths[0].kind, PathKind::Lan);
-        assert!(!paths[0].learned, "announced now, so no longer on probation");
+        assert!(
+            !paths[0].learned,
+            "announced now, so no longer on probation"
+        );
         assert_eq!(adopted, 0, "a correction is not a new path");
 
         assert!(!adopt(peer, &mut paths, &mut adopted, &news, now));
@@ -1030,7 +1048,13 @@ mod tests {
             addr: probed,
             kind: PathKind::DirectIpv6,
         };
-        assert!(adopt(peer, &mut paths, &mut adopted, &announced, Instant::now()));
+        assert!(adopt(
+            peer,
+            &mut paths,
+            &mut adopted,
+            &announced,
+            Instant::now()
+        ));
         assert!(!paths[0].retired);
         assert_eq!(paths[0].stray_pongs, 0);
     }

@@ -320,7 +320,10 @@ pub fn run_app() {
         ),
         None => (None, None),
     };
-    tracing_subscriber::registry().with(stderr).with(file).init();
+    tracing_subscriber::registry()
+        .with(stderr)
+        .with(file)
+        .init();
     // Flushes buffered lines on exit for as long as it is alive, which must be
     // the life of the process.
     let _guard = guard;
