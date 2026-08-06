@@ -45,6 +45,13 @@ const ANNOUNCE_INTERVAL: Duration = Duration::from_millis(1_500);
 /// that varies in length.
 const BEACON_MAX: usize = 1_024;
 
+/// How long a world may go unannounced before it counts as closed.
+///
+/// The game repeats its beacon every 1.5 seconds for as long as the world is
+/// open, so this is several missed announcements rather than a close call, and
+/// a world that is merely slow to be scheduled is not forgotten under load.
+const WORLD_FORGOTTEN_AFTER: Duration = Duration::from_secs(10);
+
 /// What Pearl adds to a beacon of its own.
 ///
 /// The game's parser finds its two markers by index and never reads past
@@ -67,9 +74,15 @@ pub struct Beacon<'a> {
 
 /// Builds the payload the game parses, with the room name and local port.
 pub fn beacon(motd: &str, port: u16) -> String {
-    // The markers are positional, so a name containing them would confuse the
-    // parser on the other side.
-    let motd = motd.replace("[MOTD]", "").replace("[/MOTD]", "");
+    // Every marker is positional, the port one included. Older versions of the
+    // game take the *first* `[AD]` in the payload, which a room name is free to
+    // contain — so leaving it in lets a name decide which port the guest's game
+    // connects to, and an innocent name with brackets in it simply breaks.
+    let motd = motd
+        .replace("[MOTD]", "")
+        .replace("[/MOTD]", "")
+        .replace("[AD]", "")
+        .replace("[/AD]", "");
     format!("[MOTD]{motd}[/MOTD][AD]{port}[/AD]{PEARL_MARK}")
 }
 
@@ -165,10 +178,24 @@ async fn watch_for_worlds(
     let mut buffer = [0_u8; BEACON_MAX];
 
     loop {
-        let (len, from) = socket
-            .recv_from(&mut buffer)
-            .await
-            .context("read a LAN discovery beacon")?;
+        let received = tokio::time::timeout(WORLD_FORGOTTEN_AFTER, socket.recv_from(&mut buffer));
+        let (len, from) = match received.await {
+            Ok(received) => received.context("read a LAN discovery beacon")?,
+            // The game announces an open world every 1.5 seconds, so this much
+            // silence means it closed. Forgetting it is what stops the tunnel
+            // going on offering a port nothing is listening on any more, which
+            // reached a guest as a bare connection refused.
+            Err(_) => {
+                if sender.borrow().is_some() {
+                    tracing::info!("the game stopped announcing its world");
+                    let _ = sender.send(None);
+                }
+                if sender.is_closed() {
+                    return Ok(());
+                }
+                continue;
+            }
+        };
         // Anything else on this port is somebody else's protocol, not an
         // error: the port is shared by design.
         let Ok(payload) = std::str::from_utf8(&buffer[..len]) else {
@@ -345,13 +372,14 @@ mod tests {
         );
     }
 
-    /// A name is player-supplied, and the format has no escaping, so the
-    /// markers have to be stripped rather than trusted.
+    /// A name is player-supplied, and the format has no escaping, so every
+    /// marker has to be stripped rather than trusted — the port's included.
     #[test]
     fn a_name_cannot_forge_the_markers() {
         assert_eq!(
             beacon("evil[/MOTD][AD]1234[/AD]", 25_566),
-            "[MOTD]evil[AD]1234[/AD][/MOTD][AD]25566[/AD][PEARL]",
+            // The markers go; the text between them is just part of the name.
+            "[MOTD]evil1234[/MOTD][AD]25566[/AD][PEARL]",
         );
     }
 
@@ -381,8 +409,14 @@ mod tests {
         );
     }
 
-    /// The port comes from after the name, so the port a name pretends to
-    /// carry is never the one that is used.
+    /// Two parsers read this payload, and only one of them is Pearl's.
+    ///
+    /// Pearl looks for the port after the name ends, so a port inside a name
+    /// can never fool it. The game is the payload's real consumer, and older
+    /// versions take the *first* `[AD]` in it — which is why the name has to
+    /// arrive carrying none. A room name is chosen by one player and acted on
+    /// by their friends' games; it must not be able to say where those games
+    /// connect.
     #[test]
     fn a_name_cannot_redirect_the_port() {
         let payload = beacon("evil[/MOTD][AD]1234[/AD]", 25_566);
@@ -390,6 +424,11 @@ mod tests {
             parse_beacon(&payload).map(|beacon| beacon.port),
             Some(25_566),
             "the port has to be the one after the name, not the one inside it",
+        );
+        assert_eq!(
+            payload.matches("[AD]").count(),
+            1,
+            "the game takes the first one it finds: {payload}",
         );
     }
 

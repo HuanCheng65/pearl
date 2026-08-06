@@ -411,15 +411,26 @@ impl MagicSocket {
         }
     }
 
-    fn relay_link(&self, destination: SocketAddr) -> Option<Arc<dyn RelayLink>> {
+    /// The link that serves a forwarding address, and whether the address was
+    /// one at all.
+    ///
+    /// The two answers have to stay apart. Collapsing "not a forwarding
+    /// address" and "a forwarding address whose link has been retired" into one
+    /// `None` sent the second kind on to the sockets, which handed a datagram
+    /// addressed to a reserved, unrouteable block straight to the kernel — and
+    /// the kernel usually accepts it, so the send reported success and the loss
+    /// looked like an ordinary path going quiet.
+    fn relay_link(&self, destination: SocketAddr) -> Option<Option<Arc<dyn RelayLink>>> {
         if !is_relay(destination) {
             return None;
         }
-        self.relays
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&destination)
-            .cloned()
+        Some(
+            self.relays
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&destination)
+                .cloned(),
+        )
     }
 
     /// Hands a datagram to a forwarding link, splitting a batched send back
@@ -610,6 +621,10 @@ impl MagicSocket {
     /// only built when a send is refused.
     pub async fn send_to(&self, destination: SocketAddr, payload: &[u8]) -> io::Result<()> {
         if let Some(link) = self.relay_link(to_native(destination)) {
+            let Some(link) = link else {
+                tracing::debug!(%destination, "dropped a probe: the forwarding link is gone");
+                return Ok(());
+            };
             return link.send(payload);
         }
         let (socket, destination) = self.route(destination)?;
@@ -1032,6 +1047,13 @@ impl AsyncUdpSocket for MagicSocket {
             return Ok(());
         };
         if let Some(link) = self.relay_link(destination) {
+            let Some(link) = link else {
+                // Dropped the way a datagram for a peer with no path is: QUIC
+                // treats it as loss, and the path layer sees the forwarded path
+                // stop answering, which is what it is.
+                tracing::trace!(%destination, "dropped a datagram: the forwarding link is gone");
+                return Ok(());
+            };
             return Self::send_relayed(&link, transmit.contents, transmit.segment_size);
         }
         let table = self.table.read().unwrap_or_else(PoisonError::into_inner);
@@ -1320,6 +1342,40 @@ mod tests {
         let dual_stack = sockets.supports_ipv6();
         let socket = MagicSocket::new(sockets).unwrap();
         assert_eq!(socket.local_addr().unwrap().is_ipv6(), dual_stack);
+    }
+
+    /// A forwarding address whose link is gone must not fall through to the
+    /// sockets. Its block is reserved and unrouteable, but the kernel usually
+    /// accepts the send anyway, so the packet left the machine, the send
+    /// reported success, and the path went quiet with nothing to point at.
+    #[tokio::test]
+    async fn a_retired_forwarding_address_is_dropped_rather_than_sent() {
+        #[derive(Debug)]
+        struct Counting(Arc<AtomicUsize>);
+        impl RelayLink for Counting {
+            fn send(&self, _payload: &[u8]) -> io::Result<()> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let socket = MagicSocket::new(SocketSet::bind(0).await.unwrap()).unwrap();
+        let sent = Arc::new(AtomicUsize::new(0));
+        let address = socket.add_relay(Arc::new(Counting(sent.clone())));
+
+        socket.send_to(address, b"carried").await.unwrap();
+        assert_eq!(sent.load(Ordering::SeqCst), 1);
+
+        socket.remove_relay(address);
+        socket
+            .send_to(address, b"carried")
+            .await
+            .expect("a retired link is loss, not an error to report upwards");
+        assert_eq!(
+            sent.load(Ordering::SeqCst),
+            1,
+            "the link is gone, so nothing should have carried this",
+        );
     }
 
     /// Once a peer has been heard using its key, a frame that cannot produce a
