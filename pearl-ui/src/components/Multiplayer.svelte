@@ -23,9 +23,13 @@
   let inviteInput = $state('')
   let copied = $state<string | null>(null)
 
-  /** 「共享指定端口」的内联表单:收着是一个安静的入口,MC 玩家永远不用看见它展开。 */
+  /**
+   * 「指定端口」收在世界状态那一行的右侧,点开是一个小弹层。它不占自己的
+   * 一行——MC 玩家永远不用看见它展开,而它就站在它要改写的那句话旁边。
+   */
   let sharing = $state(false)
   let portInput = $state('')
+  let shareTool = $state<HTMLElement>()
   const portValue = $derived(Number(portInput.trim()))
   const portValid = $derived(Number.isInteger(portValue) && portValue >= 1 && portValue <= 65535)
 
@@ -35,6 +39,25 @@
     session.sharePort(portValue)
     sharing = false
     portInput = ''
+  }
+
+  function closeShare() {
+    sharing = false
+    portInput = ''
+  }
+
+  /** 弹层的退路:点到外面或按 Esc 都算「算了」。 */
+  function onWindowPointerDown(e: PointerEvent) {
+    if (sharing && shareTool && !shareTool.contains(e.target as Node)) closeShare()
+  }
+
+  function onWindowKeyDown(e: KeyboardEvent) {
+    if (sharing && e.key === 'Escape') closeShare()
+  }
+
+  /** 弹层是为了输入才开的,开了就把光标放进去。 */
+  function autofocus(node: HTMLInputElement) {
+    node.focus()
   }
 
   /**
@@ -70,6 +93,8 @@
    */
   const groups = $derived(session.spoken?.split(/\s+/).filter(Boolean) ?? null)
 </script>
+
+<svelte:window onpointerdown={onWindowPointerDown} onkeydown={onWindowKeyDown} />
 
 <section class="scene" class:centered={session.mode === 'idle'}>
   {#if session.mode === 'idle'}
@@ -145,13 +170,13 @@
       {#if session.sharedPort}
         <!-- 手动指定优先于自动发现:设了端口,转发就指着它,游戏宣告什么都不改变这一点。 -->
         <span class="dot on"></span>
-        <div>
+        <div class="wtext">
           <div class="wname">正在共享端口 {session.sharedPort}</div>
           <div class="muted small">朋友的连接会转发到本机 127.0.0.1:{session.sharedPort}</div>
         </div>
       {:else if session.world}
         <span class="dot on"></span>
-        <div>
+        <div class="wtext">
           <!-- 不加书名号：全角引号的空腔在大字号下左右不对称，名字本身的
                字重和位置已经说明它是名字。 -->
           <div class="wname">{session.world.motd}</div>
@@ -160,43 +185,43 @@
         </div>
       {:else if session.watchingLan}
         <span class="dot wait"></span>
-        <div>
+        <div class="wtext">
           <div class="wname">等待世界开放到局域网</div>
           <!-- 说清楚这不是错误状态：朋友可以先进房间等着。 -->
           <div class="muted small">朋友可以先行加入，世界开放后会自动接入</div>
         </div>
       {:else}
         <span class="dot"></span>
-        <div class="wname muted">正在准备</div>
+        <div class="wtext"><div class="wname muted">正在准备</div></div>
       {/if}
-    </div>
 
-    <!-- 共享 Minecraft 之外的东西的出路,就放在回答「转发指着什么」的这一节里。 -->
-    <div class="share">
-      {#if session.sharedPort}
-        <button class="ghost small" onclick={() => session.sharePort(null)}>改回自动检测</button>
-      {:else if sharing}
-        <form class="sharer" onsubmit={submitShare}>
-          <input
-            bind:value={portInput}
-            placeholder="端口，如 25565"
-            inputmode="numeric"
-            spellcheck="false"
-            autocomplete="off"
-          />
-          <button type="submit" disabled={!portValid}>共享</button>
-          <button
-            type="button"
-            onclick={() => {
-              sharing = false
-              portInput = ''
-            }}>取消</button
-          >
-        </form>
-        <p class="muted small">共享 Minecraft 之外的游戏或应用：朋友的连接会转发到这个本机端口。</p>
-      {:else}
-        <button class="ghost small" onclick={() => (sharing = true)}>共享指定端口</button>
-      {/if}
+      <!-- 共享 Minecraft 之外的东西的出路,就站在它要改写的那句话旁边:
+           点开一个小弹层输端口;设定之后同一个位置变成撤销它的按钮。 -->
+      <div class="wtool" bind:this={shareTool}>
+        {#if session.sharedPort}
+          <button class="ghost small" onclick={() => session.sharePort(null)}>改回自动</button>
+        {:else}
+          <button class="ghost small" onclick={() => (sharing ? closeShare() : (sharing = true))}>
+            指定端口
+          </button>
+          {#if sharing}
+            <form class="popover" onsubmit={submitShare}>
+              <div class="sharer">
+                <input
+                  bind:value={portInput}
+                  use:autofocus
+                  placeholder="端口，如 25565"
+                  inputmode="numeric"
+                  spellcheck="false"
+                  autocomplete="off"
+                />
+                <button type="submit" disabled={!portValid}>共享</button>
+              </div>
+              <p class="muted small">共享 Minecraft 之外的游戏或应用：朋友的连接会转发到这个本机端口。</p>
+            </form>
+          {/if}
+        {/if}
+      </div>
     </div>
 
     <section class="members">
@@ -483,12 +508,18 @@
 
   /* 段落之间用发丝线分隔：状态头、世界、成员，一节一节读下来。 */
   .world {
+    position: relative;
     margin-top: var(--s6);
     padding-top: var(--s5);
     border-top: 1px solid var(--line-2);
     display: flex;
     gap: var(--s3);
     align-items: flex-start;
+  }
+
+  .wtext {
+    min-width: 0;
+    flex: 1;
   }
 
   .wname {
@@ -523,13 +554,32 @@
     }
   }
 
-  /* 次于世界状态的一行：入口收成一颗幽灵按钮，表单也只有一行高。 */
-  .share {
-    margin-top: var(--s3);
+  /* 站在世界状态那一行的右肩上,和标题的首行对齐。 */
+  .wtool {
+    margin-left: auto;
+    flex: none;
+    position: relative;
   }
 
-  .share > .small {
-    margin: var(--s2) 0 0;
+  /* 弹层挂在按钮下方右对齐,压过下面的成员区。玻璃比卡片那层更实一档——
+     它浮在内容上,得自己站得住。 */
+  .popover {
+    position: absolute;
+    top: calc(100% + var(--s2));
+    right: 0;
+    z-index: 20;
+    width: min(280px, 78vw);
+    padding: var(--s3);
+    border-radius: var(--r2);
+    background: var(--glass-2);
+    backdrop-filter: blur(24px);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.07),
+      var(--shadow-2);
+  }
+
+  .popover > .small {
+    margin: var(--s2) var(--s1) 0;
   }
 
   /* 和首屏的 joiner 同族：输入和动作共用一只胶囊，只是小一号。 */
@@ -537,19 +587,15 @@
     display: flex;
     align-items: stretch;
     border-radius: var(--r1);
-    background: var(--glass);
-    backdrop-filter: blur(18px);
-    box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, 0.06),
-      var(--shadow-1);
+    /* 弹层自己已经是玻璃了,胶囊在它里面用一层实的提亮就够。 */
+    background: rgba(255, 255, 255, 0.05);
+    box-shadow: inset 0 0 0 1px var(--line-2);
     overflow: hidden;
     transition: box-shadow var(--soft);
   }
 
   .sharer:focus-within {
-    box-shadow:
-      inset 0 0 0 1.5px var(--c3),
-      var(--shadow-1);
+    box-shadow: inset 0 0 0 1.5px var(--c3);
   }
 
   .sharer input {
