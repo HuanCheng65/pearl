@@ -892,7 +892,7 @@ fn adopt_if_birthday(
         );
         puncher
             .socket
-            .adopt(sockets.swap_remove(index), best.address)?;
+            .adopt(puncher.peer, sockets.swap_remove(index), best.address)?;
     }
     Ok(best)
 }

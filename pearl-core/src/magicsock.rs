@@ -706,9 +706,18 @@ impl MagicSocket {
     /// The birthday-paradox mode reaches a symmetric-NAT peer through one of
     /// several hundred throwaway sockets. That socket carries the only NAT
     /// mapping the peer can reach, so QUIC has to use it too.
-    pub fn adopt(&self, socket: UdpSocket, peer_addr: SocketAddr) -> io::Result<()> {
+    ///
+    /// The address is attributed to the peer before the socket joins the table.
+    /// Its probes were answered outside this layer, so nothing here has seen
+    /// the address yet, while the peer may have started its QUIC handshake
+    /// already: that datagram is sitting in the socket and is read the moment
+    /// the socket is polled. Read unattributed it opens a connection from the
+    /// real address, every later one arrives from the virtual address, and QUIC
+    /// drops those until the handshake times out.
+    pub fn adopt(&self, peer: NodeId, socket: UdpSocket, peer_addr: SocketAddr) -> io::Result<()> {
         let ipv6 = socket.local_addr()?.is_ipv6();
         let socket = wrap(socket)?;
+        self.observe_path(peer, peer_addr);
         let mut table = self.table.write().unwrap_or_else(PoisonError::into_inner);
         table.sockets.push(Bound { socket, ipv6 });
         let index = table.sockets.len() - 1;
@@ -1363,7 +1372,7 @@ mod tests {
         // Let the driver settle on the sockets it already has. Without that
         // there is nothing parked and nothing to miss.
         tokio::time::sleep(Duration::from_millis(100)).await;
-        socket.adopt(adopted, far_addr).unwrap();
+        socket.adopt(peer.node_id(), adopted, far_addr).unwrap();
 
         let frame = ProbeFrame::ping(peer.node_id(), local.node_id(), 7);
         far.send_to(&frame.encode(None), adopted_addr)
@@ -1376,6 +1385,31 @@ mod tests {
             .expect("the probe stream stayed open");
         assert_eq!(inbound.source, far_addr);
         assert_eq!(inbound.frame.transaction_id, 7);
+    }
+
+    /// The peer proves the path a moment before this side does, and its QUIC
+    /// handshake is then already waiting in the socket being handed over. Read
+    /// before the address is known to be the peer's, it opens a connection that
+    /// no later packet matches.
+    #[tokio::test]
+    async fn an_adopted_address_belongs_to_the_peer_from_its_first_datagram() {
+        let peer = Identity::generate().unwrap().node_id();
+        let socket = MagicSocket::new(SocketSet::bind(0).await.unwrap()).unwrap();
+        let virtual_addr = socket.attach_peer(peer);
+        let far_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 34_568));
+        let adopted = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+
+        socket.adopt(peer, adopted, far_addr).unwrap();
+
+        let mut meta = RecvMeta {
+            addr: far_addr,
+            len: 1,
+            stride: 1,
+            ecn: None,
+            dst_ip: None,
+        };
+        socket.rewrite_source(&mut meta);
+        assert_eq!(meta.addr, virtual_addr);
     }
 
     /// A peer with no usable path must not stall the endpoint driver: quinn
@@ -1643,7 +1677,8 @@ mod tests {
         let adopted = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let adopted_port = adopted.local_addr().unwrap().port();
         let peer_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 34_567));
-        socket.adopt(adopted, peer_addr).unwrap();
+        let peer = Identity::generate().unwrap().node_id();
+        socket.adopt(peer, adopted, peer_addr).unwrap();
 
         let table = socket.table.read().unwrap();
         let index = table.index_for(peer_addr).unwrap();
