@@ -262,6 +262,8 @@ pub struct MagicSocket {
     /// Synthetic address to the forwarding link that serves it.
     relays: RwLock<HashMap<SocketAddr, Arc<dyn RelayLink>>>,
     subscriptions: Mutex<HashMap<NodeId, Subscription>>,
+    /// Punches that run beside the path layer; see [`MagicSocket::listen_in`].
+    listeners: Mutex<HashMap<NodeId, Subscription>>,
     /// What proves a probe frame came from the peer it names, once the two
     /// nodes share an authenticated connection to derive it from.
     ///
@@ -370,6 +372,7 @@ impl MagicSocket {
             peers: RwLock::new(PeerTable::default()),
             relays: RwLock::new(HashMap::new()),
             subscriptions: Mutex::new(HashMap::new()),
+            listeners: Mutex::new(HashMap::new()),
             probe_keys: RwLock::new(HashMap::new()),
             stun: Mutex::new(None),
             injected,
@@ -636,6 +639,28 @@ impl MagicSocket {
             socket: self.clone(),
             peer,
             id,
+            listening_in: false,
+            receiver,
+        }
+    }
+
+    /// Copies probe frames from `peer` to the returned stream, leaving the one
+    /// from [`MagicSocket::subscribe`] as it is.
+    ///
+    /// Looking for a better path while one is in use must not take the peer's
+    /// probes from the layer that keeps the one in use alive.
+    pub fn listen_in(self: &Arc<Self>, peer: NodeId) -> ProbeStream {
+        let (sender, receiver) = mpsc::channel(PROBE_QUEUE_DEPTH);
+        let id = self.next_subscription.fetch_add(1, Ordering::Relaxed);
+        self.listeners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(peer, Subscription { id, sender });
+        ProbeStream {
+            socket: self.clone(),
+            peer,
+            id,
+            listening_in: true,
             receiver,
         }
     }
@@ -820,11 +845,12 @@ impl MagicSocket {
             .is_some()
     }
 
-    fn unsubscribe(&self, peer: NodeId, id: u64) {
-        let mut subscriptions = self
-            .subscriptions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+    fn unsubscribe(&self, peer: NodeId, id: u64, listening_in: bool) {
+        let streams = match listening_in {
+            true => &self.listeners,
+            false => &self.subscriptions,
+        };
+        let mut subscriptions = streams.lock().unwrap_or_else(PoisonError::into_inner);
         if subscriptions
             .get(&peer)
             .is_some_and(|subscription| subscription.id == id)
@@ -1005,6 +1031,20 @@ impl MagicSocket {
             .unwrap_or_else(PoisonError::into_inner)
             .observe(frame.source, source);
 
+        let inbound = InboundProbe {
+            source,
+            frame,
+            authenticated,
+        };
+        if let Some(listener) = self
+            .listeners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&frame.source)
+        {
+            let _ = listener.sender.try_send(inbound);
+        }
+
         let subscriptions = self
             .subscriptions
             .lock()
@@ -1013,15 +1053,7 @@ impl MagicSocket {
             tracing::trace!(%source, peer = %frame.source, "dropped a probe for an unknown peer");
             return;
         };
-        if subscription
-            .sender
-            .try_send(InboundProbe {
-                source,
-                frame,
-                authenticated,
-            })
-            .is_err()
-        {
+        if subscription.sender.try_send(inbound).is_err() {
             tracing::debug!(%source, peer = %frame.source, "dropped a probe: the path layer is behind");
         }
     }
@@ -1033,6 +1065,7 @@ pub struct ProbeStream {
     socket: Arc<MagicSocket>,
     peer: NodeId,
     id: u64,
+    listening_in: bool,
     receiver: mpsc::Receiver<InboundProbe>,
 }
 
@@ -1045,7 +1078,8 @@ impl ProbeStream {
 
 impl Drop for ProbeStream {
     fn drop(&mut self) {
-        self.socket.unsubscribe(self.peer, self.id);
+        self.socket
+            .unsubscribe(self.peer, self.id, self.listening_in);
     }
 }
 
@@ -1729,6 +1763,24 @@ mod tests {
         assert!(socket.subscriptions.lock().unwrap().contains_key(&peer));
         drop(stream);
         assert!(socket.subscriptions.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn listening_in_takes_nothing_from_the_path_layer() {
+        let socket = MagicSocket::new(SocketSet::bind(0).await.unwrap()).unwrap();
+        let peer = Identity::generate().unwrap().node_id();
+        let local = Identity::generate().unwrap().node_id();
+        let mut kept = socket.subscribe(peer);
+        let mut beside = socket.listen_in(peer);
+        let source = SocketAddr::from((Ipv4Addr::LOCALHOST, 34_567));
+
+        socket.deliver(source, ProbeFrame::ping(peer, local, 1), true);
+        assert_eq!(kept.recv().await.unwrap().source, source);
+        assert_eq!(beside.recv().await.unwrap().source, source);
+
+        drop(beside);
+        socket.deliver(source, ProbeFrame::ping(peer, local, 2), true);
+        assert_eq!(kept.recv().await.unwrap().frame.transaction_id, 2);
     }
 
     /// A guest that punches twice must not have its live subscription torn

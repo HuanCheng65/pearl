@@ -428,7 +428,7 @@ pub async fn maintain(task: PathTask) {
             Some(news) = discovered.recv() => match news {
                 PathNews::Found(found) => {
                     let now = Instant::now();
-                    if adopt(peer, &mut paths, &mut adopted, &found, now) {
+                    if adopt(peer, &mut paths, active, &mut adopted, &found, now) {
                         // Something changed about the network, so look again at
                         // everything rather than only at the newcomer.
                         explore_until = now + config.explore_for;
@@ -464,6 +464,7 @@ pub async fn maintain(task: PathTask) {
 fn adopt(
     peer: NodeId,
     paths: &mut Vec<Path>,
+    active: usize,
     adopted: &mut usize,
     found: &Discovered,
     now: Instant,
@@ -483,10 +484,28 @@ fn adopt(
         let revived = path.retired;
         path.revive(now);
         path.learned = false;
-        return corrected || revived;
+        // A punch may just have opened what was closed when this address was
+        // last tried, and a mapping nobody uses does not stay open for long.
+        let silent = !path.alive && path.rtt.is_none();
+        if silent {
+            path.next_probe = now;
+        }
+        return corrected || revived || silent;
     }
     if *adopted >= MAX_DISCOVERED_PATHS {
-        return false;
+        // A peer behind a symmetric NAT fills the set with ports that never
+        // answered. The newest address is a better bet than any of those, and
+        // it may be one that a punch has just proven.
+        let Some(silent) = paths
+            .iter()
+            .enumerate()
+            .position(|(index, path)| index != active && !path.alive && path.rtt.is_none())
+        else {
+            return false;
+        };
+        tracing::info!(%peer, addr = %found.addr, kind = ?found.kind, "a new path to try");
+        paths[silent] = Path::new(found.addr, found.kind, now);
+        return true;
     }
     tracing::info!(%peer, addr = %found.addr, kind = ?found.kind, "a new path to try");
     paths.push(Path::new(found.addr, found.kind, now));
@@ -981,7 +1000,7 @@ mod tests {
             addr,
             kind: PathKind::Lan,
         };
-        assert!(adopt(peer, &mut paths, &mut adopted, &news, now));
+        assert!(adopt(peer, &mut paths, 0, &mut adopted, &news, now));
         assert_eq!(paths[0].kind, PathKind::Lan);
         assert!(
             !paths[0].learned,
@@ -989,12 +1008,13 @@ mod tests {
         );
         assert_eq!(adopted, 0, "a correction is not a new path");
 
-        assert!(!adopt(peer, &mut paths, &mut adopted, &news, now));
+        paths[0].record_answer(Duration::from_millis(5));
+        assert!(!adopt(peer, &mut paths, 0, &mut adopted, &news, now));
         let worse = Discovered {
             addr,
             kind: PathKind::Punched,
         };
-        assert!(!adopt(peer, &mut paths, &mut adopted, &worse, now));
+        assert!(!adopt(peer, &mut paths, 0, &mut adopted, &worse, now));
         assert_eq!(paths[0].kind, PathKind::Lan);
     }
 
@@ -1051,12 +1071,64 @@ mod tests {
         assert!(adopt(
             peer,
             &mut paths,
+            0,
             &mut adopted,
             &announced,
             Instant::now()
         ));
         assert!(!paths[0].retired);
         assert_eq!(paths[0].stray_pongs, 0);
+    }
+
+    /// Hours with a peer that republishes a dead port every few minutes must
+    /// not leave the one address that works without a place.
+    #[tokio::test]
+    async fn a_full_set_gives_up_an_address_that_never_answered() {
+        let peer = peer_id();
+        let now = Instant::now();
+        let mut paths = vec![path(PathKind::Via, 1, true, 40)];
+        let mut adopted = 0;
+        let found = |port| Discovered {
+            addr: SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+            kind: PathKind::Punched,
+        };
+        for port in 100..100 + MAX_DISCOVERED_PATHS as u16 {
+            assert!(adopt(peer, &mut paths, 0, &mut adopted, &found(port), now));
+        }
+        let full = paths.len();
+        assert!(adopt(peer, &mut paths, 0, &mut adopted, &found(900), now));
+        assert_eq!(paths.len(), full);
+        assert!(paths.iter().any(|path| path.addr.port() == 900));
+        assert_eq!(paths[0].kind, PathKind::Via, "the path in use stays");
+
+        for path in &mut paths {
+            path.record_answer(Duration::from_millis(5));
+        }
+        assert!(!adopt(peer, &mut paths, 0, &mut adopted, &found(901), now));
+    }
+
+    /// A punch often opens an address that was announced long before and never
+    /// answered. Left to the slow schedule, its mapping would close again.
+    #[tokio::test]
+    async fn an_address_that_never_answered_is_tried_at_once_when_heard_of_again() {
+        let peer = peer_id();
+        let now = Instant::now();
+        let mut paths = vec![
+            path(PathKind::Via, 1, true, 40),
+            path(PathKind::Punched, 2, false, 40),
+        ];
+        paths[1].rtt = None;
+        let mut adopted = 0;
+        let found = Discovered {
+            addr: paths[1].addr,
+            kind: PathKind::Punched,
+        };
+        paths[1].next_probe = now + Duration::from_secs(30);
+        assert!(adopt(peer, &mut paths, 0, &mut adopted, &found, now));
+        assert_eq!(paths[1].next_probe, now);
+
+        paths[1].record_answer(Duration::from_millis(40));
+        assert!(!adopt(peer, &mut paths, 0, &mut adopted, &found, now));
     }
 
     fn peer_id() -> NodeId {
