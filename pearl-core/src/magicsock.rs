@@ -120,6 +120,9 @@ pub struct InboundStun {
 #[derive(Debug)]
 struct Bound {
     socket: Arc<dyn AsyncUdpSocket>,
+    /// A second handle on the same socket, for the one option quinn's view of
+    /// it cannot set. See [`MagicSocket::send_opener`].
+    raw: std::net::UdpSocket,
     ipv6: bool,
 }
 
@@ -327,14 +330,18 @@ impl MagicSocket {
     pub fn new(sockets: SocketSet) -> io::Result<Arc<Self>> {
         let port_taken = sockets.port_taken();
         let (ipv4, ipv6) = sockets.into_parts();
+        let (socket, raw) = wrap(ipv4)?;
         let mut bound = vec![Bound {
-            socket: wrap(ipv4)?,
+            socket,
+            raw,
             ipv6: false,
         }];
         let ipv6_primary = match ipv6 {
             Some(socket) => {
+                let (socket, raw) = wrap(socket)?;
                 bound.push(Bound {
-                    socket: wrap(socket)?,
+                    socket,
+                    raw,
                     ipv6: true,
                 });
                 Some(bound.len() - 1)
@@ -686,6 +693,35 @@ impl MagicSocket {
         }
     }
 
+    /// Opens this side's own NAT for `destination` without reaching the peer's.
+    ///
+    /// The packet is sent with a hop limit that gets it past the NATs near this
+    /// machine and expires long before the other end. Some routers record an
+    /// unsolicited packet instead of dropping it, and the record holds the very
+    /// port their own client is about to send from, so the client's traffic is
+    /// moved to another port and never matches what the peer expects. Whoever
+    /// sends second loses, and which side that is depends on signaling delay.
+    /// With both NATs opened first, neither sees the other as unsolicited.
+    ///
+    /// Best effort: the ordinary probes that follow do not depend on it. The
+    /// limit applies to the whole socket for the length of one send, so another
+    /// peer's datagram leaving in that instant can be lost, which QUIC repairs.
+    pub fn send_opener(&self, destination: SocketAddr, payload: &[u8]) {
+        let destination = to_native(destination);
+        if destination.is_ipv6() || is_relay(destination) {
+            return;
+        }
+        // Held for writing so that two punches cannot interleave and leave the
+        // short limit behind.
+        let table = self.table.write().unwrap_or_else(PoisonError::into_inner);
+        let Some(index) = table.index_for(destination) else {
+            return;
+        };
+        if let Err(error) = send_with_opener_ttl(&table.sockets[index].raw, destination, payload) {
+            tracing::debug!(%destination, %error, "could not open the local NAT ahead of the punch");
+        }
+    }
+
     /// Picks the socket that reaches `destination`, without holding the table
     /// lock across the send.
     fn route(&self, destination: SocketAddr) -> io::Result<(Arc<dyn AsyncUdpSocket>, SocketAddr)> {
@@ -716,10 +752,10 @@ impl MagicSocket {
     /// drops those until the handshake times out.
     pub fn adopt(&self, peer: NodeId, socket: UdpSocket, peer_addr: SocketAddr) -> io::Result<()> {
         let ipv6 = socket.local_addr()?.is_ipv6();
-        let socket = wrap(socket)?;
+        let (socket, raw) = wrap(socket)?;
         self.observe_path(peer, peer_addr);
         let mut table = self.table.write().unwrap_or_else(PoisonError::into_inner);
-        table.sockets.push(Bound { socket, ipv6 });
+        table.sockets.push(Bound { socket, raw, ipv6 });
         let index = table.sockets.len() - 1;
         table.routes.insert(to_native(peer_addr), index);
         tracing::debug!(%peer_addr, index, "adopted a punched socket");
@@ -1046,11 +1082,33 @@ impl Drop for StunStream {
     }
 }
 
-fn wrap(socket: UdpSocket) -> io::Result<Arc<dyn AsyncUdpSocket>> {
+fn wrap(socket: UdpSocket) -> io::Result<(Arc<dyn AsyncUdpSocket>, std::net::UdpSocket)> {
     let socket = socket.into_std()?;
     socket.set_nonblocking(true)?;
     tune_udp_buffers(&socket);
-    TokioRuntime.wrap_udp_socket(socket)
+    let raw = socket.try_clone()?;
+    Ok((TokioRuntime.wrap_udp_socket(socket)?, raw))
+}
+
+/// How far an opening packet travels.
+///
+/// Far enough for a home router and a carrier NAT behind it, which sit within
+/// the first few hops; short of the peer's router, which is several hops into
+/// another access network.
+pub(crate) const OPENER_TTL: u32 = 5;
+
+fn send_with_opener_ttl(
+    socket: &std::net::UdpSocket,
+    destination: SocketAddr,
+    payload: &[u8],
+) -> io::Result<()> {
+    let usual = socket.ttl()?;
+    socket.set_ttl(OPENER_TTL)?;
+    let sent = socket.send_to(payload, destination);
+    // Restored before the send is judged: a socket left at the short limit
+    // would reach nobody for the rest of the session.
+    socket.set_ttl(usual)?;
+    sent.map(|_| ())
 }
 
 fn tune_udp_buffers(socket: &std::net::UdpSocket) {
@@ -1410,6 +1468,27 @@ mod tests {
         };
         socket.rewrite_source(&mut meta);
         assert_eq!(meta.addr, virtual_addr);
+    }
+
+    /// The short hop limit is for one packet. Left behind, it would quietly
+    /// keep everything after it from arriving.
+    #[tokio::test]
+    async fn opening_the_local_nat_leaves_the_hop_limit_as_it_was() {
+        let socket = MagicSocket::new(SocketSet::bind(0).await.unwrap()).unwrap();
+        let far = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let ttl = || socket.table.read().unwrap().sockets[0].raw.ttl().unwrap();
+        let usual = ttl();
+
+        socket.send_opener(far.local_addr().unwrap(), b"open");
+
+        let mut buffer = [0_u8; 8];
+        let (length, _) = tokio::time::timeout(Duration::from_secs(5), far.recv_from(&mut buffer))
+            .await
+            .expect("a hop limit is not spent on the loopback")
+            .unwrap();
+        assert_eq!(&buffer[..length], b"open");
+        assert_eq!(ttl(), usual);
+        assert_ne!(usual, OPENER_TTL);
     }
 
     /// A peer with no usable path must not stall the endpoint driver: quinn

@@ -14,7 +14,7 @@ use tokio::time::{Instant, sleep_until};
 
 use crate::frame::{FRAME_LEN, FrameKind, ProbeFrame, ProbeKey};
 use crate::identity::NodeId;
-use crate::magicsock::{InboundProbe, MagicSocket, ProbeStream};
+use crate::magicsock::{InboundProbe, MagicSocket, OPENER_TTL, ProbeStream};
 use crate::probe::{Candidate, CandidateKind, NatClass, NatProfile};
 
 const RECV_BUFFER_LEN: usize = 1_200;
@@ -178,12 +178,23 @@ pub struct PunchConfig {
     pub fast_phase: Duration,
     pub fast_interval: Duration,
     pub slow_interval: Duration,
+    /// How long the direct window runs when guessing ports can follow it.
+    ///
+    /// Such a pair hardly ever settles directly: one side's announced port is
+    /// not the port its probes leave from. Waiting out the whole window first
+    /// was ten seconds of every one of these joins spent on the phase that does
+    /// not work. The time taken off here is given to the birthday phase rather
+    /// than saved, so a peer that still runs the full window first finds this
+    /// side guessing for the whole of its own phase.
+    pub birthday_head_start: Duration,
     pub birthday_socket_count: usize,
     pub birthday_guess_count: usize,
     pub birthday_guess_rounds: usize,
     pub birthday_initial_delay: Duration,
     pub birthday_round_interval: Duration,
     pub birthday_duration: Duration,
+    /// How long the EDM side keeps its probes from reaching the peer.
+    pub birthday_opener_phase: Duration,
     /// Where to report what the punch is doing, if anyone is watching.
     ///
     /// A punch is eighteen seconds of silence to anybody looking at it, and
@@ -209,6 +220,7 @@ impl Default for PunchConfig {
             fast_phase: Duration::from_secs(2),
             fast_interval: Duration::from_millis(50),
             slow_interval: Duration::from_millis(200),
+            birthday_head_start: Duration::from_secs(3),
             birthday_socket_count: 256,
             birthday_guess_count: 256,
             // The two birthday windows only overlap as well as `punch_go`
@@ -217,7 +229,8 @@ impl Default for PunchConfig {
             birthday_guess_rounds: 12,
             birthday_initial_delay: Duration::from_millis(200),
             birthday_round_interval: Duration::from_millis(500),
-            birthday_duration: Duration::from_secs(8),
+            birthday_duration: Duration::from_secs(15),
+            birthday_opener_phase: Duration::from_secs(5),
             birthday_queue_wait: Duration::from_secs(2),
             progress: None,
         }
@@ -483,19 +496,25 @@ pub async fn punch_with_nat(
     // clock is off, turning a punch that works into one that cannot. The agreed
     // time is kept as a measurement of that skew rather than a promise to
     // honour it; `server_clock_delta_ms` is where it shows up.
-    tokio::time::sleep(config.start_delay).await;
-
     let mut puncher = Puncher {
         socket: &socket,
         probes,
         local,
         peer,
     };
+    open_local_nat(&puncher, &candidates, config.start_delay).await;
+
     let mut heard = Heard::default();
+    let direct = if birthday_role.is_some() {
+        config.duration.min(config.birthday_head_start)
+    } else {
+        config.duration
+    };
     if let Some(best) = direct_window(
         &mut puncher,
         &mut candidates,
         &config,
+        direct,
         &mut heard,
         &mut diagnostics,
     )
@@ -549,6 +568,29 @@ pub async fn punch_with_nat(
     }
 }
 
+/// How many times the local NAT is opened before anything is sent for real.
+const OPENER_ROUNDS: u32 = 3;
+
+/// Spends the wait before the direct window opening this side's own NAT.
+///
+/// See [`MagicSocket::send_opener`] for what goes wrong without it. The two
+/// sides start as far apart as signaling delivers their commands, so the later
+/// one has to have opened its NAT by the time the earlier one's first real
+/// probe lands; the wait is there anyway and covers that difference.
+async fn open_local_nat(puncher: &Puncher<'_>, candidates: &[Candidate], wait: Duration) {
+    let frame = ProbeFrame::ping(puncher.local, puncher.peer, rand::random())
+        .encode(puncher.probe_key().as_ref());
+    for _ in 0..OPENER_ROUNDS {
+        for candidate in candidates {
+            // A local address is not behind anyone's NAT.
+            if matches!(candidate.kind, CandidateKind::Stun | CandidateKind::Mapped) {
+                puncher.socket.send_opener(candidate.addr, &frame);
+            }
+        }
+        tokio::time::sleep(wait / OPENER_ROUNDS).await;
+    }
+}
+
 /// Probes every candidate until a pong proves one, and returns it at once.
 ///
 /// The first completed round trip ends the window: choosing a *better* path
@@ -561,6 +603,7 @@ async fn direct_window(
     puncher: &mut Puncher<'_>,
     candidates: &mut Vec<Candidate>,
     config: &PunchConfig,
+    window: Duration,
     heard: &mut Heard,
     diagnostics: &mut PunchDiagnostics,
 ) -> Option<BestPath> {
@@ -572,10 +615,7 @@ async fn direct_window(
         },
     );
     let started = Instant::now();
-    // The direct window always runs to completion. Shortening it when a
-    // birthday round is queued would remove the very slack DESIGN §4.2 relies
-    // on to absorb the two sides' `punch_go` delivery difference.
-    let deadline = started + config.duration;
+    let deadline = started + window;
     let mut next_send = started;
     let mut sent = HashMap::<u64, SentProbe>::new();
     let mut peer_reflexive_count = 0;
@@ -766,6 +806,16 @@ async fn birthday_edm_with_sockets(
     // The volume is unchanged, and the sockets are walked in order, so a full
     // sweep still finishes inside the first round and every mapping exists as
     // early as it did before.
+    // Nothing reaches the peer to begin with. Its router may record what it did
+    // not ask for, and one guess that runs into such a record is moved to
+    // another port along with every guess after it, since the router keeps
+    // giving one local port the same public one. The probes that do arrive are
+    // what connects a peer whose NAT lets anyone in but whose guesses are lost,
+    // so they follow once the guesses have had their chance.
+    let openers_until = started
+        + config
+            .birthday_opener_phase
+            .min(config.birthday_duration / 3);
     let socket_count = sockets.len();
     let rounds = rounds_in(config.birthday_duration, config.birthday_round_interval);
     let total = socket_count
@@ -797,8 +847,13 @@ async fn birthday_edm_with_sockets(
                 while fired < total && now >= due_at(fired) && released < MAX_PACED_BATCH {
                     let index = fired % socket_count;
                     let target = targets[(fired / socket_count) % targets.len()];
+                    let reach = if now < openers_until {
+                        Reach::LocalNat
+                    } else {
+                        Reach::Peer
+                    };
                     send_birthday_probe(
-                        puncher, &sockets[index], index, target, &mut sent, diagnostics,
+                        puncher, &sockets[index], index, target, reach, &mut sent, diagnostics,
                     ).await;
                     fired += 1;
                     released += 1;
@@ -853,7 +908,8 @@ async fn birthday_edm_with_sockets(
 
                         if reciprocal_sources.insert((index, source)) {
                             send_birthday_probe(
-                                puncher, &sockets[index], index, source, &mut sent, diagnostics,
+                                puncher, &sockets[index], index, source, Reach::Peer,
+                                &mut sent, diagnostics,
                             ).await;
                             diagnostics.learned_reflexive += 1;
                         }
@@ -897,21 +953,43 @@ fn adopt_if_birthday(
     Ok(best)
 }
 
+/// How far a birthday probe is meant to get.
+#[derive(Clone, Copy)]
+enum Reach {
+    Peer,
+    /// Past this side's own NATs and no further; see [`OPENER_TTL`].
+    LocalNat,
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn send_birthday_probe(
     puncher: &Puncher<'_>,
     socket: &UdpSocket,
     index: usize,
     address: SocketAddr,
+    reach: Reach,
     sent: &mut HashMap<u64, SentProbe>,
     diagnostics: &mut PunchDiagnostics,
 ) {
     let transaction_id = rand::random::<u64>();
     let frame = ProbeFrame::ping(puncher.local, puncher.peer, transaction_id);
-    if socket
+    let usual = match reach {
+        Reach::Peer => None,
+        Reach::LocalNat => socket.ttl().ok(),
+    };
+    if usual.is_some() && socket.set_ttl(OPENER_TTL).is_err() {
+        return;
+    }
+    let delivered = socket
         .send_to(&frame.encode(puncher.probe_key().as_ref()), address)
         .await
-        .is_ok()
-    {
+        .is_ok();
+    // Restored at once: an answer to whatever this socket hears next has to
+    // reach the peer.
+    if let Some(usual) = usual {
+        let _ = socket.set_ttl(usual);
+    }
+    if delivered {
         count_sent(diagnostics, address);
         sent.insert(
             transaction_id,
@@ -988,6 +1066,18 @@ impl RoundRobinReceive {
     }
 }
 
+/// How long the guesses are spread over: the whole phase, less a tail for the
+/// last of them to be answered in.
+///
+/// The peer may reach its own phase well after this side does, so guesses
+/// packed into the front would be spent before there was a mapping to hit.
+fn guess_window(config: &PunchConfig) -> Duration {
+    config
+        .birthday_duration
+        .saturating_sub(config.birthday_initial_delay)
+        .saturating_sub(config.birthday_duration / 10)
+}
+
 async fn birthday_eim(
     puncher: &mut Puncher<'_>,
     candidates: &mut Vec<Candidate>,
@@ -1004,14 +1094,7 @@ async fn birthday_eim(
     let guesses: Vec<_> = (0..config.birthday_guess_rounds)
         .flat_map(|_| random_guess_addresses(&peer_ips, config.birthday_guess_count))
         .collect();
-    let window = config
-        .birthday_round_interval
-        .saturating_mul(config.birthday_guess_rounds as u32)
-        .min(
-            config
-                .birthday_duration
-                .saturating_sub(config.birthday_initial_delay),
-        );
+    let window = guess_window(config);
     tracing::info!(
         guesses = guesses.len(),
         window_ms = window.as_millis(),
@@ -1436,29 +1519,38 @@ mod tests {
         assert!(PathKind::DirectIpv6.priority() > PathKind::Punched.priority());
     }
 
+    /// A peer without the shorter window still runs its phases ten seconds in.
+    /// Giving up on direct paths early must not mean being gone by then.
     #[test]
-    fn the_direct_window_is_not_shortened_by_a_queued_birthday_round() {
+    fn an_early_birthday_phase_still_covers_a_peer_that_starts_late() {
         let config = PunchConfig::default();
-        assert_eq!(config.duration, Duration::from_secs(10));
-        assert!(config.duration > config.fast_phase);
-        // The EIM side must keep guessing for long enough to overlap an EDM
-        // peer whose own window opened seconds earlier or later.
-        assert!(
-            config.birthday_initial_delay
-                + config.birthday_round_interval * config.birthday_guess_rounds as u32
-                >= config.birthday_duration / 2
-        );
+        assert!(config.birthday_head_start > config.fast_phase);
+        assert!(config.birthday_head_start < config.duration);
+
+        let ends = config.birthday_head_start + config.birthday_duration;
+        let late_peer_ends = config.duration + Duration::from_secs(8);
+        assert!(ends >= late_peer_ends);
+
+        // Enough guesses are left for that part to be worth having: fewer than
+        // one in a hundred such phases may miss all of the mappings.
+        let first = config.birthday_head_start + config.birthday_initial_delay;
+        let overlap = (first + guess_window(&config)).saturating_sub(config.duration);
+        let guesses = (config.birthday_guess_count * config.birthday_guess_rounds) as f64
+            * overlap.as_secs_f64()
+            / guess_window(&config).as_secs_f64();
+        let hit = config.birthday_socket_count as f64 / f64::from(u16::MAX - MIN_GUESSED_PORT);
+        assert!((1.0 - hit).powf(guesses) < 0.01);
     }
 
     #[test]
     fn guesses_leave_spread_out_rather_than_in_bursts() {
         let config = PunchConfig::default();
         let total = config.birthday_guess_count * config.birthday_guess_rounds;
-        let window = config.birthday_round_interval * config.birthday_guess_rounds as u32;
+        let window = guess_window(&config);
 
         // The guessing has to finish inside the window it is given, or the
         // tail of it lands after the peer has closed its mappings.
-        assert!(window <= config.birthday_duration - config.birthday_initial_delay);
+        assert!(window < config.birthday_duration - config.birthday_initial_delay);
 
         // A whole round used to leave inside one millisecond, which reads as a
         // port scan to anything counting. Whatever these numbers become, two
