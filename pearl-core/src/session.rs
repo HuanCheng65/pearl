@@ -111,6 +111,14 @@ const PATH_DISCOVERY_QUEUE: usize = 8;
 /// second of the first reply, and asking a third player to carry costs their
 /// bandwidth and a pairing that most joins never need.
 const RELAY_HEAD_START: Duration = Duration::from_millis(2_500);
+/// How often a join tries to reach the host directly before giving up.
+const PUNCH_ATTEMPTS: u32 = 3;
+/// How long after a failed punch to ask for the next one.
+///
+/// The host's own attempt has to be over first: it takes a pairing for a player
+/// it is still punching as a repeat of that one and ignores it, and it stops as
+/// much later than this side as signaling reached it later.
+const PUNCH_RETRY_DELAY: Duration = Duration::from_secs(2);
 /// How long to wait for the signaling service to pair this node with another
 /// player it wants to be carried by.
 const RELAY_PAIR_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1887,6 +1895,7 @@ where
 
     let command = wait_for_punch(&mut signal, Some(host.node_id)).await?;
     let peer = command.peer;
+    let host_nat = command.peer_nat.clone();
     emit(SessionEvent::Punching {
         peer,
         session: command.session.clone(),
@@ -1929,7 +1938,7 @@ where
                 report.nat.clone(),
                 command,
                 &mut probes,
-                Some(punch_progress),
+                Some(punch_progress.clone()),
             )
             .await
         };
@@ -2000,6 +2009,75 @@ where
                 }
             }
         }
+    };
+
+    let settled = match settled {
+        Settled::NothingDirect {
+            mut direct,
+            carried: Err(relay),
+        } => {
+            let mut attempt = 1;
+            loop {
+                if attempt == PUNCH_ATTEMPTS
+                    || !worth_punching_again(&direct, &report.nat, &host_nat)
+                {
+                    break Settled::NothingDirect {
+                        direct,
+                        carried: Err(relay),
+                    };
+                }
+                attempt += 1;
+                tracing::info!(%peer, attempt, "asking to be paired with the host again");
+                sleep(PUNCH_RETRY_DELAY).await;
+                let again = async {
+                    signal.pair_request(peer).await?;
+                    timeout(RELAY_PAIR_TIMEOUT, wait_for_punch(&mut signal, Some(peer)))
+                        .await
+                        .context("wait to be paired with the host again")?
+                };
+                // The first failure says why the player cannot join; that the
+                // room would not pair them a second time does not.
+                let command = match again.await {
+                    Ok(command) => command,
+                    Err(error) => {
+                        tracing::warn!(%peer, "could not be paired with the host again: {error:#}");
+                        break Settled::NothingDirect {
+                            direct,
+                            carried: Err(relay),
+                        };
+                    }
+                };
+                emit(SessionEvent::Punching {
+                    peer,
+                    session: command.session.clone(),
+                });
+                let punch = punch_peer(
+                    &socket,
+                    identity.node_id(),
+                    report.nat.clone(),
+                    command,
+                    &mut probes,
+                    Some(punch_progress.clone()),
+                );
+                tokio::pin!(punch);
+                let result = loop {
+                    tokio::select! {
+                        result = &mut punch => break result,
+                        Some(progress) = punch_reports.recv() => {
+                            emit(SessionEvent::PunchProgress {
+                                peer: progress.peer,
+                                stage: progress.stage,
+                            });
+                        }
+                    }
+                };
+                match result {
+                    Ok(punched) => break Settled::Direct(punched),
+                    Err(error) => direct = error,
+                }
+            }
+        }
+        settled => settled,
     };
 
     let mut signal = Some(signal);
@@ -2481,6 +2559,26 @@ async fn punch_peer(
         };
         anyhow::Error::from(error).context(reason)
     })
+}
+
+/// Whether the same two networks might connect if simply asked again.
+///
+/// Losing a punch to timing, to a port that was not guessed or to a machine
+/// that was busy says nothing about the next one. What a network refuses
+/// outright it goes on refusing, and trying again only makes the player wait
+/// longer to hear it.
+fn worth_punching_again(error: &anyhow::Error, local: &NatProfile, peer: &NatProfile) -> bool {
+    let refused = local.udp_blocked
+        || peer.udp_blocked
+        || !(local.ip_stable && peer.ip_stable)
+        || (local.class == NatClass::Edm && peer.class == NatClass::Edm);
+    let lost = error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<PunchError>(),
+            Some(PunchError::Timeout(_) | PunchError::Busy(_))
+        )
+    });
+    lost && !refused
 }
 
 /// Why no direct path could be made, in terms a player can act on.
@@ -3102,6 +3200,34 @@ mod tests {
         for reason in [symmetric, blocked] {
             assert!(!reason.contains("Edm") && !reason.contains("sent(v4"));
         }
+    }
+
+    #[test]
+    fn only_a_punch_that_could_have_gone_otherwise_is_tried_again() {
+        let lost = || {
+            anyhow::Error::from(PunchError::Timeout(Default::default()))
+                .context("what the player is told")
+        };
+        let eim = nat(NatClass::Eim, false);
+        let edm = nat(NatClass::Edm, false);
+        assert!(worth_punching_again(&lost(), &eim, &eim));
+        assert!(worth_punching_again(&lost(), &edm, &eim));
+        assert!(!worth_punching_again(&lost(), &edm, &edm));
+        assert!(!worth_punching_again(
+            &lost(),
+            &eim,
+            &nat(NatClass::Eim, true)
+        ));
+        let roaming = NatProfile {
+            ip_stable: false,
+            ..eim.clone()
+        };
+        assert!(!worth_punching_again(&lost(), &roaming, &eim));
+        assert!(!worth_punching_again(
+            &anyhow!("direct paths were skipped"),
+            &eim,
+            &eim
+        ));
     }
 
     #[test]
