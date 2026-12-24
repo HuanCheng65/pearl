@@ -1,6 +1,8 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until};
 
@@ -17,6 +19,7 @@ use tokio_tungstenite::tungstenite::http::header::USER_AGENT;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
 use crate::identity::NodeId;
+use crate::ports::{Heard, PortRoom};
 use crate::probe::{Candidate, NatClass, NatProfile, ProbeReport};
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -336,6 +339,47 @@ pub struct SignalSession {
     /// restarted, and a spawned dial keeps running while nobody is watching it.
     retry_at: Option<Instant>,
     attaching: Option<JoinHandle<Result<(SignalClient, ServerMessage), Reconnect>>>,
+    ports: PortDesk,
+}
+
+const PORT_QUEUE: usize = 8;
+
+/// Carries port measurements for punches, which have no hold on the session.
+struct PortDesk {
+    room: PortRoom,
+    to_publish: mpsc::Receiver<Endpoint>,
+    heard: watch::Sender<HashMap<NodeId, Heard>>,
+}
+
+impl Default for PortDesk {
+    fn default() -> Self {
+        let (publish, to_publish) = mpsc::channel(PORT_QUEUE);
+        let (heard, listening) = watch::channel(HashMap::new());
+        Self {
+            room: PortRoom {
+                publish,
+                heard: listening,
+            },
+            to_publish,
+            heard,
+        }
+    }
+}
+
+impl PortDesk {
+    fn note(&self, peer: NodeId, endpoint: &Endpoint) {
+        self.heard.send_modify(|heard| {
+            let count = heard.get(&peer).map_or(0, |last| last.count) + 1;
+            heard.insert(
+                peer,
+                Heard {
+                    count,
+                    at: Instant::now(),
+                    candidates: endpoint.candidates.clone(),
+                },
+            );
+        });
+    }
 }
 
 /// Reconnect delays. The ceiling is well inside the service's ten-minute empty
@@ -386,6 +430,7 @@ impl SignalSession {
             backoff: RECONNECT_MIN_BACKOFF,
             retry_at: None,
             attaching: None,
+            ports: PortDesk::default(),
         };
         let welcome = session
             .attach()
@@ -424,7 +469,22 @@ impl SignalSession {
             }
 
             let client = self.client.as_mut().expect("a client is attached");
-            match client.next().await {
+            let received = tokio::select! {
+                received = client.next() => received,
+                // Not remembered for the next reconnect: a measurement is only
+                // good for the punch that is waiting for it.
+                Some(endpoint) = self.ports.to_publish.recv() => {
+                    let sent = client
+                        .publish_endpoint(&endpoint.candidates, &endpoint.nat)
+                        .await;
+                    self.recover(sent)?;
+                    continue;
+                }
+            };
+            if let Ok(ServerMessage::EndpointUpdate { node_id, endpoint }) = &received {
+                self.ports.note(*node_id, endpoint);
+            }
+            match received {
                 Ok(ServerMessage::Error { code, msg, diag }) if is_fatal_signal_error(&code) => {
                     return Err(signal_error(&code, &msg, diag.as_ref()));
                 }
@@ -442,6 +502,13 @@ impl SignalSession {
                 }
             }
         }
+    }
+
+    /// What a punch needs to trade port measurements with its peer.
+    ///
+    /// Works for as long as somebody keeps calling [`SignalSession::next`].
+    pub(crate) fn port_room(&self) -> PortRoom {
+        self.ports.room.clone()
     }
 
     /// Publishes candidates and remembers them for the next reconnect.
@@ -870,6 +937,7 @@ mod tests {
             backoff: RECONNECT_MAX_BACKOFF,
             retry_at: Some(Instant::now() + RECONNECT_MAX_BACKOFF),
             attaching: None,
+            ports: PortDesk::default(),
         };
 
         session.redial();
@@ -921,6 +989,7 @@ mod tests {
             backoff: Duration::from_secs(16),
             retry_at: None,
             attaching: None,
+            ports: PortDesk::default(),
         };
 
         let cancel = Duration::from_millis(50);

@@ -15,11 +15,11 @@ use tokio::time::{Instant, sleep_until};
 use crate::frame::{FRAME_LEN, FrameKind, ProbeFrame, ProbeKey};
 use crate::identity::NodeId;
 use crate::magicsock::{InboundProbe, MagicSocket, OPENER_TTL, ProbeStream};
+use crate::ports::{self, Allocation, PortExchange};
 use crate::probe::{Candidate, CandidateKind, NatClass, NatProfile};
 
 const RECV_BUFFER_LEN: usize = 1_200;
 const MAX_PEER_REFLEXIVE_CANDIDATES: usize = 16;
-const MIN_GUESSED_PORT: u16 = 1_024;
 /// How many paced probes one wake-up may release at once, on either side.
 ///
 /// Large enough that timer granularity cannot starve the schedule — the gap
@@ -32,9 +32,9 @@ const MAX_PACED_BATCH: usize = 8;
 ///
 /// Two of them at once is the fault the console makers hit at scale: on a NAT
 /// that allocates sequentially, opening a batch of mappings towards one peer
-/// moves the counter out from under a window being worked for another. Nothing
-/// here predicts ports yet, so what bites first is simpler — this is the phase
-/// that floods, and the one direction of a punch that a field run has ever
+/// moves the counter out from under a window being worked for another. That
+/// matters to a predicted round, and more simply to everything else — this is
+/// the phase that floods, and the one direction of a punch that a field run has ever
 /// seen deliver was passing about one packet in a thousand, which reads as
 /// policing rather than loss. Two phases at once double the rate exactly where
 /// it is least affordable.
@@ -50,6 +50,14 @@ static BIRTHDAY_TURN: Semaphore = Semaphore::const_new(1);
 /// attempt that seldom works lock out the one that usually does. It guesses at
 /// a lower rate than the others to leave room for it.
 static MUTUAL_TURN: Semaphore = Semaphore::const_new(1);
+
+/// How often a pair of predictable NATs is measured and aimed at.
+const PREDICTED_ROUNDS: u32 = 3;
+const PREDICTED_ROUND: Duration = Duration::from_millis(1_500);
+/// How many consecutive ports each side opens around the one aimed at.
+const PREDICTED_SOCKETS: usize = 128;
+/// How long to wait for the peer's measurement.
+const PORT_PATIENCE: Duration = Duration::from_millis(2_500);
 
 /// Marks the probe that settles which pair of sockets a mutual phase uses.
 ///
@@ -231,6 +239,13 @@ pub struct PunchConfig {
     /// most of the two windows still overlap, and past it the attempt is
     /// abandoned to the next one rather than queued behind everything.
     pub birthday_queue_wait: Duration,
+    /// How to trade port measurements with the peer, for NATs that can be
+    /// predicted. Without it they are guessed at like any other.
+    pub ports: Option<PortExchange>,
+    /// The peer is already reachable through somebody else, and this is an
+    /// attempt to do better while a game is running. Guessing is left out
+    /// where it seldom works, since it costs hundreds of mappings each time.
+    pub background: bool,
 }
 
 impl Default for PunchConfig {
@@ -256,6 +271,8 @@ impl Default for PunchConfig {
             birthday_opener_phase: Duration::from_secs(5),
             birthday_queue_wait: Duration::from_secs(2),
             progress: None,
+            ports: None,
+            background: false,
         }
     }
 }
@@ -503,9 +520,33 @@ pub async fn punch_with_nat(
     // Guessing ports only makes sense once the address they sit behind is
     // known, so an unstable address rules out the whole phase rather than
     // just its targets.
+    let local_ports = match &config.ports {
+        Some(exchange) if local_nat.class == NatClass::Edm => exchange.own_allocation(),
+        _ => Allocation::Anywhere,
+    };
+    let peer_ports = match peer_nat.class {
+        NatClass::Edm => ports::allocation(&candidates),
+        _ => Allocation::Anywhere,
+    };
+    let predictable = matches!(
+        (&local_ports, &peer_ports),
+        (Allocation::Sequential, Allocation::Sequential)
+    );
     let birthday_role = addressable
         .then(|| birthday_role(local_nat.class, peer_nat.class))
-        .flatten();
+        .flatten()
+        .filter(|role| {
+            !config.background
+                || *role != BirthdayRole::Both
+                || ports::can_meet(&local_ports, &peer_ports)
+        });
+    // Whatever the peer said up to here is not the measurement a prediction
+    // waits for.
+    let mut heard_ports = config
+        .ports
+        .as_ref()
+        .and_then(|exchange| Some(exchange.room.heard.borrow().get(&peer)?.count))
+        .unwrap_or_default();
     let mut diagnostics = PunchDiagnostics {
         server_clock_delta_ms: server_clock_delta_ms(start_at_unix_ms),
         local_start_delay_ms: config.start_delay.as_millis().min(u128::from(u64::MAX)) as u64,
@@ -517,6 +558,8 @@ pub async fn punch_with_nat(
         ?local_nat,
         ?peer_nat,
         ?birthday_role,
+        ?local_ports,
+        ?peer_ports,
         "starting hole punch"
     );
     // A fixed delay from this side's own `punch_go`, not a schedule against the
@@ -539,6 +582,7 @@ pub async fn punch_with_nat(
     let direct = match birthday_role {
         Some(BirthdayRole::Both) => config.duration.min(config.mutual_head_start),
         Some(_) => config.duration.min(config.birthday_head_start),
+        None if config.background => config.duration.min(config.birthday_head_start),
         None => config.duration,
     };
     if let Some(best) = direct_window(
@@ -590,6 +634,7 @@ pub async fn punch_with_nat(
             birthday_eim(
                 &mut puncher,
                 &mut candidates,
+                &peer_ports,
                 &config,
                 &mut heard,
                 &mut diagnostics,
@@ -597,14 +642,30 @@ pub async fn punch_with_nat(
             .await
         }
         BirthdayRole::Both => {
-            birthday_mutual(
-                &mut puncher,
-                &mut candidates,
-                &config,
-                &mut heard,
-                &mut diagnostics,
-            )
-            .await?
+            let mut proven = None;
+            if predictable {
+                proven = birthday_predicted(
+                    &mut puncher,
+                    &mut candidates,
+                    &mut heard_ports,
+                    &config,
+                    &mut heard,
+                    &mut diagnostics,
+                )
+                .await?;
+            }
+            if proven.is_none() && !(config.background && predictable) {
+                proven = birthday_mutual(
+                    &mut puncher,
+                    &mut candidates,
+                    (&local_ports, &peer_ports),
+                    &config,
+                    &mut heard,
+                    &mut diagnostics,
+                )
+                .await?;
+            }
+            proven
         }
     };
     match proven {
@@ -985,9 +1046,66 @@ async fn birthday_edm_with_sockets(
     }
 }
 
+/// Punches between two symmetric NATs that each count their ports.
+///
+/// Both sides measure where their counter is, tell each other, and then open a
+/// run of ports towards the place the other's run is about to pass through.
+/// The mapping the peer aimed at is then among those opened towards the mapping
+/// aimed at here, which is what even a NAT that checks the exact port lets in.
+async fn birthday_predicted(
+    puncher: &mut Puncher<'_>,
+    candidates: &mut Vec<Candidate>,
+    heard_ports: &mut u64,
+    config: &PunchConfig,
+    heard: &mut Heard,
+    diagnostics: &mut PunchDiagnostics,
+) -> Result<Option<BestPath>, PunchError> {
+    let Some(mut exchange) = config.ports.clone() else {
+        return Ok(None);
+    };
+    let round = PunchConfig {
+        birthday_duration: PREDICTED_ROUND,
+        ..config.clone()
+    };
+    let peer = puncher.peer;
+    for attempt in 1..=PREDICTED_ROUNDS {
+        // The addresses that need no prediction go on being tried meanwhile.
+        let target = tokio::select! {
+            best = direct_window(
+                puncher, candidates, config, PORT_PATIENCE * 2, heard, diagnostics,
+            ) => return Ok(best),
+            target = exchange.trade(peer, heard_ports, PORT_PATIENCE) => target,
+        };
+        let Some(target) = target else {
+            tracing::info!(attempt, "the peer did not say where its port counter is");
+            return Ok(None);
+        };
+        tracing::info!(attempt, %target, "aiming where the peer's port counter is headed");
+        let sockets = birthday_sockets(PREDICTED_SOCKETS).await?;
+        diagnostics.birthday_sockets = sockets.len().try_into().unwrap_or(u64::MAX);
+        // Twice around, since either probe of the one pair that fits may be lost.
+        let aimed = vec![target; sockets.len() * 2];
+        let best = birthday_mutual_with_sockets(
+            puncher,
+            sockets,
+            candidates,
+            &aimed,
+            &round,
+            heard,
+            diagnostics,
+        )
+        .await?;
+        if best.is_some() {
+            return Ok(best);
+        }
+    }
+    Ok(None)
+}
+
 async fn birthday_mutual(
     puncher: &mut Puncher<'_>,
     candidates: &mut Vec<Candidate>,
+    (local_ports, peer_ports): (&Allocation, &Allocation),
     config: &PunchConfig,
     heard: &mut Heard,
     diagnostics: &mut PunchDiagnostics,
@@ -997,7 +1115,14 @@ async fn birthday_mutual(
         return Ok(None);
     }
     let sockets = birthday_sockets(config.birthday_socket_count).await?;
-    let guesses = random_guess_addresses(&peer_ips, config.mutual_guess_count / peer_ips.len());
+    let count = match local_ports {
+        // Every guess takes a port, and this machine's other traffic lives in
+        // the same block.
+        Allocation::Block(block) => config.mutual_guess_count.min(ports::capacity(block)),
+        _ => config.mutual_guess_count,
+    };
+    let certain = matches!(local_ports, Allocation::Block(_));
+    let guesses = guess_addresses(&peer_ips, peer_ports, count, certain);
     diagnostics.birthday_sockets = sockets.len().try_into().unwrap_or(u64::MAX);
     tracing::info!(
         sockets = sockets.len(),
@@ -1375,6 +1500,7 @@ fn guess_window(config: &PunchConfig) -> Duration {
 async fn birthday_eim(
     puncher: &mut Puncher<'_>,
     candidates: &mut Vec<Candidate>,
+    peer_ports: &Allocation,
     config: &PunchConfig,
     heard: &mut Heard,
     diagnostics: &mut PunchDiagnostics,
@@ -1385,9 +1511,8 @@ async fn birthday_eim(
         return None;
     }
 
-    let guesses: Vec<_> = (0..config.birthday_guess_rounds)
-        .flat_map(|_| random_guess_addresses(&peer_ips, config.birthday_guess_count))
-        .collect();
+    let count = config.birthday_guess_rounds * config.birthday_guess_count * peer_ips.len();
+    let guesses = guess_addresses(&peer_ips, peer_ports, count, false);
     let window = guess_window(config);
     tracing::info!(
         guesses = guesses.len(),
@@ -1551,22 +1676,18 @@ fn stun_ipv4_addresses(candidates: &[Candidate]) -> Vec<Ipv4Addr> {
         .collect()
 }
 
-fn random_guess_addresses(addresses: &[Ipv4Addr], count: usize) -> Vec<SocketAddr> {
-    let port_span = u16::MAX - MIN_GUESSED_PORT + 1;
-    let mut guesses = Vec::with_capacity(addresses.len().saturating_mul(count));
-    for address in addresses {
-        let mut ports = HashSet::with_capacity(count);
-        while ports.len() < count.min(usize::from(port_span)) {
-            let port = MIN_GUESSED_PORT + rand::random::<u16>() % port_span;
-            ports.insert(port);
-        }
-        guesses.extend(
-            ports
-                .into_iter()
-                .map(|port| SocketAddr::from((*address, port))),
-        );
-    }
-    guesses
+/// `count` addresses to try at a peer, shared among its public addresses.
+fn guess_addresses(
+    addresses: &[Ipv4Addr],
+    allocation: &Allocation,
+    count: usize,
+    certain: bool,
+) -> Vec<SocketAddr> {
+    ports::guesses(allocation, count, certain)
+        .into_iter()
+        .zip(addresses.iter().cycle())
+        .map(|(port, address)| SocketAddr::from((*address, port)))
+        .collect()
 }
 
 fn server_clock_delta_ms(start_at_unix_ms: u64) -> i64 {
@@ -1832,7 +1953,7 @@ mod tests {
         let guesses = (config.birthday_guess_count * config.birthday_guess_rounds) as f64
             * overlap.as_secs_f64()
             / guess_window(&config).as_secs_f64();
-        let hit = config.birthday_socket_count as f64 / f64::from(u16::MAX - MIN_GUESSED_PORT);
+        let hit = config.birthday_socket_count as f64 / f64::from(u16::MAX - ports::MIN_PORT);
         assert!((1.0 - hit).powf(guesses) < 0.01);
     }
 
@@ -2192,12 +2313,12 @@ mod tests {
     #[test]
     fn guessed_ports_stay_above_the_reserved_range() {
         let addresses = [Ipv4Addr::new(203, 0, 113, 8)];
-        let guesses = random_guess_addresses(&addresses, 64);
+        let guesses = guess_addresses(&addresses, &Allocation::Anywhere, 64, false);
         assert_eq!(guesses.len(), 64);
         assert!(
             guesses
                 .iter()
-                .all(|address| address.port() >= MIN_GUESSED_PORT)
+                .all(|address| address.port() >= ports::MIN_PORT)
         );
     }
 

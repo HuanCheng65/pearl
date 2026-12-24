@@ -5,7 +5,7 @@
     scripts/nat-lab.py HOST_NAT GUEST_NAT [--skew MS] [--blackout S] [--binb OLD_PEARL]
 
 Everything lives in unprivileged Linux namespaces: two home routers, a local
-signaling service, two STUN servers and the hops between them. Nothing leaves
+signaling service, four STUN servers and the hops between them. Nothing leaves
 the machine and nothing needs root. Prints one JSON line; logs go to --out.
 
 NAT kinds:

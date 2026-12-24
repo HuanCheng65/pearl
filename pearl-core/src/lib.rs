@@ -8,6 +8,7 @@ pub mod magicsock;
 pub mod network;
 pub mod path;
 pub mod portmap;
+pub mod ports;
 pub mod probe;
 pub mod punch;
 pub mod relay;

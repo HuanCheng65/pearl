@@ -325,6 +325,9 @@ struct CacheKey {
     port_mapping: bool,
 }
 
+/// How many public ports of a symmetric NAT are looked at, and announced.
+pub(crate) const PORT_SAMPLES: usize = 4;
+
 static PROBE_CACHE: Mutex<Option<(CacheKey, Instant, ProbeReport)>> = Mutex::new(None);
 
 pub async fn run_bound(options: ProbeOptions) -> io::Result<BoundProbe> {
@@ -454,8 +457,9 @@ async fn observe<S: stun::StunSocket>(
     let mut observations = Vec::with_capacity(options.stun_servers.len());
     let mut mapped_addresses = Vec::new();
     let mut timeout_count = 0;
+    let mut servers = options.stun_servers.iter();
 
-    for server in &options.stun_servers {
+    for server in servers.by_ref() {
         match stun::query(socket, server, options.timeout).await {
             Ok(mapped_addr) => {
                 mapped_addresses.push(mapped_addr);
@@ -492,6 +496,25 @@ async fn observe<S: stun::StunSocket>(
     }
 
     let nat_class = classify_nat(&interface_ips, listen_addr.port(), &mapped_addresses);
+    // A symmetric NAT is worth a closer look: how its ports relate to each
+    // other decides what a peer can do about them, and two do not show it.
+    // Nothing but the ports is taken from here. An address that differs would
+    // rule out guessing for a network that the first servers agreed on, and a
+    // server that does not answer ends it, so a room code waits for at most
+    // one.
+    if nat_class == NatClass::Edm && mapping_ip_is_stable(&mapped_addresses) {
+        for server in servers {
+            if mapped_addresses.len() >= PORT_SAMPLES {
+                break;
+            }
+            let Ok(mapped_addr) = stun::query(socket, server, options.timeout).await else {
+                break;
+            };
+            if mapped_addr.ip() == mapped_addresses[0].ip() {
+                mapped_addresses.push(mapped_addr);
+            }
+        }
+    }
     let udp_blocked =
         mapped_addresses.is_empty() && timeout_count > 0 && timeout_count == observations.len();
     let mut candidates = collect_candidates(
@@ -620,7 +643,7 @@ fn collect_candidates(
             .copied()
             .collect::<BTreeSet<_>>()
             .into_iter()
-            .take(4)
+            .take(PORT_SAMPLES)
             .map(|mapped_addr| Candidate {
                 kind: CandidateKind::Stun,
                 addr: mapped_addr,
