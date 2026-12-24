@@ -14,6 +14,7 @@ NAT kinds:
   adf    as cone, but any port of an address already written to may answer
   full   everything that arrives is forwarded
   sym    a random public port per destination, drops what it did not ask for
+  symadf as sym, but a port opened towards an address lets in anything from it
 
 --skew delays signaling towards the guest, which is what decides whose packets
 arrive first. Without it both sides start within milliseconds of each other and
@@ -28,6 +29,7 @@ p.add_argument("a")
 p.add_argument("b")
 p.add_argument("--bin", default=f"{ROOT}/target/release/pearl")
 p.add_argument("--binb")
+p.add_argument("--binc", help="the binary the third player runs")
 p.add_argument("--seconds", type=float, default=45)
 p.add_argument("--delay", type=int, default=20)
 p.add_argument("--loss", type=float, default=0)
@@ -37,6 +39,12 @@ p.add_argument(
     type=float,
     default=0,
     help="drop all peer UDP for this long after the join starts",
+)
+p.add_argument("--carrier", metavar="NAT", help="a third player who could carry for the guest")
+p.add_argument(
+    "--carrier-after",
+    type=float,
+    help="the third player joins this long after the guest instead of before",
 )
 p.add_argument("--out", default=None)
 p.add_argument("--drop", default="")
@@ -88,15 +96,21 @@ def site(n, wan, lan, kind):
         f"h{n}",
         f"ip link set lo up; ip addr add {lan}.2/24 dev eth0; ip link set eth0 up; ip route add default via {lan}.1",
     )
-    rnd = " fully-random" if kind == "sym" else ""
+    rnd = " fully-random" if kind in ("sym", "symadf") else ""
+    # The port each mapping was given, and the local port behind it. Read after
+    # source NAT has run, which is the only place both are visible.
+    held = 'type filter hook postrouting priority 300; oifname "wan" meta l4proto udp update @held { udp sport . ip daddr : ct original proto-src };'
     rules = f"""table ip n {{
  set seen {{ type ipv4_addr; flags dynamic,timeout; timeout 60s; }}
+ map held {{ type inet_service . ipv4_addr : inet_service; flags dynamic,timeout; timeout 60s; }}
+ chain c_held {{ {held if kind == "symadf" else ""} }}
  chain c_post {{ type nat hook postrouting priority 100; oifname "wan" masquerade{rnd}; }}
  chain c_pre {{ type nat hook prerouting priority -100;
   {'iifname "wan" meta l4proto udp dnat to ' + lan + ".2;" if kind == "full" else ""}
   {'iifname "wan" meta l4proto udp ip saddr @seen dnat to ' + lan + ".2;" if kind == "adf" else ""}
+  {'iifname "wan" meta l4proto udp dnat to ' + lan + ".2 : udp dport . ip saddr map @held;" if kind == "symadf" else ""}
  }}
- chain c_fwd {{ type filter hook forward priority 0; {'iifname "lan" meta l4proto udp update @seen { ip daddr };' if kind == "adf" else ""} iifname "wan" ct state new ct status != dnat drop; {a.drop} }}
+ chain c_fwd {{ type filter hook forward priority 0; {'iifname "lan" meta l4proto udp update @seen { ip daddr };' if kind == "adf" else ""} iifname "wan" ct status dnat accept; iifname "wan" ct state new drop; {a.drop} }}
  chain c_inp {{ type filter hook input priority 0; {"" if kind == "open" else 'iifname "wan" ct state new drop;'} }}
 }}"""
     open(f"{out}/{n}.nft", "w").write(rules)
@@ -109,6 +123,8 @@ open(f"{out}/br.nft", "w").write(
 sh(f"nft -f {out}/br.nft")
 site("a", "11.1.0.1", "192.168.1", a.a)
 site("b", "11.2.0.1", "192.168.2", a.b)
+if a.carrier:
+    site("c", "11.3.0.1", "192.168.3", a.carrier)
 if a.skew:
     sh(
         f"tc qdisc add dev wb root handle 1: prio; tc qdisc add dev wb parent 1:3 handle 30: netem delay {a.skew}ms limit 10000; tc filter add dev wb parent 1: protocol ip prio 1 u32 match ip src 11.9.9.9/32 flowid 1:3; tc filter add dev wb parent 1: protocol ip prio 99 u32 match u32 0 0 flowid 1:1"
@@ -182,7 +198,7 @@ def pearl(n, args, binary):
         "NO_COLOR": "1",
     }
     os.makedirs(f"{out}/c{n}", exist_ok=True)
-    port = {"a": 25600, "b": 25700}[n]
+    port = {"a": 25600, "b": 25700, "c": 25800}[n]
     return subprocess.Popen(
         ["ip", "netns", "exec", f"h{n}", binary]
         + args
@@ -223,6 +239,20 @@ if a.blackout:
         'nft add chain bridge t x "{ type filter hook forward priority 1; }"; nft add rule bridge t x ip saddr 11.1.0.1 ip daddr 11.2.0.1 udp dport 1-65535 drop; nft add rule bridge t x ip saddr 11.2.0.1 ip daddr 11.1.0.1 udp dport 1-65535 drop'
     )
     threading.Timer(a.blackout, lambda: sh("nft flush chain bridge t x")).start()
+
+
+def carrier():
+    pearl("c", ["join", inv, "--local-port", "25567"], a.binc or a.bin)
+
+
+if a.carrier and a.carrier_after is None:
+    carrier()
+    for _ in range(300):
+        if "GuestProxyReady" in (seen := open(f"{out}/c.out").read()) or "25567" in seen:
+            break
+        time.sleep(0.1)
+elif a.carrier:
+    threading.Timer(a.carrier_after, carrier).start()
 t0 = time.monotonic()
 g = pearl("b", ["join", inv, "--local-port", "25566"], a.binb or a.bin)
 check = """import socket,sys
@@ -243,7 +273,7 @@ while time.monotonic() - t0 < a.seconds:
         break
     time.sleep(0.2)
 path = re.findall(
-    r"(?:selected direct path|Path ready)[^\n]*",
+    r"(?:selected direct path|Path ready|Relayed path)[^\n]*",
     open(f"{out}/b.log").read() + open(f"{out}/b.out").read(),
 )
 print(
@@ -253,6 +283,7 @@ print(
             "b": a.b,
             "ok": ok,
             "guest_exit": died,
+            "carrier": a.carrier,
             "path": path[-1][-90:] if path else None,
             "out": out,
         },
