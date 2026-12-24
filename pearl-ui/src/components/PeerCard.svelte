@@ -90,6 +90,12 @@
       {#if peer.detail}
         <div class="note">{peer.detail}</div>
       {/if}
+    {:else if peer.state === 'waiting_for_carrier'}
+      <div class="line">
+        <span class="dot working"></span>
+        <span class="path">等待可中转的成员</span>
+      </div>
+      <div class="note">双方网络无法直接连接。能同时连接双方的朋友加入房间后，将自动接通。</div>
     {:else if peer.state === 'disconnected'}
       <div class="line"><span class="dot fail"></span><span class="path">已离开</span></div>
     {:else}

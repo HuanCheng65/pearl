@@ -550,6 +550,15 @@ impl Live {
                 self.note(format!("{who} could not be reached directly"));
                 self.wrap(&detail);
             }
+            SessionEvent::WaitingForCarrier { peer } => {
+                self.player(peer).steps[3] =
+                    Step::Doing("waiting for somebody who can carry".to_owned());
+                self.note(
+                    "Staying in the room. A third player who can reach both of you \
+                     will connect you as soon as they join."
+                        .to_owned(),
+                );
+            }
             SessionEvent::PathLost { peer } => {
                 let player = self.player(peer);
                 if player.phase == Phase::Connected {
@@ -969,6 +978,12 @@ fn describe(event: &SessionEvent, who: &dyn Fn(NodeId) -> String) -> Vec<String>
         )],
         SessionEvent::PathFailed { peer, detail } => {
             vec![format!("no route    {} · {detail}", who(*peer))]
+        }
+        SessionEvent::WaitingForCarrier { peer } => {
+            vec![format!(
+                "waiting     {} · for somebody who can carry",
+                who(*peer)
+            )]
         }
         SessionEvent::PathLost { peer } => {
             vec![format!("path lost   {}", who(*peer))]

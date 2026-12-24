@@ -593,6 +593,9 @@ pub fn session_event_json(event: &SessionEvent) -> Value {
         SessionEvent::PathFailed { peer, detail } => {
             peer_state(peer, "failed", json!({ "detail": detail }))
         }
+        SessionEvent::WaitingForCarrier { peer } => {
+            peer_state(peer, "waiting_for_carrier", json!({}))
+        }
         SessionEvent::PathChanged {
             peer,
             from,

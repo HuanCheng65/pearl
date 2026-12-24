@@ -14,6 +14,7 @@ export type PeerState =
   | 'connected'
   | 'disconnected'
   | 'failed'
+  | 'waiting_for_carrier'
   | 'path_lost'
 
 export type PunchStage = 'direct' | 'mappings' | 'guessing' | 'waiting'
