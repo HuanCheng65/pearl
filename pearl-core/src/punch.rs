@@ -43,6 +43,21 @@ const MAX_PACED_BATCH: usize = 8;
 /// of symmetric peers from queueing into a ring: a turn that does not come in
 /// time is given up, not held.
 static BIRTHDAY_TURN: Semaphore = Semaphore::const_new(1);
+/// The same rule for [`BirthdayRole::Both`], counted apart from the others.
+///
+/// Such a pair looks for a carrier while it guesses, and reaching the carrier
+/// is usually a birthday phase of its own. Sharing one turn would have the
+/// attempt that seldom works lock out the one that usually does. It guesses at
+/// a lower rate than the others to leave room for it.
+static MUTUAL_TURN: Semaphore = Semaphore::const_new(1);
+
+/// Marks the probe that settles which pair of sockets a mutual phase uses.
+///
+/// Ordinary transaction ids are random, so none of them is this one.
+const NOMINATION: u64 = u64::MAX;
+const NOMINATION_INTERVAL: Duration = Duration::from_millis(50);
+/// How long a nomination may go unanswered before another pair is looked for.
+const NOMINATION_PATIENCE: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SessionId([u8; 8]);
@@ -193,6 +208,12 @@ pub struct PunchConfig {
     pub birthday_initial_delay: Duration,
     pub birthday_round_interval: Duration,
     pub birthday_duration: Duration,
+    /// The direct window when both sides are symmetric. Their announced ports
+    /// are certain to be wrong, so it only has to settle IPv6 and local paths,
+    /// and those go on being tried while guessing.
+    pub mutual_head_start: Duration,
+    /// How many ports each side guesses when both are symmetric.
+    pub mutual_guess_count: usize,
     /// How long the EDM side keeps its probes from reaching the peer.
     pub birthday_opener_phase: Duration,
     /// Where to report what the punch is doing, if anyone is watching.
@@ -230,6 +251,8 @@ impl Default for PunchConfig {
             birthday_initial_delay: Duration::from_millis(200),
             birthday_round_interval: Duration::from_millis(500),
             birthday_duration: Duration::from_secs(15),
+            mutual_head_start: Duration::from_millis(1_500),
+            mutual_guess_count: 2_048,
             birthday_opener_phase: Duration::from_secs(5),
             birthday_queue_wait: Duration::from_secs(2),
             progress: None,
@@ -364,6 +387,14 @@ impl Heard {
 enum BirthdayRole {
     Edm,
     Eim,
+    /// Both sides are symmetric, and both hold mappings and guess.
+    ///
+    /// Where both NATs insist on the exact port they sent to, two unknown ports
+    /// have to be right at once and this does not work. Many only insist on the
+    /// address. There one correct guess is enough, which is no harder than
+    /// having a single symmetric side, and nothing measured beforehand tells
+    /// the two kinds apart reliably.
+    Both,
 }
 
 /// Everything a punch needs from the session: the shared socket to send
@@ -505,10 +536,10 @@ pub async fn punch_with_nat(
     open_local_nat(&puncher, &candidates, config.start_delay).await;
 
     let mut heard = Heard::default();
-    let direct = if birthday_role.is_some() {
-        config.duration.min(config.birthday_head_start)
-    } else {
-        config.duration
+    let direct = match birthday_role {
+        Some(BirthdayRole::Both) => config.duration.min(config.mutual_head_start),
+        Some(_) => config.duration.min(config.birthday_head_start),
+        None => config.duration,
     };
     if let Some(best) = direct_window(
         &mut puncher,
@@ -531,7 +562,11 @@ pub async fn punch_with_nat(
     // One birthday phase at a time, and only the phase — the direct window
     // above sends a handful of packets a round and costs nothing to overlap.
     report(&puncher, &config, PunchStage::Waiting);
-    let turn = tokio::time::timeout(config.birthday_queue_wait, BIRTHDAY_TURN.acquire()).await;
+    let turns = match role {
+        BirthdayRole::Both => &MUTUAL_TURN,
+        BirthdayRole::Edm | BirthdayRole::Eim => &BIRTHDAY_TURN,
+    };
+    let turn = tokio::time::timeout(config.birthday_queue_wait, turns.acquire()).await;
     let Ok(Ok(_turn)) = turn else {
         tracing::info!(
             %peer,
@@ -560,6 +595,16 @@ pub async fn punch_with_nat(
                 &mut diagnostics,
             )
             .await
+        }
+        BirthdayRole::Both => {
+            birthday_mutual(
+                &mut puncher,
+                &mut candidates,
+                &config,
+                &mut heard,
+                &mut diagnostics,
+            )
+            .await?
         }
     };
     match proven {
@@ -709,6 +754,7 @@ fn birthday_role(local: NatClass, peer: NatClass) -> Option<BirthdayRole> {
     match (local, peer) {
         (NatClass::Edm, NatClass::Eim | NatClass::None) => Some(BirthdayRole::Edm),
         (NatClass::Eim | NatClass::None, NatClass::Edm) => Some(BirthdayRole::Eim),
+        (NatClass::Edm, NatClass::Edm) => Some(BirthdayRole::Both),
         _ => None,
     }
 }
@@ -727,6 +773,19 @@ fn rounds_in(window: Duration, interval: Duration) -> usize {
         .max(1)
 }
 
+/// Opens as many throwaway sockets as the machine allows, up to `count`.
+async fn birthday_sockets(count: usize) -> Result<Vec<UdpSocket>, PunchError> {
+    let mut sockets = Vec::with_capacity(count);
+    for _ in 0..count {
+        match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await {
+            Ok(socket) => sockets.push(socket),
+            Err(error) if sockets.is_empty() => return Err(PunchError::Io(error)),
+            Err(_) => break,
+        }
+    }
+    Ok(sockets)
+}
+
 async fn birthday_edm(
     puncher: &mut Puncher<'_>,
     candidates: &mut Vec<Candidate>,
@@ -739,14 +798,7 @@ async fn birthday_edm(
         return Ok(None);
     }
 
-    let mut sockets = Vec::with_capacity(config.birthday_socket_count);
-    for _ in 0..config.birthday_socket_count {
-        match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await {
-            Ok(socket) => sockets.push(socket),
-            Err(error) if sockets.is_empty() => return Err(PunchError::Io(error)),
-            Err(_) => break,
-        }
-    }
+    let sockets = birthday_sockets(config.birthday_socket_count).await?;
     diagnostics.birthday_sockets = sockets.len().try_into().unwrap_or(u64::MAX);
     report(
         puncher,
@@ -933,6 +985,248 @@ async fn birthday_edm_with_sockets(
     }
 }
 
+async fn birthday_mutual(
+    puncher: &mut Puncher<'_>,
+    candidates: &mut Vec<Candidate>,
+    config: &PunchConfig,
+    heard: &mut Heard,
+    diagnostics: &mut PunchDiagnostics,
+) -> Result<Option<BestPath>, PunchError> {
+    let peer_ips = stun_ipv4_addresses(candidates);
+    if peer_ips.is_empty() || config.birthday_socket_count == 0 || config.mutual_guess_count == 0 {
+        return Ok(None);
+    }
+    let sockets = birthday_sockets(config.birthday_socket_count).await?;
+    let guesses = random_guess_addresses(&peer_ips, config.mutual_guess_count / peer_ips.len());
+    diagnostics.birthday_sockets = sockets.len().try_into().unwrap_or(u64::MAX);
+    tracing::info!(
+        sockets = sockets.len(),
+        guesses = guesses.len(),
+        "guessing peer mappings with both sides symmetric"
+    );
+    birthday_mutual_with_sockets(
+        puncher,
+        sockets,
+        candidates,
+        &guesses,
+        config,
+        heard,
+        diagnostics,
+    )
+    .await
+}
+
+/// Guesses from many sockets at once, so that every guess is also a mapping
+/// for the peer to hit.
+///
+/// Either side's guess can land, and with both guessing two of them may land
+/// at about the same time. Were each side to keep its own first answer they
+/// could settle on different pairs of sockets and close the ones the other had
+/// chosen, so the side with the lower node id decides: it nominates a pair that
+/// answered, and the other side takes whichever pair is nominated.
+#[allow(clippy::too_many_arguments)]
+async fn birthday_mutual_with_sockets(
+    puncher: &mut Puncher<'_>,
+    mut sockets: Vec<UdpSocket>,
+    candidates: &mut Vec<Candidate>,
+    guesses: &[SocketAddr],
+    config: &PunchConfig,
+    heard: &mut Heard,
+    diagnostics: &mut PunchDiagnostics,
+) -> Result<Option<BestPath>, PunchError> {
+    if sockets.is_empty() {
+        return Ok(None);
+    }
+    let decides = puncher.local.as_bytes() < puncher.peer.as_bytes();
+    let started = Instant::now();
+    let deadline = started + config.birthday_duration;
+    let pace = guess_window(config)
+        .checked_div(u32::try_from(guesses.len()).unwrap_or(u32::MAX).max(1))
+        .unwrap_or_default();
+    let due_at = |index: usize| started + pace * u32::try_from(index).unwrap_or(u32::MAX);
+    let mut fired = 0;
+    let mut next_announced = started;
+    let mut sent = HashMap::<u64, SentProbe>::new();
+    let mut reciprocal_sources = HashSet::new();
+    let mut receive = RoundRobinReceive::default();
+    let mut peer_reflexive_count = 0;
+    let mut nominee: Option<Nominee> = None;
+    let mut measured = Duration::ZERO;
+
+    loop {
+        let mut wake = next_announced.min(deadline);
+        if fired < guesses.len() {
+            wake = wake.min(due_at(fired));
+        }
+        if let Some(nominee) = &nominee {
+            wake = wake.min(nominee.next);
+        }
+        tokio::select! {
+            _ = sleep_until(wake) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Ok(None);
+                }
+                // IPv6 and local addresses do not depend on guessing, and the
+                // direct window before this was short.
+                if now >= next_announced {
+                    for candidate in candidates.iter() {
+                        send_probe(
+                            puncher,
+                            candidate.addr,
+                            path_for_candidate(candidate),
+                            &mut sent,
+                            diagnostics,
+                        )
+                        .await;
+                    }
+                    next_announced = now + config.birthday_round_interval;
+                }
+                if let Some(chosen) = nominee.as_mut().filter(|chosen| now >= chosen.next) {
+                    if now >= chosen.until {
+                        nominee = None;
+                    } else {
+                        nominate(puncher, &sockets[chosen.index], chosen.best.address).await;
+                        chosen.next = now + NOMINATION_INTERVAL;
+                    }
+                }
+                let mut released = 0;
+                while fired < guesses.len() && now >= due_at(fired) && released < MAX_PACED_BATCH {
+                    let index = fired % sockets.len();
+                    send_birthday_probe(
+                        puncher, &sockets[index], index, guesses[fired], Reach::Peer,
+                        &mut sent, diagnostics,
+                    ).await;
+                    diagnostics.birthday_guesses += 1;
+                    fired += 1;
+                    released += 1;
+                }
+                report(puncher, config, PunchStage::Guessing {
+                    done: fired as u64,
+                    total: guesses.len() as u64,
+                });
+            }
+            inbound = puncher.probes.recv() => {
+                let Some(inbound) = inbound else { return Ok(None) };
+                let proven = handle_probe(
+                    puncher,
+                    inbound,
+                    &mut sent,
+                    heard,
+                    candidates,
+                    &mut peer_reflexive_count,
+                    diagnostics,
+                )
+                .await;
+                if let Some(best) = proven
+                    && matches!(best.source, ProbeSource::Magic)
+                {
+                    return Ok(Some(best));
+                }
+            }
+            received = receive.next(&sockets) => {
+                let (index, length, source) = received?;
+                diagnostics.received_ipv4 += 1;
+                let key = puncher.probe_key();
+                let Some((frame, authenticated)) =
+                    ProbeFrame::decode(&receive.buffer[..length], key.as_ref())
+                else {
+                    continue;
+                };
+                if frame.source != puncher.peer
+                    || frame.destination != puncher.local
+                    || !puncher.socket.accepts_probe(frame.source, authenticated)
+                {
+                    continue;
+                }
+                match frame.kind {
+                    FrameKind::Ping => {
+                        diagnostics.valid_ping += 1;
+                        let pong = frame.pong(puncher.local).encode(key.as_ref());
+                        if sockets[index].send_to(&pong, source).await.is_ok() {
+                            count_sent(diagnostics, source);
+                        }
+                        if frame.transaction_id == NOMINATION {
+                            if decides {
+                                continue;
+                            }
+                            let best = BestPath {
+                                address: source,
+                                path: PathKind::Punched,
+                                rtt: measured,
+                                source: ProbeSource::Birthday(index),
+                            };
+                            return Ok(Some(adopt_if_birthday(puncher, &mut sockets, best)?));
+                        }
+                        // Being heard is not being answered: the deciding side
+                        // still has to see its own probe come back.
+                        if reciprocal_sources.insert((index, source)) {
+                            send_birthday_probe(
+                                puncher, &sockets[index], index, source, Reach::Peer,
+                                &mut sent, diagnostics,
+                            ).await;
+                            diagnostics.learned_reflexive += 1;
+                        }
+                    }
+                    FrameKind::Pong if frame.transaction_id == NOMINATION => {
+                        if let Some(chosen) =
+                            nominee.take_if(|chosen| chosen.index == index && chosen.best.address == source)
+                        {
+                            return Ok(Some(adopt_if_birthday(puncher, &mut sockets, chosen.best)?));
+                        }
+                    }
+                    FrameKind::Pong => {
+                        diagnostics.valid_pong += 1;
+                        let Some(probe) = sent.remove(&frame.transaction_id) else {
+                            continue;
+                        };
+                        measured = probe.sent_at.elapsed();
+                        if !decides {
+                            // The peer may not have heard this pair at all, and
+                            // it is the one that has to nominate it.
+                            send_birthday_probe(
+                                puncher, &sockets[index], index, source, Reach::Peer,
+                                &mut sent, diagnostics,
+                            ).await;
+                            continue;
+                        }
+                        if nominee.is_none() {
+                            let now = Instant::now();
+                            nominate(puncher, &sockets[index], source).await;
+                            nominee = Some(Nominee {
+                                index,
+                                best: BestPath {
+                                    address: source,
+                                    path: PathKind::Punched,
+                                    rtt: measured,
+                                    source: ProbeSource::Birthday(index),
+                                },
+                                next: now + NOMINATION_INTERVAL,
+                                until: now + NOMINATION_PATIENCE,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The pair of sockets the deciding side has asked the other to settle on.
+struct Nominee {
+    index: usize,
+    best: BestPath,
+    next: Instant,
+    until: Instant,
+}
+
+async fn nominate(puncher: &Puncher<'_>, socket: &UdpSocket, address: SocketAddr) {
+    let frame = ProbeFrame::ping(puncher.local, puncher.peer, NOMINATION);
+    let _ = socket
+        .send_to(&frame.encode(puncher.probe_key().as_ref()), address)
+        .await;
+}
+
 /// Moves a winning birthday socket into the magic socket. Only that socket
 /// carries a mapping the peer can reach, so QUIC has to send through it too.
 fn adopt_if_birthday(
@@ -944,7 +1238,7 @@ fn adopt_if_birthday(
         tracing::info!(
             peer_addr = %best.address,
             rtt_ms = best.rtt.as_millis(),
-            "selected a birthday mapping as the EDM side"
+            "selected a birthday mapping"
         );
         puncher
             .socket
@@ -1672,6 +1966,81 @@ mod tests {
         );
     }
 
+    /// Both sides guess, so both can be answered on different sockets at once.
+    /// They have to come out holding the two ends of the same pair, or each
+    /// sends to a socket the other has just closed.
+    #[tokio::test]
+    async fn two_guessing_sides_settle_on_the_same_pair() {
+        const SOCKETS: usize = 8;
+        let mut sides = Vec::new();
+        for _ in 0..2 {
+            let identity = Identity::generate().unwrap();
+            let socket = MagicSocket::new(SocketSet::bind(0).await.unwrap()).unwrap();
+            let endpoint = crate::transport::host_endpoint(socket.clone(), &identity).unwrap();
+            let mut sockets = Vec::new();
+            for _ in 0..SOCKETS {
+                sockets.push(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
+            }
+            let ports: Vec<_> = sockets
+                .iter()
+                .map(|socket| socket.local_addr().unwrap())
+                .collect();
+            sides.push((identity.node_id(), socket, endpoint, sockets, ports));
+        }
+        let (b, a) = (sides.pop().unwrap(), sides.pop().unwrap());
+        // Every guess lands, on every socket: the worst case for agreeing.
+        async fn settle(
+            local: NodeId,
+            peer: NodeId,
+            socket: Arc<MagicSocket>,
+            sockets: Vec<UdpSocket>,
+            guesses: Vec<SocketAddr>,
+        ) -> (SocketAddr, Vec<SocketAddr>) {
+            let own = sockets
+                .iter()
+                .map(|socket| socket.local_addr().unwrap())
+                .collect();
+            let mut probes = socket.subscribe(peer);
+            socket.attach_peer(peer);
+            let mut puncher = Puncher {
+                socket: &socket,
+                probes: &mut probes,
+                local,
+                peer,
+            };
+            let best = birthday_mutual_with_sockets(
+                &mut puncher,
+                sockets,
+                &mut Vec::new(),
+                &guesses,
+                &PunchConfig {
+                    birthday_duration: Duration::from_secs(3),
+                    ..PunchConfig::default()
+                },
+                &mut Heard::default(),
+                &mut PunchDiagnostics::default(),
+            )
+            .await
+            .unwrap()
+            .expect("every guess lands");
+            (best.address, own)
+        }
+        let guesses = |ports: &[SocketAddr]| ports.repeat(4);
+        let (one, two) = tokio::join!(
+            settle(a.0, b.0, a.1.clone(), a.3, guesses(&b.4)),
+            settle(b.0, a.0, b.1.clone(), b.3, guesses(&a.4)),
+        );
+        // What each side sends to is what the other side kept: nothing but the
+        // nominated pair still answers.
+        assert!(two.1.contains(&one.0) && one.1.contains(&two.0));
+        let bound = |address: SocketAddr| std::net::UdpSocket::bind(address).is_err();
+        assert!(bound(one.0), "the socket A sends to is still open at B");
+        assert!(bound(two.0), "the socket B sends to is still open at A");
+        for port in a.4.iter().chain(&b.4) {
+            assert_eq!(bound(*port), *port == one.0 || *port == two.0, "{port}");
+        }
+    }
+
     /// The field bug this replaced: an IPv6 path that only ever *pinged* us —
     /// its leg from here was black-holed by cross-carrier routing — outranked
     /// an IPv4 path that answered twenty probes, and the QUIC handshake then
@@ -1813,7 +2182,10 @@ mod tests {
             birthday_role(NatClass::Eim, NatClass::Edm),
             Some(BirthdayRole::Eim)
         );
-        assert_eq!(birthday_role(NatClass::Edm, NatClass::Edm), None);
+        assert_eq!(
+            birthday_role(NatClass::Edm, NatClass::Edm),
+            Some(BirthdayRole::Both)
+        );
         assert_eq!(birthday_role(NatClass::Unknown, NatClass::Edm), None);
     }
 
