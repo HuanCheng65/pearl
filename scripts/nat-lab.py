@@ -14,6 +14,8 @@ NAT kinds:
   adf    as cone, but any port of an address already written to may answer
   full   everything that arrives is forwarded
   sym    a random public port per destination, drops what it did not ask for
+  inc    as sym, but every new mapping takes the next port of one counter
+  block  as sym, but the ports come from a block of 1024
   symadf as sym, but a port opened towards an address lets in anything from it
 
 --skew delays signaling towards the guest, which is what decides whose packets
@@ -46,6 +48,7 @@ p.add_argument(
     type=float,
     help="the third player joins this long after the guest instead of before",
 )
+p.add_argument("--stay", type=float, default=0, help="keep watching this long after connecting")
 p.add_argument("--out", default=None)
 p.add_argument("--drop", default="")
 p.add_argument("--log", default="pearl_core=info")
@@ -79,7 +82,7 @@ def ns(n, c, **k):
 
 
 sh(
-    "mount -t tmpfs t /run; ip link set lo up; ip link add name br0 type bridge; ip link set br0 up; ip addr add 11.9.9.9/8 dev br0; ip addr add 11.9.9.1/8 dev br0; ip addr add 11.9.8.2/8 dev br0"
+    "mount -t tmpfs t /run; ip link set lo up; ip link add name br0 type bridge; ip link set br0 up; ip addr add 11.9.9.9/8 dev br0; ip addr add 11.9.9.1/8 dev br0; ip addr add 11.9.8.2/8 dev br0; ip addr add 11.9.7.3/8 dev br0; ip addr add 11.9.6.4/8 dev br0"
 )
 
 
@@ -96,6 +99,13 @@ def site(n, wan, lan, kind):
         f"h{n}",
         f"ip link set lo up; ip addr add {lan}.2/24 dev eth0; ip link set eth0 up; ip route add default via {lan}.1",
     )
+    # Another start per router, so that nothing works because they agree.
+    source = {
+        "inc": f"snat to {wan} : numgen inc mod 20000 map {{ "
+        + ", ".join(f"{i} : {i + 3000 + 7919 * ord(n) % 9000}" for i in range(20000))
+        + " }",
+        "block": f"masquerade to :{1024 * (ord(n) - 77)}-{1024 * (ord(n) - 76) - 1} fully-random",
+    }.get(kind)
     rnd = " fully-random" if kind in ("sym", "symadf") else ""
     # The port each mapping was given, and the local port behind it. Read after
     # source NAT has run, which is the only place both are visible.
@@ -104,7 +114,7 @@ def site(n, wan, lan, kind):
  set seen {{ type ipv4_addr; flags dynamic,timeout; timeout 60s; }}
  map held {{ type inet_service . ipv4_addr : inet_service; flags dynamic,timeout; timeout 60s; }}
  chain c_held {{ {held if kind == "symadf" else ""} }}
- chain c_post {{ type nat hook postrouting priority 100; oifname "wan" masquerade{rnd}; }}
+ chain c_post {{ type nat hook postrouting priority 100; oifname "wan" meta l4proto udp {source or "masquerade" + rnd}; oifname "wan" masquerade; }}
  chain c_pre {{ type nat hook prerouting priority -100;
   {'iifname "wan" meta l4proto udp dnat to ' + lan + ".2;" if kind == "full" else ""}
   {'iifname "wan" meta l4proto udp ip saddr @seen dnat to ' + lan + ".2;" if kind == "adf" else ""}
@@ -115,6 +125,7 @@ def site(n, wan, lan, kind):
 }}"""
     open(f"{out}/{n}.nft", "w").write(rules)
     ns(f"r{n}", f"nft -f {out}/{n}.nft")
+
 
 
 open(f"{out}/br.nft", "w").write(
@@ -129,6 +140,9 @@ if a.skew:
     sh(
         f"tc qdisc add dev wb root handle 1: prio; tc qdisc add dev wb parent 1:3 handle 30: netem delay {a.skew}ms limit 10000; tc filter add dev wb parent 1: protocol ip prio 1 u32 match ip src 11.9.9.9/32 flowid 1:3; tc filter add dev wb parent 1: protocol ip prio 99 u32 match u32 0 0 flowid 1:1"
     )
+
+
+STUN = ("11.9.9.1", "11.9.8.2", "11.9.7.3", "11.9.6.4")
 
 
 def stun(ip):
@@ -147,7 +161,7 @@ def stun(ip):
         )
 
 
-for ip in ("11.9.9.1", "11.9.8.2"):
+for ip in STUN:
     threading.Thread(target=stun, args=(ip,), daemon=True).start()
 sig = subprocess.Popen(
     [
@@ -209,10 +223,7 @@ def pearl(n, args, binary):
             "--no-port-mapping",
             "--udp-port",
             str(port),
-            "--stun",
-            "11.9.9.1:3478",
-            "--stun",
-            "11.9.8.2:3478",
+            *(word for ip in STUN for word in ("--stun", f"{ip}:3478")),
             "--name",
             n,
         ],
@@ -272,6 +283,8 @@ while time.monotonic() - t0 < a.seconds:
         ok = round(time.monotonic() - t0, 1)
         break
     time.sleep(0.2)
+if ok is not None and a.stay:
+    time.sleep(a.stay)
 path = re.findall(
     r"(?:selected direct path|Path ready|Relayed path)[^\n]*",
     open(f"{out}/b.log").read() + open(f"{out}/b.out").read(),
@@ -284,6 +297,9 @@ print(
             "ok": ok,
             "guest_exit": died,
             "carrier": a.carrier,
+            "switches": re.findall(
+                r"switching paths.*?kind=(\w+).*?previous=(?:Some\()?(\w+)", open(f"{out}/b.log").read()
+            ),
             "path": path[-1][-90:] if path else None,
             "out": out,
         },
